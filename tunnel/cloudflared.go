@@ -1,0 +1,80 @@
+package tunnel
+
+import (
+	"bufio"
+	"fmt"
+	"io"
+	"log"
+	"os/exec"
+	"regexp"
+	"strings"
+	"time"
+)
+
+var trycloudflareURL = regexp.MustCompile(`https://[a-z0-9-]+\.trycloudflare\.com`)
+
+// runCloudflared runs `cloudflared tunnel --url ...` (a Cloudflare "quick
+// tunnel": no account, random *.trycloudflare.com URL) and restarts it with
+// backoff whenever it exits.
+func runCloudflared(bin, localIP string, localPort int, onURL func(string)) error {
+	backoff := 2 * time.Second
+	for {
+		started := time.Now()
+		err := cloudflaredOnce(bin, localIP, localPort, onURL)
+		if time.Since(started) > time.Minute {
+			backoff = 2 * time.Second
+		}
+		log.Printf("tunnel: cloudflared: %v — restarting in %s", err, backoff)
+		time.Sleep(backoff)
+		backoff = min(backoff*2, 2*time.Minute)
+	}
+}
+
+func cloudflaredOnce(bin, localIP string, localPort int, onURL func(string)) error {
+	cmd := exec.Command(bin, "tunnel", "--no-autoupdate",
+		"--url", fmt.Sprintf("http://%s:%d", localIP, localPort))
+	// cloudflared logs (including the URL) to stderr.
+	out, err := cmd.StderrPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+
+	var tail []string // last lines, reported if it dies before giving a URL
+	url, announced := "", false
+	scanner := bufio.NewScanner(out)
+	for scanner.Scan() {
+		line := scanner.Text()
+		switch {
+		case url == "":
+			if u := trycloudflareURL.FindString(line); u != "" {
+				url = u
+				continue
+			}
+			tail = append(tail, line)
+			if len(tail) > 5 {
+				tail = tail[1:]
+			}
+		case !announced && strings.Contains(line, "Registered tunnel connection"):
+			// Only now is the edge actually routing to us. Announcing earlier
+			// invites lookups before the DNS record exists, and resolvers
+			// then cache the NXDOMAIN.
+			announced = true
+			onURL(url)
+			log.Printf("tunnel: if the URL doesn't resolve yet, give DNS a minute (or flush your resolver cache)")
+		case strings.Contains(line, " ERR "):
+			log.Printf("tunnel: cloudflared: %s", line)
+		}
+	}
+	io.Copy(io.Discard, out)
+	err = cmd.Wait()
+	if url == "" {
+		for _, l := range tail {
+			log.Printf("tunnel: cloudflared: %s", l)
+		}
+		return fmt.Errorf("exited before providing a URL (%v)", err)
+	}
+	return fmt.Errorf("exited (%v)", err)
+}

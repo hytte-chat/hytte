@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>hytte · {{if .Register}}register{{else}}log in{{end}}</title>
+    <link rel="stylesheet" href="/static/css/style.css?v={{.V}}">
+    <link rel="icon" href="/static/images/favicon.svg?v={{.V}}" type="image/svg+xml">
+    <link rel="apple-touch-icon" href="/static/images/icon-192.png?v={{.V}}">
+    <script>
+        (function () {
+            var t = localStorage.getItem("hytte-theme") || "dark";
+            document.documentElement.dataset.theme = t;
+        })();
+    </script>
+</head>
+<body class="auth-body">
+    <main class="auth-card">
+        <div class="auth-brand">
+            <svg class="brand-mark brand-mark-lg" viewBox="0 0 24 24" aria-hidden="true"><path class="brand-outline" d="M12 3 L21 10 V17.5 A1.5 1.5 0 0 1 19.5 19 H10.5 L6.5 22 V19 H4.5 A1.5 1.5 0 0 1 3 17.5 V10 Z M16.5 6.5 V4 H19 V8.4"/><rect class="brand-window" x="9.25" y="11" width="5.5" height="4.5" rx="1"/></svg>
+            <div>
+                <div class="auth-name">hytte</div>
+                <div class="auth-tagline">a warm little cabin for your team</div>
+            </div>
+        </div>
+
+        {{if .Error}}<div class="auth-msg auth-error" role="alert">{{.Error}}</div>{{end}}
+        {{if .Notice}}<div class="auth-msg auth-notice" role="status">{{.Notice}}</div>{{end}}
+
+        {{if .Register}}
+        <form class="auth-form" method="post" action="/auth/register">
+            <h1 class="auth-title">Create an account</h1>
+            <label class="auth-field">
+                <span>Username</span>
+                <input class="auth-input" name="username" value="{{.Username}}" autocomplete="username"
+                       required maxlength="32" pattern="[A-Za-z0-9_\-]{1,32}" autofocus
+                       title="Letters, digits, _ or -, up to 32 characters">
+            </label>
+            <label class="auth-field">
+                <span>Password</span>
+                <input class="auth-input" type="password" name="password" autocomplete="new-password" required minlength="8" maxlength="72">
+            </label>
+            <label class="auth-field">
+                <span>Repeat password</span>
+                <input class="auth-input" type="password" name="password2" autocomplete="new-password" required minlength="8" maxlength="72">
+            </label>
+            <button class="btn btn-accent auth-submit" type="submit">Register</button>
+            <p class="auth-switch">Already have an account? <a href="/auth/login">Log in</a></p>
+        </form>
+        {{else}}
+        <form class="auth-form" method="post" action="/auth/login">
+            <h1 class="auth-title">Log in</h1>
+            <label class="auth-field">
+                <span>Username</span>
+                <input class="auth-input" name="username" value="{{.Username}}" autocomplete="username" required maxlength="32" {{if not .Username}}autofocus{{end}}>
+            </label>
+            <label class="auth-field">
+                <span>Password</span>
+                <input class="auth-input" type="password" name="password" autocomplete="current-password" required {{if .Username}}autofocus{{end}}>
+            </label>
+            <button class="btn btn-accent auth-submit" type="submit">Log in</button>
+            {{if .OpenRegistration}}
+            <p class="auth-switch">New here? <a href="/auth/login?register=1">Create an account</a></p>
+            {{else}}
+            <p class="auth-switch">Accounts are created by the server admin.</p>
+            {{end}}
+        </form>
+        {{end}}
+    </main>
+</body>
+</html>

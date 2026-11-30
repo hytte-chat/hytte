@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>hytte</title>
+    <meta name="csrf-token" content="{{.CSRFToken}}">
+    <meta name="chat-upload" content="{{if .ChatUpload}}true{{end}}">
+    <meta name="persist-chat-images" content="{{if .PersistChatImages}}true{{end}}">
+    <meta name="chat-username" content="{{.Username}}">
+    <meta name="e2e-enabled" content="{{if .E2E}}true{{end}}">
+    <meta name="giphy-enabled" content="{{if .Giphy}}true{{end}}">
+    <link rel="stylesheet" href="/static/css/style.css?v={{.V}}">
+    <link rel="icon" href="/static/images/favicon.svg?v={{.V}}" type="image/svg+xml">
+    <link rel="apple-touch-icon" href="/static/images/icon-192.png?v={{.V}}">
+</head>
+<body>
+    <header class="topbar">
+        <div class="topbar-left">
+            <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true"><path class="brand-outline" d="M12 3 L21 10 V17.5 A1.5 1.5 0 0 1 19.5 19 H10.5 L6.5 22 V19 H4.5 A1.5 1.5 0 0 1 3 17.5 V10 Z M16.5 6.5 V4 H19 V8.4"/><rect class="brand-window" x="9.25" y="11" width="5.5" height="4.5" rx="1"/></svg>
+            <span class="topbar-title">hytte</span>
+        </div>
+        <div class="topbar-right">
+            {{if .E2E}}
+            <button class="btn btn-sm btn-ghost e2e-lock" id="e2e-lock" onclick="toggleE2ELock()" title="End-to-end encryption: locked — click to enter the room passphrase">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0110 0v4"/></svg>
+            </button>
+            {{end}}
+            <span class="topbar-user" title="Logged in as {{.Username}}">{{.Username}}</span>
+            <button class="btn btn-sm btn-ghost" onclick="openChangePassword()" title="Change password">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 11-7.778 7.778 5.5 5.5 0 017.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
+            </button>
+            <form method="post" action="/auth/logout" class="topbar-logout">
+                <input type="hidden" name="csrf" value="{{.CSRFToken}}">
+                <button class="btn btn-sm btn-ghost" type="submit" title="Log out">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16"><path d="M9 21H5a2 2 0 01-2-2V5a2 2 0 012-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+                </button>
+            </form>
+            <button class="btn btn-sm btn-ghost" id="theme-toggle" onclick="toggleTheme()" title="Toggle theme">
+                <svg id="theme-icon-dark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16"><path d="M21 12.79A9 9 0 1111.21 3 7 7 0 0021 12.79z"/></svg>
+                <svg id="theme-icon-light" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16" style="display:none"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
+            </button>
+            <span class="topbar-status" id="ws-status" title="WebSocket status">&#x25CF;</span>
+        </div>
+    </header>
+
+    <main class="chat-main">
+        <div class="chat-layout">
+            <div class="chat-messages" id="chat-messages">
+                {{if .Chat}}{{range $e := .Chat}}
+                <div class="chat-msg{{if eq $e.Author $.Username}} own{{end}}" id="msg-{{$e.ID}}">
+                    <div class="chat-msg-header">
+                        <span class="chat-msg-author">{{$e.Author}}</span>
+                        <span class="chat-msg-ts">{{$e.Time}}</span>
+                        {{if $e.Edited}}<span class="chat-msg-edited">(edited)</span>{{end}}
+                        <div class="chat-msg-actions">
+                            <button class="btn btn-sm btn-ghost" onclick="toggleReactionPicker({{$e.ID}})" title="Add reaction">
+                                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="13" height="13">
+                                    <circle cx="12" cy="12" r="9"/>
+                                    <path d="M8 14s1.5 2 4 2 4-2 4-2"/>
+                                    <line x1="9" y1="9" x2="9.01" y2="9"/>
+                                    <line x1="15" y1="9" x2="15.01" y2="9"/>
+                                </svg>
+                            </button>
+                            <button class="btn btn-sm btn-ghost" onclick="copyMessage({{$e.ID}})" title="Copy">
+                                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="13" height="13">
+                                    <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
+                                    <path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/>
+                                </svg>
+                            </button>
+                            {{if eq $e.Author $.Username}}
+                            <button class="btn btn-sm btn-danger" onclick="deleteMessage({{$e.ID}})" title="Delete">
+                                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="13" height="13">
+                                    <polyline points="3 6 5 6 21 6"/>
+                                    <path d="M19 6l-1 14H6L5 6"/>
+                                </svg>
+                            </button>
+                            {{end}}
+                        </div>
+                    </div>
+                    <div class="chat-msg-body" data-raw="{{$e.Content}}"></div>
+                    <div class="chat-msg-reactions" data-reactions="{{$e.ReactionsJSON}}"></div>
+                </div>
+                {{end}}{{else}}
+                <div class="chat-empty" id="chat-empty">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+                        <path d="M21 11.5a8.38 8.38 0 01-.9 3.8 8.5 8.5 0 01-7.6 4.7 8.38 8.38 0 01-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 01-.9-3.8 8.5 8.5 0 014.7-7.6 8.38 8.38 0 013.8-.9h.5a8.48 8.48 0 018 8v.5z"/>
+                    </svg>
+                    <p>No messages yet.<br>Say hello to your team below. Markdown and emoji are supported.</p>
+                </div>
+                {{end}}
+            </div>
+            <div class="chat-composer">
+                <div class="chat-composer-bar">
+                    <span class="chat-nick-label">as <b>{{.Username}}</b></span>
+                    {{if .Giphy}}<span class="chat-hint">· <code>/giphy &lt;search&gt;</code> posts a GIF</span>{{end}}
+                    <button class="btn btn-sm btn-ghost chat-notify-btn" id="chat-notify-btn" onclick="toggleNotifications()" title="Enable desktop notifications for new messages">&#x1F515;</button>
+                </div>
+                <div class="chat-editing" id="chat-editing" hidden>
+                    <span>Editing your message &middot; <b>Esc</b> to cancel</span>
+                    <button class="btn btn-sm btn-ghost" onclick="cancelEdit()">cancel</button>
+                </div>
+                <div class="chat-attachments" id="chat-attachments"></div>
+                <div class="chat-input-wrap">
+                    <div class="chat-suggest" id="chat-suggest" hidden></div>
+                    <textarea class="chat-textarea" id="chat-input" placeholder="Message your team… (Markdown + emoji, :shortcode: for emoji, paste images, Enter to send, Shift+Enter for newline, ↑ to edit your last)" rows="3"></textarea>
+                </div>
+                <div class="chat-send-actions">
+                    <button class="btn btn-accent" onclick="sendChat()">Send</button>
+                    {{if .ChatUpload}}
+                    <button class="btn" onclick="openChatUpload()" title="Attach a file (stored on the server, linked in chat)">&#x1F4CE; Attach</button>
+                    <input type="file" id="chat-file-input" hidden onchange="handleChatFile(event)">
+                    {{end}}
+                    <button class="btn" onclick="downloadChat()">Export</button>
+                </div>
+            </div>
+        </div>
+    </main>
+
+    <div class="toast-container" id="toast-container"></div>
+
+    <div class="modal-backdrop" id="pw-modal" hidden>
+        <form class="modal" id="pw-form" onsubmit="submitChangePassword(event)">
+            <h2 class="modal-title">Change password</h2>
+            <label class="auth-field">
+                <span>Current password</span>
+                <input class="auth-input" type="password" name="old" autocomplete="current-password" required>
+            </label>
+            <label class="auth-field">
+                <span>New password</span>
+                <input class="auth-input" type="password" name="new" autocomplete="new-password" required minlength="8" maxlength="72">
+            </label>
+            <label class="auth-field">
+                <span>Repeat new password</span>
+                <input class="auth-input" type="password" name="new2" autocomplete="new-password" required minlength="8" maxlength="72">
+            </label>
+            <p class="modal-note">Other devices logged into this account will be signed out.</p>
+            <div class="modal-actions">
+                <button class="btn" type="button" onclick="closeChangePassword()">Cancel</button>
+                <button class="btn btn-accent" type="submit">Change password</button>
+            </div>
+        </form>
+    </div>
+
+    {{if .E2E}}
+    <div class="modal-backdrop" id="e2e-modal" hidden>
+        <form class="modal" id="e2e-form" onsubmit="submitPassphrase(event)">
+            <h2 class="modal-title"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0110 0v4"/></svg> Room passphrase</h2>
+            <p class="modal-note">Messages in this room are end-to-end encrypted. Enter the passphrase shared with your team. It never leaves this browser.</p>
+            <label class="auth-field">
+                <span>Passphrase</span>
+                <input class="auth-input" type="password" name="passphrase" id="e2e-passphrase" autocomplete="off" required>
+            </label>
+            <label class="modal-check">
+                <input type="checkbox" name="remember" id="e2e-remember" checked>
+                <span>Remember for this tab</span>
+            </label>
+            <div class="modal-actions">
+                <button class="btn" type="button" onclick="closePassphrase()">Later</button>
+                <button class="btn btn-accent" type="submit" id="e2e-submit">Unlock</button>
+            </div>
+        </form>
+    </div>
+    {{end}}
+
+    <script src="/static/js/marked.min.js?v={{.V}}"></script>
+    <script src="/static/js/purify.min.js?v={{.V}}"></script>
+    <script src="/static/js/highlight.min.js?v={{.V}}"></script>
+    {{if .E2E}}<script src="/static/js/e2e.js?v={{.V}}"></script>{{end}}
+    <script src="/static/js/app.js?v={{.V}}"></script>
+</body>
+</html>
