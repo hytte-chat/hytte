@@ -40,11 +40,6 @@ func (c *Chat) React(id int, emoji string, userID int64) (Message, error) {
 	return c.db.ToggleReaction(id, emoji, userID)
 }
 
-// Clear empties the chat log.
-func (c *Chat) Clear() error {
-	return c.db.ClearMessages()
-}
-
 // GetEntries returns all messages, oldest first.
 func (c *Chat) GetEntries() ([]Message, error) {
 	return c.db.GetMessages()

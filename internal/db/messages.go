@@ -124,13 +124,6 @@ func (d *DB) ToggleReaction(id int, emoji string, userID int64) (Message, error)
 	return d.GetMessage(id)
 }
 
-// ClearMessages deletes every message. AUTOINCREMENT guarantees IDs are never
-// reused afterwards.
-func (d *DB) ClearMessages() error {
-	_, err := d.sql.Exec(`DELETE FROM messages`)
-	return err
-}
-
 // GetMessages returns all messages, oldest first, with reactions.
 func (d *DB) GetMessages() ([]Message, error) {
 	rows, err := d.sql.Query(messageSelect + ` ORDER BY m.id`)

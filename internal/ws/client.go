@@ -59,6 +59,13 @@ type Client struct {
 	Username string
 }
 
+// close terminates the socket. readPump's Read then returns an error, which
+// unregisters the client through the hub loop. Called by the hub to force a
+// disconnect (e.g. after logout or a password change).
+func (c *Client) close() {
+	c.conn.Close(websocket.StatusPolicyViolation, "session ended")
+}
+
 func (c *Client) readPump() {
 	defer func() {
 		c.hub.unregister <- c
@@ -176,13 +183,6 @@ func (c *Client) dispatchReadPump(packet Packet) {
 			Markdown string `json:"markdown"`
 		}{"giphyResult", in.Query, gif, giphyMarkdown(in.Query, gif)})
 
-	case "clearChat":
-		if err := c.hub.chat.Clear(); err != nil {
-			log.Printf("Error clearing chat: %v", err)
-			return
-		}
-		c.broadcastChatClear()
-
 	default:
 		log.Printf("Unknown websocket event type: %s", packet.Type)
 	}
@@ -286,17 +286,6 @@ func (c *Client) broadcastChatDelete(id int) {
 	data, err := json.Marshal(evt)
 	if err != nil {
 		log.Printf("Unable to marshal chatDelete: %v", err)
-		return
-	}
-	c.hub.Broadcast <- data
-}
-
-func (c *Client) broadcastChatClear() {
-	data, err := json.Marshal(struct {
-		Type string `json:"type"`
-	}{Type: "chatClear"})
-	if err != nil {
-		log.Printf("Unable to marshal chatClear: %v", err)
 		return
 	}
 	c.hub.Broadcast <- data

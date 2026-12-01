@@ -30,8 +30,11 @@ type authHandlers struct {
 	secureCookies    bool
 	// httpsHost, when set, reports whether a Host is reached over HTTPS via a
 	// TLS-terminating proxy that doesn't send X-Forwarded-Proto (--tunnel).
-	httpsHost     func(host string) bool
-	staticVersion string
+	httpsHost func(host string) bool
+	// disconnectUser, when set, closes a user's live websockets so a revoked
+	// session can't keep an already-open socket. Set to hub.DisconnectUser.
+	disconnectUser func(userID int64)
+	staticVersion  string
 }
 
 type loginPageData struct {
@@ -228,6 +231,11 @@ func (a *authHandlers) logout(w http.ResponseWriter, r *http.Request) {
 		if err := a.db.DeleteSession(token); err != nil {
 			log.Printf("Deleting session failed: %v", err)
 		}
+		// Sever any socket still open on the now-revoked session. It will try
+		// to reconnect, but the cookie is gone, so the upgrade gets a 401.
+		if a.disconnectUser != nil {
+			a.disconnectUser(s.ID)
+		}
 	}
 	a.clearSessionCookie(w, r)
 	http.Redirect(w, r, "/auth/login?loggedout=1", http.StatusSeeOther)
@@ -266,6 +274,12 @@ func (a *authHandlers) changePassword(w http.ResponseWriter, r *http.Request) {
 	// Log out every other device that knew the old password.
 	if err := a.db.DeleteOtherSessions(s.ID, token); err != nil {
 		log.Printf("Revoking other sessions failed: %v", err)
+	}
+	// Drop this user's live sockets too, so a device holding an open socket on
+	// a now-revoked session can't keep using it. The current tab reconnects on
+	// its still-valid session; the others get a 401 on reconnect.
+	if a.disconnectUser != nil {
+		a.disconnectUser(s.ID)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

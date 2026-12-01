@@ -175,6 +175,7 @@ func Run(cfg Config) error {
 		tmpl:             mustTemplate("login", "static/templates/login.html"),
 		openRegistration: cfg.OpenRegistration,
 		secureCookies:    cfg.TLS,
+		disconnectUser:   hub.DisconnectUser,
 	}
 
 	// Current public tunnel hostname (free tunnel domains rotate).

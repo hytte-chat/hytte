@@ -188,7 +188,6 @@ function connectWS() {
     else if (msg.type === "chatEdit") onChatEdit(msg);
     else if (msg.type === "chatReaction") onChatReaction(msg);
     else if (msg.type === "chatDelete") onChatDelete(msg);
-    else if (msg.type === "chatClear") onChatClear(msg);
     else if (msg.type === "chatError") onChatError(msg);
     else if (msg.type === "giphyResult") onGiphyResult(msg);
   };
@@ -1097,12 +1096,6 @@ function onChatDelete(msg) {
   if (msg.id === editingId) exitEdit();
   var node = document.getElementById("msg-" + msg.id);
   if (node) node.remove();
-}
-
-function onChatClear() {
-  exitEdit();
-  var c = chatContainer();
-  if (c) c.innerHTML = "";
 }
 
 function removeEmptyState() {

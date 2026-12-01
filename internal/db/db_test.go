@@ -115,9 +115,8 @@ func TestMessages(t *testing.T) {
 	if err := d.DeleteMessage(m2.ID, b.ID); err != nil {
 		t.Fatal(err)
 	}
-	d.ClearMessages()
-	m3, _ := d.AddMessage(a.ID, "after clear")
+	m3, _ := d.AddMessage(a.ID, "after delete")
 	if m3.ID <= m2.ID {
-		t.Errorf("ID reused after clear: %d <= %d", m3.ID, m2.ID)
+		t.Errorf("ID reused after delete: %d <= %d", m3.ID, m2.ID)
 	}
 }
