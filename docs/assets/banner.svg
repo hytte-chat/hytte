@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 400" width="1280" height="400">
+  <!-- Source for banner.png. Render with docs/assets/render.sh. -->
+  <defs>
+    <style>
+      @font-face { font-family: "Fira Code VF"; src: url("../../internal/server/static/fonts/FiraCode-VF.woff2") format("woff2"); font-weight: 300 700; }
+      .word { font: 700 112px "Noto Sans", "Segoe UI", system-ui, sans-serif; letter-spacing: -3px; fill: #eceff4; }
+      .tag  { font: 400 30px "Noto Sans", "Segoe UI", system-ui, sans-serif; fill: #d8dee9; }
+      .mono { font: 500 17px "Fira Code VF", monospace; fill: #88c0d0; letter-spacing: .5px; }
+      .chip { font: 500 16px "Fira Code VF", monospace; fill: #d8dee9; }
+    </style>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#242933"/>
+      <stop offset="1" stop-color="#2e3440"/>
+    </linearGradient>
+    <linearGradient id="aurora" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#88c0d0" stop-opacity="0"/>
+      <stop offset=".3" stop-color="#88c0d0" stop-opacity=".55"/>
+      <stop offset=".6" stop-color="#a3be8c" stop-opacity=".45"/>
+      <stop offset=".85" stop-color="#b48ead" stop-opacity=".35"/>
+      <stop offset="1" stop-color="#b48ead" stop-opacity="0"/>
+    </linearGradient>
+    <radialGradient id="glow" cx=".5" cy=".5" r=".5">
+      <stop offset="0" stop-color="#ebcb8b" stop-opacity=".55"/>
+      <stop offset="1" stop-color="#ebcb8b" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="blur" x="-20%" y="-50%" width="140%" height="200%"><feGaussianBlur stdDeviation="22"/></filter>
+    <clipPath id="frame"><rect width="1280" height="400" rx="24"/></clipPath>
+  </defs>
+
+  <g clip-path="url(#frame)">
+    <rect width="1280" height="400" fill="url(#sky)"/>
+
+    <!-- aurora -->
+    <g filter="url(#blur)" opacity=".9">
+      <path d="M520 120 C 680 30, 820 170, 980 80 S 1220 60, 1300 120 L1300 170 C 1200 110, 1080 200, 960 140 S 700 110, 520 190 Z" fill="url(#aurora)"/>
+      <path d="M600 60 C 760 0, 900 110, 1060 40 S 1240 30, 1300 60 L1300 90 C 1180 70, 1060 120, 940 90 S 740 50, 600 100 Z" fill="url(#aurora)" opacity=".6"/>
+    </g>
+
+    <!-- stars -->
+    <g fill="#eceff4">
+      <circle cx="660" cy="44" r="1.4" opacity=".7"/><circle cx="742" cy="92" r="1" opacity=".5"/>
+      <circle cx="815" cy="30" r="1.6" opacity=".8"/><circle cx="902" cy="70" r="1" opacity=".5"/>
+      <circle cx="988" cy="26" r="1.3" opacity=".7"/><circle cx="1060" cy="104" r="1" opacity=".4"/>
+      <circle cx="1124" cy="48" r="1.7" opacity=".8"/><circle cx="1196" cy="22" r="1.1" opacity=".6"/>
+      <circle cx="1238" cy="86" r="1.3" opacity=".6"/><circle cx="588" cy="96" r="1" opacity=".4"/>
+      <circle cx="1010" cy="150" r="1" opacity=".35"/><circle cx="1170" cy="140" r="1.2" opacity=".45"/>
+    </g>
+
+    <!-- mountains -->
+    <path d="M760 400 L900 250 L960 300 L1070 168 L1170 268 L1215 236 L1280 290 L1280 400 Z" fill="#3b4252"/>
+    <path d="M1070 168 L1106 211 L1090 208 L1077 222 L1060 206 L1040 210 Z M900 250 L922 274 L908 272 L897 284 L885 272 Z" fill="#d8dee9" opacity=".85"/>
+    <path d="M700 400 C 800 350, 880 352, 960 326 S 1160 304, 1280 352 L1280 400 Z" fill="#434c5e"/>
+
+    <!-- the cabin on the hill, window lit -->
+    <g transform="translate(1000 262)">
+      <circle cx="26" cy="32" r="46" fill="url(#glow)"/>
+      <path d="M0 26 L26 4 L52 26 V52 H0 Z" fill="#2e3440" stroke="#4c566a" stroke-width="2" stroke-linejoin="round"/>
+      <path d="M38 14 V6 H45 V20" fill="#2e3440" stroke="#4c566a" stroke-width="2" stroke-linejoin="round"/>
+      <rect x="18" y="30" width="16" height="12" rx="2" fill="#ebcb8b"/>
+      <g fill="none" stroke="#d8dee9" stroke-width="2" stroke-linecap="round" opacity=".35">
+        <path d="M42 0 C 36 -8, 48 -12, 42 -22"/>
+      </g>
+    </g>
+
+    <!-- brand mark -->
+    <g transform="translate(72 96) scale(8.5)">
+      <rect x="-1" y="-1" width="26" height="26" rx="6" fill="#3b4252"/>
+      <g fill="none" stroke="#88c0d0" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M12 3 L21 10 V17.5 A1.5 1.5 0 0 1 19.5 19 H10.5 L6.5 22 V19 H4.5 A1.5 1.5 0 0 1 3 17.5 V10 Z"/>
+        <path d="M16.5 6.5 V4 H19 V8.4"/>
+      </g>
+      <rect x="9.25" y="11" width="5.5" height="4.5" rx="1" fill="#ebcb8b"/>
+    </g>
+
+    <!-- wordmark -->
+    <text class="word" x="328" y="184">hytte</text>
+    <text class="tag" x="332" y="240">a warm little cabin for your team</text>
+    <text class="mono" x="333" y="280">self-hosted team chat · one Go binary</text>
+
+    <!-- feature chips -->
+    <g transform="translate(332 308)">
+      <rect width="118" height="34" rx="17" fill="#3b4252" stroke="#4c566a"/>
+      <text class="chip" x="59" y="22.5" text-anchor="middle">🔒 E2E</text>
+      <rect x="130" width="132" height="34" rx="17" fill="#3b4252" stroke="#4c566a"/>
+      <text class="chip" x="196" y="22.5" text-anchor="middle">🌍 tunnel</text>
+      <rect x="274" width="132" height="34" rx="17" fill="#3b4252" stroke="#4c566a"/>
+      <text class="chip" x="340" y="22.5" text-anchor="middle">🔐 HTTPS</text>
+      <rect x="418" width="132" height="34" rx="17" fill="#3b4252" stroke="#4c566a"/>
+      <text class="chip" x="484" y="22.5" text-anchor="middle">🗄️ SQLite</text>
+    </g>
+  </g>
+</svg>

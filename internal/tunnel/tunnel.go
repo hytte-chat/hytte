@@ -15,16 +15,18 @@ const CloudflaredDownloadURL = "https://developers.cloudflare.com/cloudflare-one
 
 // Run keeps a tunnel to localIP:localPort open for the life of the process,
 // reconnecting when it drops. onURL is called with each new public URL (free
-// tunnels get a new URL on every connect). It only returns on a fatal error.
-func Run(localIP string, localPort int, knownHostsFile string, onURL func(string)) error {
+// tunnels get a new URL on every connect). useTLS means the local server
+// speaks HTTPS; its certificate is not verified, so a self-signed one works.
+// It only returns on a fatal error.
+func Run(localIP string, localPort int, useTLS bool, knownHostsFile string, onURL func(string)) error {
 	if localIP == "" || localIP == "0.0.0.0" || localIP == "::" {
 		localIP = "127.0.0.1"
 	}
 	if bin, err := exec.LookPath("cloudflared"); err == nil {
 		log.Printf("tunnel: using Cloudflare quick tunnel (%s)", bin)
-		return runCloudflared(bin, localIP, localPort, onURL)
+		return runCloudflared(bin, localIP, localPort, useTLS, onURL)
 	}
 	log.Printf("tunnel: cloudflared not found — falling back to localhost.run, which is free but slow (first page load can take a minute).")
 	log.Printf("tunnel: for a fast tunnel, install cloudflared: %s", CloudflaredDownloadURL)
-	return runLocalhostRun(localIP, localPort, knownHostsFile, onURL)
+	return runLocalhostRun(localIP, localPort, useTLS, knownHostsFile, onURL)
 }

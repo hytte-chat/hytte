@@ -3,7 +3,7 @@ package ws
 import (
 	"sync"
 
-	"github.com/patrickhener/hytte/chat"
+	"github.com/patrickhener/hytte/internal/chat"
 )
 
 // Hub maintains the set of active clients and broadcasts messages to the

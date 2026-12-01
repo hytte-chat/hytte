@@ -1,4 +1,4 @@
-package main
+package server
 
 import (
 	"context"
@@ -10,7 +10,7 @@ import (
 	"net/url"
 	"time"
 
-	"github.com/patrickhener/hytte/db"
+	"github.com/patrickhener/hytte/internal/db"
 )
 
 const sessionCookie = "hytte-session"

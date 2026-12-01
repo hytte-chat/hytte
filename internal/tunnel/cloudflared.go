@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"os/exec"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -16,11 +18,11 @@ var trycloudflareURL = regexp.MustCompile(`https://[a-z0-9-]+\.trycloudflare\.co
 // runCloudflared runs `cloudflared tunnel --url ...` (a Cloudflare "quick
 // tunnel": no account, random *.trycloudflare.com URL) and restarts it with
 // backoff whenever it exits.
-func runCloudflared(bin, localIP string, localPort int, onURL func(string)) error {
+func runCloudflared(bin, localIP string, localPort int, useTLS bool, onURL func(string)) error {
 	backoff := 2 * time.Second
 	for {
 		started := time.Now()
-		err := cloudflaredOnce(bin, localIP, localPort, onURL)
+		err := cloudflaredOnce(bin, localIP, localPort, useTLS, onURL)
 		if time.Since(started) > time.Minute {
 			backoff = 2 * time.Second
 		}
@@ -30,9 +32,24 @@ func runCloudflared(bin, localIP string, localPort int, onURL func(string)) erro
 	}
 }
 
-func cloudflaredOnce(bin, localIP string, localPort int, onURL func(string)) error {
-	cmd := exec.Command(bin, "tunnel", "--no-autoupdate",
-		"--url", fmt.Sprintf("http://%s:%d", localIP, localPort))
+// cloudflaredArgs builds the quick-tunnel command line. A TLS-enabled hytte
+// usually runs a self-signed certificate, so origin verification is skipped;
+// the public leg is still TLS-terminated by Cloudflare.
+func cloudflaredArgs(localIP string, localPort int, useTLS bool) []string {
+	scheme := "http"
+	if useTLS {
+		scheme = "https"
+	}
+	args := []string{"tunnel", "--no-autoupdate",
+		"--url", fmt.Sprintf("%s://%s", scheme, net.JoinHostPort(localIP, strconv.Itoa(localPort)))}
+	if useTLS {
+		args = append(args, "--no-tls-verify")
+	}
+	return args
+}
+
+func cloudflaredOnce(bin, localIP string, localPort int, useTLS bool, onURL func(string)) error {
+	cmd := exec.Command(bin, cloudflaredArgs(localIP, localPort, useTLS)...)
 	// cloudflared logs (including the URL) to stderr.
 	out, err := cmd.StderrPipe()
 	if err != nil {

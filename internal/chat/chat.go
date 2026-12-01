@@ -4,7 +4,7 @@
 package chat
 
 import (
-	"github.com/patrickhener/hytte/db"
+	"github.com/patrickhener/hytte/internal/db"
 )
 
 // Message is a single chat message in its wire format.

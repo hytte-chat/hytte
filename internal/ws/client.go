@@ -11,7 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/coder/websocket"
-	"github.com/patrickhener/hytte/chat"
+	"github.com/patrickhener/hytte/internal/chat"
 )
 
 const wsReadLimit = 16 << 20 // 16 MiB

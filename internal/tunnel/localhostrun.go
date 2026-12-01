@@ -5,6 +5,7 @@ package tunnel
 
 import (
 	"bufio"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -43,11 +44,11 @@ type closeWriter interface {
 
 // runLocalhostRun keeps a localhost.run tunnel open, reconnecting with
 // backoff. It only returns on a host key mismatch.
-func runLocalhostRun(localIP string, localPort int, knownHostsFile string, onURL func(string)) error {
+func runLocalhostRun(localIP string, localPort int, useTLS bool, knownHostsFile string, onURL func(string)) error {
 	backoff := 2 * time.Second
 	for {
 		started := time.Now()
-		err := session(localIP, localPort, knownHostsFile, onURL)
+		err := session(localIP, localPort, useTLS, knownHostsFile, onURL)
 		var mismatch *HostKeyMismatchError
 		if errors.As(err, &mismatch) {
 			return err
@@ -62,7 +63,7 @@ func runLocalhostRun(localIP string, localPort int, knownHostsFile string, onURL
 }
 
 // session runs one tunnel connection until it drops.
-func session(localIP string, localPort int, knownHostsFile string, onURL func(string)) error {
+func session(localIP string, localPort int, useTLS bool, knownHostsFile string, onURL func(string)) error {
 	hostKeyCb, err := buildTOFUCallback(knownHostsFile)
 	if err != nil {
 		return fmt.Errorf("setting up host key verification: %w", err)
@@ -159,7 +160,7 @@ func session(localIP string, localPort int, knownHostsFile string, onURL func(st
 			continue
 		}
 		go ssh.DiscardRequests(reqs)
-		go proxy(ch, localIP, localPort)
+		go proxy(ch, localIP, localPort, useTLS)
 	}
 	return errors.New("connection closed")
 }
@@ -204,9 +205,24 @@ func buildTOFUCallback(knownHostsFile string) (ssh.HostKeyCallback, error) {
 	}, nil
 }
 
-func proxy(remote ssh.Channel, localIP string, localPort int) {
+// proxy pipes one forwarded connection to the local server. localhost.run
+// terminates TLS and forwards plain HTTP, so with useTLS the local leg is
+// re-encrypted; the certificate is not verified since it is usually
+// self-signed and the connection never leaves this host.
+func proxy(remote ssh.Channel, localIP string, localPort int, useTLS bool) {
 	defer remote.Close()
-	local, err := net.DialTimeout("tcp", net.JoinHostPort(localIP, strconv.Itoa(localPort)), 5*time.Second)
+	addr := net.JoinHostPort(localIP, strconv.Itoa(localPort))
+	var local net.Conn
+	var err error
+	if useTLS {
+		dialer := &tls.Dialer{
+			NetDialer: &net.Dialer{Timeout: 5 * time.Second},
+			Config:    &tls.Config{InsecureSkipVerify: true}, // #nosec G402 -- loopback origin, usually self-signed
+		}
+		local, err = dialer.Dial("tcp", addr)
+	} else {
+		local, err = net.DialTimeout("tcp", addr, 5*time.Second)
+	}
 	if err != nil {
 		log.Printf("tunnel: dialing local server failed: %v", err)
 		return
