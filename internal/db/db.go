@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"time"
 
 	_ "modernc.org/sqlite"
 )
@@ -55,6 +56,81 @@ var migrations = []string{
 		PRIMARY KEY (message_id, emoji, user_id)
 	);
 	`,
+
+	// v2: channels (public, private, DMs, group DMs), threads, read state.
+	// Existing history becomes #general. ALTER TABLE ... REFERENCES needs a
+	// NULL default while foreign keys are on, hence the nullable columns.
+	`
+	CREATE TABLE channels (
+		id         INTEGER PRIMARY KEY AUTOINCREMENT,
+		name       TEXT    NOT NULL DEFAULT '',
+		kind       TEXT    NOT NULL DEFAULT 'channel'
+		           CHECK (kind IN ('channel', 'private', 'dm', 'group')),
+		topic      TEXT    NOT NULL DEFAULT '',
+		dm_key     TEXT    UNIQUE,
+		e2e        INTEGER NOT NULL DEFAULT 0,
+		e2e_salt   TEXT    NOT NULL DEFAULT '',
+		e2e_check  TEXT    NOT NULL DEFAULT '',
+		created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+		created_at INTEGER NOT NULL,
+		archived   INTEGER NOT NULL DEFAULT 0
+	);
+	CREATE UNIQUE INDEX channels_name ON channels(name) WHERE kind IN ('channel', 'private');
+
+	CREATE TABLE channel_members (
+		channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+		user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		PRIMARY KEY (channel_id, user_id)
+	);
+	CREATE INDEX channel_members_user ON channel_members(user_id);
+
+	CREATE TABLE channel_reads (
+		user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+		last_read  INTEGER NOT NULL DEFAULT 0,
+		PRIMARY KEY (user_id, channel_id)
+	);
+
+	INSERT INTO channels (id, name, kind, e2e, created_at)
+	VALUES (1, 'general', 'channel',
+	        EXISTS (SELECT 1 FROM messages WHERE content LIKE 'ENC:%'),
+	        CAST(strftime('%s', 'now') AS INTEGER));
+
+	ALTER TABLE messages ADD COLUMN channel_id INTEGER REFERENCES channels(id) ON DELETE CASCADE;
+	ALTER TABLE messages ADD COLUMN parent_id  INTEGER REFERENCES messages(id) ON DELETE CASCADE;
+	ALTER TABLE messages ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0;
+	UPDATE messages SET channel_id = 1;
+	CREATE INDEX messages_channel ON messages(channel_id, parent_id, id);
+	CREATE INDEX messages_parent ON messages(parent_id, id);
+
+	-- Explicit follow state; the root's author follows unless a row says 0.
+	CREATE TABLE thread_follows (
+		message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+		user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		following  INTEGER NOT NULL,
+		PRIMARY KEY (message_id, user_id)
+	);
+
+	-- Existing users have read everything so far.
+	INSERT INTO channel_reads (user_id, channel_id, last_read)
+	SELECT id, 1, COALESCE((SELECT MAX(id) FROM messages), 0) FROM users;
+	`,
+
+	// v3: per-thread read state for followed-thread unread tracking.
+	`
+	CREATE TABLE thread_reads (
+		user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+		last_read  INTEGER NOT NULL DEFAULT 0,
+		PRIMARY KEY (user_id, message_id)
+	);
+	INSERT OR IGNORE INTO thread_reads (user_id, message_id, last_read)
+	SELECT u.id, m.parent_id, MAX(m.id)
+	FROM users u
+	CROSS JOIN messages m
+	WHERE m.parent_id IS NOT NULL
+	GROUP BY u.id, m.parent_id;
+	`,
 }
 
 // Open opens (creating if needed) the database at path and migrates it to the
@@ -89,7 +165,49 @@ func Open(path string) (*DB, error) {
 		sqlDB.Close()
 		return nil, err
 	}
+	if err := d.backfillTimestamps(); err != nil {
+		sqlDB.Close()
+		return nil, fmt.Errorf("backfilling message timestamps: %w", err)
+	}
 	return d, nil
+}
+
+// backfillTimestamps gives messages from before schema v2 a created_at,
+// parsed from their display time (which was written in the server's local
+// time zone). Idempotent: only rows still at 0 are touched.
+func (d *DB) backfillTimestamps() error {
+	rows, err := d.sql.Query(`SELECT id, time FROM messages WHERE created_at = 0`)
+	if err != nil {
+		return err
+	}
+	type fix struct {
+		id int
+		ts int64
+	}
+	var fixes []fix
+	for rows.Next() {
+		var id int
+		var s string
+		if err := rows.Scan(&id, &s); err != nil {
+			rows.Close()
+			return err
+		}
+		t, err := time.ParseInLocation(TimeFormat, s, time.Local)
+		if err != nil {
+			t = time.Unix(0, 0)
+		}
+		fixes = append(fixes, fix{id, t.UnixMilli()})
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, f := range fixes {
+		if _, err := d.sql.Exec(`UPDATE messages SET created_at = ? WHERE id = ?`, f.ts, f.id); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Close closes the database.

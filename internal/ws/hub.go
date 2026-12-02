@@ -1,24 +1,47 @@
 package ws
 
 import (
+	"encoding/json"
+	"log"
 	"sync"
 
 	"hyttechat.com/hytte/internal/chat"
 )
 
-// Hub maintains the set of active clients and broadcasts messages to the
-// clients.
+// Presence states, per user across all their open tabs.
+const (
+	StatusActive  = "active"
+	StatusAway    = "away"
+	StatusOffline = "offline"
+)
+
+// Hub maintains the set of active clients and routes events to them. All
+// client and presence state is changed only inside Run.
 type Hub struct {
 	clients        map[*Client]bool
-	Broadcast      chan []byte
+	broadcast      chan outbound
 	register       chan *Client
 	unregister     chan *Client
 	direct         chan directMsg
 	disconnectUser chan int64
+	setActive      chan activeChange
 	mu             sync.RWMutex
-	chat           *chat.Chat
+	// presence is each connected user's last announced status.
+	presence map[int64]userPresence
+	chat     *chat.Chat
 	// giphyKey enables /giphy when non-empty.
 	giphyKey string
+}
+
+type userPresence struct {
+	name   string
+	status string
+}
+
+// outbound is an event for every client whose user is in to (nil: everyone).
+type outbound struct {
+	data []byte
+	to   map[int64]bool
 }
 
 // directMsg is a packet for a single client (e.g. an error only the sender
@@ -29,16 +52,23 @@ type directMsg struct {
 	data   []byte
 }
 
+type activeChange struct {
+	client *Client
+	active bool
+}
+
 // NewHub will create a new hub
 func NewHub(ch *chat.Chat, giphyKey string) *Hub {
 	return &Hub{
-		Broadcast:      make(chan []byte),
+		broadcast:      make(chan outbound),
 		direct:         make(chan directMsg),
 		giphyKey:       giphyKey,
 		register:       make(chan *Client),
 		unregister:     make(chan *Client),
 		disconnectUser: make(chan int64),
+		setActive:      make(chan activeChange),
 		clients:        make(map[*Client]bool),
+		presence:       make(map[int64]userPresence),
 		chat:           ch,
 	}
 }
@@ -52,6 +82,27 @@ func (h *Hub) DisconnectUser(userID int64) {
 	h.disconnectUser <- userID
 }
 
+// Presence returns every connected user's status by username.
+func (h *Hub) Presence() map[string]string {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	out := make(map[string]string, len(h.presence))
+	for _, p := range h.presence {
+		out[p.name] = p.status
+	}
+	return out
+}
+
+// send queues an event for the given users (nil: everyone).
+func (h *Hub) send(v any, to map[int64]bool) {
+	data, err := json.Marshal(v)
+	if err != nil {
+		log.Printf("Unable to marshal event: %v", err)
+		return
+	}
+	h.broadcast <- outbound{data: data, to: to}
+}
+
 // Run runs the hub
 func (h *Hub) Run() {
 	for {
@@ -60,14 +111,21 @@ func (h *Hub) Run() {
 			h.mu.Lock()
 			h.clients[client] = true
 			h.mu.Unlock()
+			h.updatePresence(client.UserID, client.Username)
 
 		case client := <-h.unregister:
+			h.drop(client)
+
+		case ch := <-h.setActive:
 			h.mu.Lock()
-			if _, ok := h.clients[client]; ok {
-				delete(h.clients, client)
-				close(client.send)
+			_, ok := h.clients[ch.client]
+			if ok {
+				ch.client.active = ch.active
 			}
 			h.mu.Unlock()
+			if ok {
+				h.updatePresence(ch.client.UserID, ch.client.Username)
+			}
 
 		case uid := <-h.disconnectUser:
 			// Collect matching clients under the lock, then close their
@@ -97,27 +155,78 @@ func (h *Hub) Run() {
 			}
 			h.mu.RUnlock()
 
-		case message := <-h.Broadcast:
-			var stale []*Client
-			h.mu.RLock()
-			for client := range h.clients {
-				select {
-				case client.send <- message:
-				default:
-					stale = append(stale, client)
-				}
-			}
-			h.mu.RUnlock()
-			if len(stale) > 0 {
-				h.mu.Lock()
-				for _, client := range stale {
-					if _, ok := h.clients[client]; ok {
-						delete(h.clients, client)
-						close(client.send)
-					}
-				}
-				h.mu.Unlock()
-			}
+		case out := <-h.broadcast:
+			h.deliver(out)
 		}
 	}
+}
+
+// deliver hands out an event; clients too slow to keep up are dropped.
+func (h *Hub) deliver(out outbound) {
+	var stale []*Client
+	h.mu.RLock()
+	for client := range h.clients {
+		if out.to != nil && !out.to[client.UserID] {
+			continue
+		}
+		select {
+		case client.send <- out.data:
+		default:
+			stale = append(stale, client)
+		}
+	}
+	h.mu.RUnlock()
+	for _, client := range stale {
+		go client.close() // the browser reconnects and resyncs
+		h.drop(client)
+	}
+}
+
+// drop unregisters a client and announces its user's new status.
+func (h *Hub) drop(client *Client) {
+	h.mu.Lock()
+	_, ok := h.clients[client]
+	if ok {
+		delete(h.clients, client)
+		close(client.send)
+	}
+	h.mu.Unlock()
+	if ok {
+		h.updatePresence(client.UserID, client.Username)
+	}
+}
+
+// updatePresence recomputes a user's status from their clients (active if
+// any tab is active, away if all are idle, offline if none is open) and
+// announces it to everyone when it changed.
+func (h *Hub) updatePresence(uid int64, name string) {
+	status := StatusOffline
+	h.mu.Lock()
+	for c := range h.clients {
+		if c.UserID != uid {
+			continue
+		}
+		if c.active {
+			status = StatusActive
+			break
+		}
+		status = StatusAway
+	}
+	prev, had := h.presence[uid]
+	changed := !had && status != StatusOffline || had && prev.status != status
+	if status == StatusOffline {
+		delete(h.presence, uid)
+	} else {
+		h.presence[uid] = userPresence{name: name, status: status}
+	}
+	h.mu.Unlock()
+	if !changed {
+		return
+	}
+	data, _ := json.Marshal(struct {
+		Type   string `json:"type"`
+		User   string `json:"user"`
+		Status string `json:"status"`
+	}{"presence", name, status})
+	h.deliver(outbound{data: data})
 }

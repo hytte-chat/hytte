@@ -68,7 +68,50 @@ func (d *DB) CreateUser(username, password string) (User, error) {
 	if err != nil {
 		return User{}, err
 	}
+	// A new user starts with every public channel read, not with "99+".
+	if _, err := d.sql.Exec(`
+		INSERT OR IGNORE INTO channel_reads (user_id, channel_id, last_read)
+		SELECT ?, c.id, COALESCE((SELECT MAX(m.id) FROM messages m WHERE m.channel_id = c.id), 0)
+		FROM channels c WHERE c.kind = 'channel'`, id); err != nil {
+		return User{}, fmt.Errorf("initializing read state: %w", err)
+	}
 	return User{ID: id, Username: username}, nil
+}
+
+// Usernames lists every user, sorted case-insensitively.
+func (d *DB) Usernames() ([]string, error) {
+	rows, err := d.sql.Query(`SELECT username FROM users ORDER BY username COLLATE NOCASE`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	return out, rows.Err()
+}
+
+// UserIDs resolves usernames (case-insensitive) to IDs. Any unknown name
+// makes it fail with ErrNotFound.
+func (d *DB) UserIDs(names []string) ([]int64, error) {
+	out := make([]int64, 0, len(names))
+	for _, n := range names {
+		var id int64
+		err := d.sql.QueryRow(`SELECT id FROM users WHERE username = ?`, strings.TrimSpace(n)).Scan(&id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, nil
 }
 
 // AuthenticateUser checks a username/password pair. On any mismatch it returns

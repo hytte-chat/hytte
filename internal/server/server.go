@@ -31,15 +31,6 @@ import (
 //go:embed static
 var staticFS embed.FS
 
-type ChatMessage struct {
-	ID            int
-	Author        string
-	Content       string
-	Time          string
-	Edited        bool
-	ReactionsJSON string
-}
-
 type PageData struct {
 	CSRFToken         string
 	Username          string
@@ -48,7 +39,6 @@ type PageData struct {
 	E2E               bool
 	Giphy             bool
 	V                 string // static asset version for cache busting
-	Chat              []ChatMessage
 	MaxUpload         int64
 }
 
@@ -155,6 +145,11 @@ func Run(cfg Config) error {
 	}
 	defer database.Close()
 
+	// A fresh #general follows the server's E2E default.
+	if err := database.EnsureGeneral(cfg.E2E); err != nil {
+		return fmt.Errorf("preparing #general: %w", err)
+	}
+
 	ch := chat.New(database)
 	hub := ws.NewHub(ch, cfg.GiphyKey)
 	go hub.Run()
@@ -200,17 +195,28 @@ func Run(cfg Config) error {
 	// WebSocket
 	mux.HandleFunc("GET /ws", auth.requireAuth(func(w http.ResponseWriter, r *http.Request) {
 		s, _ := sessionFrom(r)
-		ws.ServeWS(hub, w, r, s.ID, s.Username)
+		ws.ServeWS(hub, w, r, s.ID, s.Username, cfg.E2E)
 	}, false))
 
-	// Chat download
+	// Chat download: one channel, access-checked. E2E channels export
+	// ciphertext; the browser offers a decrypted export of its own.
 	mux.HandleFunc("GET /chat/download", auth.requireAuth(func(w http.ResponseWriter, r *http.Request) {
-		content, err := ch.Download()
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+		s, _ := sessionFrom(r)
+		id, _ := strconv.ParseInt(r.URL.Query().Get("channel"), 10, 64)
+		if id == 0 {
+			id = db.GeneralID
+		}
+		content, name, err := ch.Download(s.ID, id)
+		if errors.Is(err, chat.ErrForbidden) {
+			http.NotFound(w, r)
 			return
 		}
-		filename := fmt.Sprintf("%d-chat.json", time.Now().Unix())
+		if err != nil {
+			log.Printf("Export failed: %v", err)
+			http.Error(w, "export failed", http.StatusInternalServerError)
+			return
+		}
+		filename := fmt.Sprintf("%d-%s.json", time.Now().Unix(), name)
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
 		w.Write(content)
@@ -253,7 +259,14 @@ func Run(cfg Config) error {
 				http.Error(w, "invalid filename", http.StatusBadRequest)
 				return
 			}
-			stored := fmt.Sprintf("%d-%s", time.Now().UnixNano(), clean)
+			// A random prefix makes upload URLs unguessable: files posted in
+			// private channels and DMs are only found through the message.
+			prefix, err := db.RandomToken()
+			if err != nil {
+				http.Error(w, "internal error", http.StatusInternalServerError)
+				return
+			}
+			stored := prefix + "-" + clean
 			finalPath := filepath.Join(uploadDir, stored)
 
 			dst, err := os.Create(finalPath)
@@ -311,31 +324,6 @@ func Run(cfg Config) error {
 	// Index page
 	mux.HandleFunc("GET /{$}", auth.requireAuth(func(w http.ResponseWriter, r *http.Request) {
 		s, _ := sessionFrom(r)
-		messages, err := ch.GetEntries()
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-
-		chatMessages := make([]ChatMessage, len(messages))
-		for i, m := range messages {
-			reactionsJSON := "{}"
-			if m.Reactions != nil {
-				b, err := json.Marshal(m.Reactions)
-				if err == nil {
-					reactionsJSON = string(b)
-				}
-			}
-			chatMessages[i] = ChatMessage{
-				ID:            m.ID,
-				Author:        m.Author,
-				Content:       m.Content,
-				Time:          m.Time,
-				Edited:        m.Edited,
-				ReactionsJSON: reactionsJSON,
-			}
-		}
-
 		data := PageData{
 			CSRFToken:         s.CSRFToken,
 			Username:          s.Username,
@@ -344,7 +332,6 @@ func Run(cfg Config) error {
 			E2E:               cfg.E2E,
 			Giphy:             cfg.GiphyKey != "",
 			V:                 static.version,
-			Chat:              chatMessages,
 			MaxUpload:         cfg.MaxUpload,
 		}
 

@@ -1,24 +1,36 @@
-// End-to-end encryption for hytte (shared room passphrase).
+// End-to-end encryption for hytte: one key per encrypted conversation.
 //
-// Everyone who knows the passphrase derives the same AES-256-GCM key with
-// PBKDF2-SHA256. Message bodies are encrypted in the browser before they are
-// sent; the server only ever stores and relays "ENC:<base64(iv|ciphertext)>".
+// Everyone who knows a channel's passphrase derives the same AES-256-GCM key
+// with PBKDF2-SHA256 and the channel's random salt (stored on the server; a
+// salt isn't secret). Message bodies are encrypted in the browser; the server
+// only stores and relays "ENC:<base64(iv|ciphertext)>".
 //
-// The CryptoKey lives in this module only and is non-extractable. The
-// passphrase itself is never stored. If the user ticks "remember for this
-// tab", the derived key bytes are kept in sessionStorage (scoped to the tab,
-// cleared when it closes) so a reload doesn't re-run 600k PBKDF2 iterations.
+// Each channel also stores a "check": a known string encrypted with its key.
+// It lets the browser reject a wrong passphrase even in an empty channel.
+//
+// Where a key is kept is the user's choice when unlocking:
+//   "memory"  this page only; gone on reload
+//   "session" this tab (sessionStorage, raw key bytes); gone when it closes
+//   "device"  this browser profile (IndexedDB, a non-extractable CryptoKey),
+//             so the service worker can decrypt notifications and the device
+//             can keep a search index. Removed with "forget" and on logout.
+//
+// Channels migrated from hytte's single-room E2E have no salt; they use the
+// old fixed salt so existing history stays readable.
 (function () {
 "use strict";
 
 var PREFIX = "ENC:";
 var ITERATIONS = 600000;
-// A fixed salt is deliberate: every member must derive the same key from the
-// same passphrase without any server-side coordination.
-var SALT = new TextEncoder().encode("hytte/e2e/v1");
-var STORAGE_KEY = "hytte-e2e-key";
+var LEGACY_SALT = new TextEncoder().encode("hytte/e2e/v1");
+var LEGACY_STORAGE_KEY = "hytte-e2e-key";
+var CHECK_TEXT = "hytte-check-v1";
+var IDB_NAME = "hytte-e2e";
+var IDB_STORE = "keys";
 
-var currentKey = null;
+var keys = new Map(); // channel id -> { key: CryptoKey, mode: string }
+
+function storageKey(id) { return "hytte-e2e-key:" + id; }
 
 function bytesToB64(bytes) {
   var s = "";
@@ -40,14 +52,17 @@ function importRaw(raw) {
   return crypto.subtle.importKey("raw", raw, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
 }
 
-// deriveKey(passphrase) -> Promise<{ key: CryptoKey, raw: Uint8Array }>
-function deriveKey(passphrase) {
-  var enc = new TextEncoder();
+function saltBytes(saltB64) {
+  return saltB64 ? b64ToBytes(saltB64) : LEGACY_SALT;
+}
+
+// derive(passphrase, saltB64) -> Promise<{ key, raw }>
+function derive(passphrase, saltB64) {
   return crypto.subtle
-    .importKey("raw", enc.encode(passphrase), "PBKDF2", false, ["deriveBits"])
+    .importKey("raw", new TextEncoder().encode(passphrase), "PBKDF2", false, ["deriveBits"])
     .then(function (base) {
       return crypto.subtle.deriveBits(
-        { name: "PBKDF2", salt: SALT, iterations: ITERATIONS, hash: "SHA-256" },
+        { name: "PBKDF2", salt: saltBytes(saltB64), iterations: ITERATIONS, hash: "SHA-256" },
         base,
         256
       );
@@ -62,8 +77,8 @@ function isEncrypted(s) {
   return typeof s === "string" && s.indexOf(PREFIX) === 0;
 }
 
-// encryptMessage(key, plaintext) -> Promise<"ENC:...">
-function encryptMessage(key, plaintext) {
+// encrypt(key, plaintext) -> Promise<"ENC:...">
+function encrypt(key, plaintext) {
   var iv = crypto.getRandomValues(new Uint8Array(12));
   return crypto.subtle
     .encrypt({ name: "AES-GCM", iv: iv }, key, new TextEncoder().encode(plaintext))
@@ -76,9 +91,9 @@ function encryptMessage(key, plaintext) {
     });
 }
 
-// decryptMessage(key, encoded) -> Promise<string|null>; null on wrong key or
+// decrypt(key, encoded) -> Promise<string|null>; null on a wrong key or
 // malformed input (GCM authentication fails).
-function decryptMessage(key, encoded) {
+function decrypt(key, encoded) {
   if (!key || !isEncrypted(encoded)) return Promise.resolve(null);
   var data;
   try {
@@ -93,58 +108,167 @@ function decryptMessage(key, encoded) {
     .catch(function () { return null; });
 }
 
-// ── Module key state ──────────────────────────────────────────────────────
+function makeCheck(key) { return encrypt(key, CHECK_TEXT); }
 
-function hasKey() { return currentKey !== null; }
-function getKey() { return currentKey; }
+function verify(key, check) {
+  return decrypt(key, check).then(function (p) { return p === CHECK_TEXT; });
+}
 
-// unlock(passphrase, remember) -> Promise<CryptoKey>; sets the module key.
-// candidates are existing ciphertexts used to check the passphrase: if any are
-// given and none decrypt, the promise rejects instead of accepting a wrong key.
-function unlock(passphrase, remember, candidates) {
-  return deriveKey(passphrase).then(function (res) {
-    var sample = (candidates || []).filter(isEncrypted).slice(-5);
-    var check = sample.length
-      ? Promise.all(sample.map(function (c) { return decryptMessage(res.key, c); }))
-          .then(function (out) { return out.some(function (p) { return p !== null; }); })
-      : Promise.resolve(true);
-    return check.then(function (ok) {
-      if (!ok) throw new Error("Wrong passphrase — it doesn't decrypt existing messages");
-      currentKey = res.key;
-      try {
-        if (remember) sessionStorage.setItem(STORAGE_KEY, bytesToB64(res.raw));
-        else sessionStorage.removeItem(STORAGE_KEY);
-      } catch (_) { /* storage unavailable */ }
-      return res.key;
+// newSecret(passphrase) -> Promise<{ key, raw, salt, check }> for a new channel.
+function newSecret(passphrase) {
+  var salt = bytesToB64(crypto.getRandomValues(new Uint8Array(16)));
+  return derive(passphrase, salt).then(function (res) {
+    return makeCheck(res.key).then(function (check) {
+      return { key: res.key, raw: res.raw, salt: salt, check: check };
     });
   });
 }
 
-// restore() -> Promise<boolean>; re-imports a key remembered for this tab.
-function restore() {
-  var b64 = null;
-  try { b64 = sessionStorage.getItem(STORAGE_KEY); } catch (_) { /* ignore */ }
-  if (!b64) return Promise.resolve(false);
-  return importRaw(b64ToBytes(b64))
-    .then(function (key) { currentKey = key; return true; })
-    .catch(function () { return false; });
+// ── IndexedDB (mode "device") ─────────────────────────────────────────────
+
+function idb() {
+  return new Promise(function (resolve, reject) {
+    if (!window.indexedDB) return reject(new Error("IndexedDB unavailable"));
+    var req = indexedDB.open(IDB_NAME, 1);
+    req.onupgradeneeded = function () { req.result.createObjectStore(IDB_STORE); };
+    req.onsuccess = function () { resolve(req.result); };
+    req.onerror = function () { reject(req.error); };
+  });
 }
 
-function lock() {
-  currentKey = null;
-  try { sessionStorage.removeItem(STORAGE_KEY); } catch (_) { /* ignore */ }
+function idbRun(mode, fn) {
+  return idb().then(function (db) {
+    return new Promise(function (resolve, reject) {
+      var tx = db.transaction(IDB_STORE, mode);
+      var res = fn(tx.objectStore(IDB_STORE));
+      tx.oncomplete = function () { db.close(); resolve(res && res.result); };
+      tx.onerror = function () { db.close(); reject(tx.error); };
+    });
+  });
+}
+
+function idbGet(id) { return idbRun("readonly", function (s) { return s.get(id); }).catch(function () { return null; }); }
+function idbPut(id, key) { return idbRun("readwrite", function (s) { s.put({ key: key }, id); }); }
+function idbDel(id) { return idbRun("readwrite", function (s) { s.delete(id); }).catch(function () {}); }
+function idbClear() { return idbRun("readwrite", function (s) { s.clear(); }).catch(function () {}); }
+
+// ── Key state per channel ─────────────────────────────────────────────────
+
+function hasKey(id) { return keys.has(id); }
+function getKey(id) { var k = keys.get(id); return k ? k.key : null; }
+function modeOf(id) { var k = keys.get(id); return k ? k.mode : null; }
+
+function sessionSet(id, raw) {
+  try { sessionStorage.setItem(storageKey(id), bytesToB64(raw)); } catch (_) { /* unavailable */ }
+}
+function sessionDel(id) {
+  try { sessionStorage.removeItem(storageKey(id)); } catch (_) { /* unavailable */ }
+}
+
+// adopt(id, key, raw, mode) keeps a key in the chosen place.
+function adopt(id, key, raw, mode) {
+  keys.set(id, { key: key, mode: mode });
+  sessionDel(id);
+  var p = idbDel(id);
+  if (mode === "session") sessionSet(id, raw);
+  if (mode === "device") p = p.then(function () { return idbPut(id, key); });
+  return p.then(function () { return key; });
+}
+
+// unlock(ch, passphrase, mode, candidates) -> Promise<{ key, check }>.
+// With a check value the passphrase must match it. A channel without one
+// (legacy) is checked against existing ciphertexts instead; then the result
+// carries a fresh check for the caller to store on the server.
+function unlock(ch, passphrase, mode, candidates) {
+  return derive(passphrase, ch.salt).then(function (res) {
+    var ok;
+    if (ch.check) {
+      ok = verify(res.key, ch.check);
+    } else {
+      var sample = (candidates || []).filter(isEncrypted).slice(-5);
+      ok = sample.length
+        ? Promise.all(sample.map(function (c) { return decrypt(res.key, c); }))
+            .then(function (out) { return out.some(function (p) { return p !== null; }); })
+        : Promise.resolve(true);
+    }
+    return ok.then(function (good) {
+      if (!good) throw new Error("Wrong passphrase");
+      return adopt(ch.id, res.key, res.raw, mode).then(function () {
+        if (ch.check) return { key: res.key, check: null };
+        return makeCheck(res.key).then(function (check) { return { key: res.key, check: check }; });
+      });
+    });
+  });
+}
+
+// restore(ch) -> Promise<boolean>: finds a key kept for this channel in this
+// tab or on this device. The old single-room key is taken over for the
+// legacy #general.
+function restore(ch) {
+  if (keys.has(ch.id)) return Promise.resolve(true);
+  var b64 = null;
+  try { b64 = sessionStorage.getItem(storageKey(ch.id)); } catch (_) { /* ignore */ }
+  var legacy = false;
+  if (!b64 && !ch.salt) {
+    try { b64 = sessionStorage.getItem(LEGACY_STORAGE_KEY); legacy = !!b64; } catch (_) { /* ignore */ }
+  }
+  var accept = function (key, mode) {
+    var ok = ch.check ? verify(key, ch.check) : Promise.resolve(true);
+    return ok.then(function (good) {
+      if (!good) return false;
+      keys.set(ch.id, { key: key, mode: mode });
+      return true;
+    });
+  };
+  if (b64) {
+    var raw = b64ToBytes(b64);
+    return importRaw(raw).then(function (key) {
+      return accept(key, "session").then(function (ok) {
+        if (ok && legacy) {
+          sessionSet(ch.id, raw);
+          try { sessionStorage.removeItem(LEGACY_STORAGE_KEY); } catch (_) { /* ignore */ }
+        }
+        return ok;
+      });
+    }).catch(function () { return false; });
+  }
+  return idbGet(ch.id).then(function (rec) {
+    return rec && rec.key ? accept(rec.key, "device") : false;
+  });
+}
+
+function forget(id) {
+  keys.delete(id);
+  sessionDel(id);
+  return idbDel(id);
+}
+
+// forgetAll wipes every key this browser holds (logout).
+function forgetAll() {
+  keys.clear();
+  try {
+    for (var i = sessionStorage.length - 1; i >= 0; i--) {
+      var k = sessionStorage.key(i);
+      if (k && k.indexOf("hytte-e2e-key") === 0) sessionStorage.removeItem(k);
+    }
+  } catch (_) { /* ignore */ }
+  return idbClear();
 }
 
 window.E2E = {
   supported: !!(window.crypto && crypto.subtle),
-  deriveKey: deriveKey,
-  encryptMessage: encryptMessage,
-  decryptMessage: decryptMessage,
   isEncrypted: isEncrypted,
+  encrypt: encrypt,
+  decrypt: decrypt,
+  newSecret: newSecret,
+  verify: verify,
+  unlock: unlock,
+  adopt: adopt,
+  restore: restore,
   hasKey: hasKey,
   getKey: getKey,
-  unlock: unlock,
-  restore: restore,
-  lock: lock,
+  modeOf: modeOf,
+  forget: forget,
+  forgetAll: forgetAll,
 };
 })();

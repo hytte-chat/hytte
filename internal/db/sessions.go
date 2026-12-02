@@ -96,6 +96,11 @@ func (d *DB) DeleteOtherSessions(userID int64, keepToken string) error {
 	return err
 }
 
+// RandomToken returns 128 random bits in hex, e.g. for unguessable file names.
+func RandomToken() (string, error) {
+	return randomHex(16)
+}
+
 // RandomPassword returns a random password suitable for an initial login.
 func RandomPassword() (string, error) {
 	return randomHex(10)

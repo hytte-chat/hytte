@@ -75,6 +75,15 @@ func main() {
 		return
 	}
 
+	// A tunnel means a third party terminates TLS and could read every
+	// message, so new channels are encrypted by default unless --e2e was
+	// given explicitly (--e2e=false opts out).
+	e2eSet := false
+	flag.Visit(func(f *flag.Flag) { e2eSet = e2eSet || f.Name == "e2e" })
+	if cfg.Tunnel && !e2eSet {
+		cfg.E2E = true
+	}
+
 	cfg.LEDomains = splitList(leDomains)
 	if (cfg.CertFile == "") != (cfg.KeyFile == "") {
 		log.Fatal("--cert and --key must be given together")
@@ -116,8 +125,9 @@ Server options:
                            cloudflared is installed (fast), else localhost.run (slow)
 
 Chat options:
-      --e2e                End-to-end encrypt messages in the browser with a
-                           shared room passphrase (needs HTTPS or localhost)
+      --e2e                New channels are end-to-end encrypted by default (each with
+                           its own passphrase; needs HTTPS or localhost). On by
+                           default with --tunnel; --e2e=false turns that off
       --persist-images     Write pasted images to disk instead of inlining them
       --giphy-key          Giphy API key, enables /giphy             (env: GIPHY_API_KEY)
 
