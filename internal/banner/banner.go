@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/patrickhener/hytte/internal/server"
+	"hyttechat.com/hytte/internal/server"
 )
 
 var cabin = []string{

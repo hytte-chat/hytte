@@ -21,11 +21,11 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/patrickhener/hytte/internal/certs"
-	"github.com/patrickhener/hytte/internal/chat"
-	"github.com/patrickhener/hytte/internal/db"
-	"github.com/patrickhener/hytte/internal/tunnel"
-	"github.com/patrickhener/hytte/internal/ws"
+	"hyttechat.com/hytte/internal/certs"
+	"hyttechat.com/hytte/internal/chat"
+	"hyttechat.com/hytte/internal/db"
+	"hyttechat.com/hytte/internal/tunnel"
+	"hyttechat.com/hytte/internal/ws"
 )
 
 //go:embed static

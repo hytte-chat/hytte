@@ -10,8 +10,8 @@ import (
 	"runtime/debug"
 	"strings"
 
-	"github.com/patrickhener/hytte/internal/banner"
-	"github.com/patrickhener/hytte/internal/server"
+	"hyttechat.com/hytte/internal/banner"
+	"hyttechat.com/hytte/internal/server"
 )
 
 // version is set at build time with -ldflags "-X main.version=v1.2.3";

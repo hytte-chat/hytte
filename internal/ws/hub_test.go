@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/patrickhener/hytte/internal/chat"
-	"github.com/patrickhener/hytte/internal/db"
+	"hyttechat.com/hytte/internal/chat"
+	"hyttechat.com/hytte/internal/db"
 )
 
 // fakeConn is a Conn whose Read blocks until Close is called, like a real

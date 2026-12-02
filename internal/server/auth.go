@@ -10,7 +10,7 @@ import (
 	"net/url"
 	"time"
 
-	"github.com/patrickhener/hytte/internal/db"
+	"hyttechat.com/hytte/internal/db"
 )
 
 const sessionCookie = "hytte-session"

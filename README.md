@@ -93,7 +93,7 @@ Run `hytte -h` for every option.
 ## 🧱 Building from source
 
 ```sh
-git clone https://github.com/patrickhener/hytte && cd hytte
+git clone https://github.com/hytte-chat/hytte && cd hytte
 go build -ldflags "-X main.version=v1.0.0"
 ```
 

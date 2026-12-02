@@ -1,4 +1,4 @@
-module github.com/patrickhener/hytte
+module hyttechat.com/hytte
 
 go 1.26.0
 
