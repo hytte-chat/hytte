@@ -184,15 +184,20 @@ function paintAvatars(root) {
 // PREFERENCES: theme, density, notification level, account link previews
 // ══════════════════════════════════════════════════════════════════════════════
 
-var NOTIFY_KEY = "hytte-notify";
-var NOTIFY_LABELS = { off: "Off", mentions: "Mentions & DMs", all: "All messages" };
+var NOTIFY_LABELS = { all: "All messages", mentions: "Mentions & DMs", nothing: "Nothing" };
 
-function notifyLevel() {
-  var v = localStorage.getItem(NOTIFY_KEY);
-  if (v === "1") v = "all"; // before channels: on/off
-  if (v === "0" || !v) v = "off";
-  if (v !== "off" && (!("Notification" in window) || Notification.permission !== "granted")) v = "off";
-  return v;
+// Notification settings live on the server (Phase 8); keywords are sealed
+// to the user's own key and opened here into S.keywords.
+function notifySettings() {
+  return (S.notify && S.notify.settings) || { desktop: "mentions", push: "mentions", sound: true, soundName: "chime", volume: 60 };
+}
+
+function channelLevel(ch, kind) {
+  return NotifyRules.effectiveLevel(notifySettings()[kind || "desktop"], S.notify && S.notify.channels[ch.id]);
+}
+
+function desktopAllowed() {
+  return "Notification" in window && Notification.permission === "granted";
 }
 
 // previewsOn: account-level link preview setting (D5.4, D6.5). Off: only
@@ -212,7 +217,7 @@ function applyLinkPreviews(on) {
 }
 
 function updateMenuLabels() {
-  $("notify-level").textContent = NOTIFY_LABELS[notifyLevel()];
+  $("notify-level").textContent = NOTIFY_LABELS[notifySettings().desktop] || "";
   $("density-label").textContent = document.body.classList.contains("density-cards") ? "Cards" : "Compact";
   $("theme-label").textContent = document.documentElement.dataset.theme === "light" ? "Light" : "Dark";
 }
@@ -239,26 +244,6 @@ function toggleDensity() {
   document.body.classList.toggle("density-compact", !cards);
   localStorage.setItem("hytte-density", cards ? "cards" : "compact");
   updateMenuLabels();
-}
-
-function cycleNotify() {
-  if (!("Notification" in window)) {
-    toast("Notifications aren't supported in this browser", "error");
-    return;
-  }
-  var order = ["off", "mentions", "all"];
-  var next = order[(order.indexOf(notifyLevel()) + 1) % order.length];
-  var apply = function () {
-    if (next !== "off" && Notification.permission !== "granted") {
-      toast("Notification permission denied", "error");
-      next = "off";
-    }
-    localStorage.setItem(NOTIFY_KEY, next);
-    updateMenuLabels();
-    toast("Notifications: " + NOTIFY_LABELS[next], "success");
-  };
-  if (next !== "off" && Notification.permission === "default") Notification.requestPermission().then(apply);
-  else apply();
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
@@ -429,6 +414,7 @@ var HANDLERS = {
   keyRequests: onKeyRequests,
   user: onUser,
   prefs: onPrefs,
+  notifySettings: applyNotify,
 };
 
 function storeProfile(u) {
@@ -495,6 +481,7 @@ function onHello(h) {
   addWrapped(h.keys || []);
   S.requests = h.requests || [];
   S.helloSeen = true;
+  if (!S.notify) loadNotify();
   sendPresence(true);
   updateTopbarMe();
   renderSidebar();
@@ -578,6 +565,7 @@ function sideItem(ch) {
   a.className = "side-item";
   a.classList.toggle("active", ch.id === S.current);
   a.classList.toggle("unread", (ch.unread || 0) > 0 || (ch.threadUnread || 0) > 0);
+  a.classList.toggle("muted", !!(S.notify && S.notify.channels[ch.id] === "nothing"));
   var icon;
   if (ch.kind === "dm") {
     var other = (ch.members || []).filter(function (m) { return m !== S.me; })[0] || S.me;
@@ -870,7 +858,7 @@ function buildMessage(msg, ch, ctx) {
   var body = card.querySelector(".msg-body");
   body._msg = msg;
   card._rendered = renderBody(body, ch).then(function (plain) {
-    card.classList.toggle("mentioned", plain !== null && !isOwn(msg.author) && mentionsMe(plain));
+    card.classList.toggle("mentioned", plain !== null && !isOwn(msg.author) && (mentionsMe(plain) || !!keywordMe(plain)));
     return plain;
   });
   renderReactions(card, msg.reactions || {});
@@ -1014,7 +1002,7 @@ function rerenderChannel(ch) {
   document.querySelectorAll('.msg[data-channel="' + ch.id + '"] .msg-body').forEach(function (b) {
     var card = b.closest(".msg");
     var p = renderBody(b, ch).then(function (plain) {
-      card.classList.toggle("mentioned", plain !== null && !isOwn(card.dataset.author) && mentionsMe(plain));
+      card.classList.toggle("mentioned", plain !== null && !isOwn(card.dataset.author) && (mentionsMe(plain) || !!keywordMe(plain)));
     });
     all.push(p);
   });
@@ -1409,7 +1397,7 @@ function onChatMessage(msg) {
   if (viewing) scheduleMarkRead(ch);
   plainP.then(function (plain) {
     if (isOwn(msg.author)) return;
-    if (!viewing && plain !== null && mentionsMe(plain, true)) {
+    if (!viewing && plain !== null && (mentionsMe(plain, true) || keywordMe(plain))) {
       ch.mentions = (ch.mentions || 0) + 1;
       renderSidebar();
     }
@@ -1743,6 +1731,7 @@ function markSeen(ch) {
     ch.mentions = 0;
     renderSidebar();
   }
+  closeNotificationsFor(ch);
   scheduleMarkRead(ch);
 }
 
@@ -1766,23 +1755,31 @@ function plainPreview(raw) {
 }
 
 function maybeNotify(ch, msg, plain) {
-  var level = notifyLevel();
-  if (level === "off" || isOwn(msg.author)) return;
+  if (isOwn(msg.author)) return;
   var threadOpen = S.thread && S.thread.root === msg.parent;
   var viewing = pageVisible() && S.current === ch.id && (!msg.parent || threadOpen);
   if (viewing) return;
-  var follows = msg.parent && (msg.followers || []).indexOf(S.me) >= 0;
-  var mentioned = plain !== null && mentionsMe(plain, true);
-  if (msg.parent && !follows && !mentioned && level !== "all") return;
-  var relevant = level === "all" || isDM(ch) || follows || mentioned;
-  if (!relevant) return;
+  var verdict = NotifyRules.decide({
+    level: channelLevel(ch, "desktop"),
+    direct: isDM(ch),
+    follows: !!msg.parent && (msg.followers || []).indexOf(S.me) >= 0,
+    mentioned: plain !== null && mentionsMe(plain, true),
+    keyword: plain !== null && !!keywordMe(plain),
+  });
+  if (verdict !== "loud") return;
+  var st = notifySettings();
+  if (st.sound && window.Sounds) Sounds.play(st.soundName, st.volume);
+  if (!desktopAllowed()) return;
   try {
     var where = channelLabel(ch) + (msg.parent ? " (thread)" : "");
-    var n = new Notification(msg.author + " · " + where, {
+    // Same tag as the service worker's push: one notification per message.
+    var n = new Notification(displayName(msg.author) + " · " + where, {
       body: plain === null ? "🔒 encrypted message" : plainPreview(plain) || "(no text)",
       icon: "/static/images/icon-192.png",
       tag: "hytte-" + msg.id,
+      silent: true, // the sound above follows the user's choice
     });
+    n._channel = ch.id;
     liveNotifications.push(n);
     var drop = function () {
       var i = liveNotifications.indexOf(n);
@@ -3143,6 +3140,270 @@ function downloadText(name, text) {
   setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
 }
 
+// ══════════════════════════════════════════════════════════════════════════════
+// NOTIFICATIONS: settings, keywords, sounds, Web Push on this device (Phase 8)
+// ══════════════════════════════════════════════════════════════════════════════
+
+var PUSH_KEY = "hytte-push"; // this device wants push
+S.keywords = [];
+
+function loadNotify() {
+  return fetch("/notify", { credentials: "same-origin" }).then(function (r) {
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    return r.json();
+  }).then(function (st) {
+    applyNotify(st);
+    syncPush();
+  }).catch(function (err) { console.warn("notification settings:", err); });
+}
+
+function applyNotify(st) {
+  var prevKw = S.notify && S.notify.settings.keywords;
+  S.notify = { settings: st.settings, channels: st.channels || {}, vapid: st.vapid || (S.notify && S.notify.vapid) || "" };
+  updateMenuLabels();
+  renderSidebar();
+  if (st.settings.keywords === prevKw) return;
+  openKeywords(st.settings.keywords).then(function (list) {
+    S.keywords = list;
+    S.channels.forEach(function (ch) { if (ch.loaded) rerenderChannel(ch); });
+  });
+}
+
+function myPublicDH() {
+  var k = S.ident && S.keyOwner && S.keyOwner.get(S.ident.keyId);
+  return k ? k.dh : "";
+}
+
+function openKeywords(sealed) {
+  if (!sealed) return Promise.resolve([]);
+  return unlockIdentity().then(function (id) {
+    return E2E.openForSelf(id.dh, myPublicDH(), id.keyId, "notify-keywords", sealed);
+  }).then(NotifyRules.parseKeywords, function () { return []; });
+}
+
+function sealKeywords(list) {
+  if (!list.length) return Promise.resolve("");
+  return unlockIdentity().then(function (id) {
+    return E2E.sealForSelf(id.dh, myPublicDH(), id.keyId, "notify-keywords", list.join("\n"));
+  });
+}
+
+function keywordMe(plain) { return NotifyRules.keywordHit(plain, S.keywords); }
+
+function closeNotificationsFor(ch) {
+  liveNotifications.slice().forEach(function (n) {
+    if (n._channel === ch.id) n.close();
+  });
+  if (!("serviceWorker" in navigator) || !navigator.serviceWorker.getRegistration) return;
+  navigator.serviceWorker.getRegistration().then(function (reg) {
+    if (!reg || !reg.getNotifications) return;
+    return reg.getNotifications().then(function (list) {
+      list.forEach(function (n) { if (n.data && n.data.channel === ch.id) n.close(); });
+    });
+  }).catch(function () {});
+}
+
+// ── Web Push on this device ─────────────────────────────────────────────────
+
+function pushSupported() {
+  return "serviceWorker" in navigator && "PushManager" in window && window.isSecureContext;
+}
+
+function vapidBytes(b64) {
+  var s = b64.replace(/-/g, "+").replace(/_/g, "/");
+  while (s.length % 4) s += "=";
+  var bin = atob(s), out = new Uint8Array(bin.length);
+  for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function pushRegistration() {
+  return navigator.serviceWorker.register("/sw.js").then(function () { return navigator.serviceWorker.ready; });
+}
+
+// pushState: "unsupported" | "public" (keys not kept on this device) |
+// "denied" | "on" | "off".
+function pushState() {
+  if (!pushSupported() || !S.notify || !S.notify.vapid) return Promise.resolve("unsupported");
+  return Keystore.peek(S.me).then(function (kept) {
+    if (!kept) return "public";
+    if (Notification.permission === "denied") return "denied";
+    if (localStorage.getItem(PUSH_KEY) !== "1") return "off";
+    return navigator.serviceWorker.getRegistration("/").then(function (reg) {
+      return reg ? reg.pushManager.getSubscription() : null;
+    }).then(function (sub) { return sub ? "on" : "off"; });
+  });
+}
+
+function subscribePush() {
+  return pushRegistration().then(function (reg) {
+    return reg.pushManager.getSubscription().then(function (sub) {
+      return sub || reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: vapidBytes(S.notify.vapid) });
+    });
+  }).then(function (sub) { return apiPost("/push/subscribe", sub.toJSON()); });
+}
+
+// syncPush ties this device's subscription to the current session (a new
+// login, or the old session expired) when push is on here.
+function syncPush() {
+  if (localStorage.getItem(PUSH_KEY) !== "1" || !pushSupported() || !S.notify || !S.notify.vapid) return;
+  if (Notification.permission !== "granted") return;
+  Keystore.peek(S.me).then(function (kept) {
+    if (kept) return subscribePush();
+  }).catch(function (err) { console.warn("push:", err); });
+}
+
+function stopPush() {
+  localStorage.removeItem(PUSH_KEY);
+  if (!pushSupported()) return Promise.resolve();
+  return navigator.serviceWorker.getRegistration("/").then(function (reg) {
+    return reg && reg.pushManager.getSubscription();
+  }).then(function (sub) {
+    if (!sub) return;
+    var endpoint = sub.endpoint;
+    return sub.unsubscribe().then(function () { return apiPost("/push/unsubscribe", { endpoint: endpoint }); });
+  });
+}
+
+function togglePush(on, el) {
+  var p;
+  if (!on) {
+    p = stopPush();
+  } else {
+    p = Notification.requestPermission().then(function (perm) {
+      if (perm !== "granted") throw new Error("Notifications are blocked for this site in the browser settings");
+      localStorage.setItem(PUSH_KEY, "1");
+      return subscribePush();
+    });
+  }
+  if (el) el.disabled = true;
+  p.then(function () {
+    toast(on ? "Push notifications are on for this device" : "Push notifications are off for this device", "success");
+  }, function (err) {
+    if (on) localStorage.removeItem(PUSH_KEY);
+    toast(err.message || "Push failed", "error");
+  }).then(renderPushStatus);
+}
+
+var PUSH_TEXT = {
+  unsupported: "This browser or address can't receive push notifications (needs https:// or localhost).",
+  public: "Not on a public computer: this device doesn't keep your keys, so it couldn't decrypt them.",
+  denied: "Notifications are blocked for this site in the browser settings.",
+  on: "On for this device — you'll get notifications when hytte is closed.",
+  off: "Off for this device.",
+};
+
+function renderPushStatus() {
+  var box = $("push-status");
+  if (!box) return;
+  pushState().then(function (st) {
+    box.querySelector(".mfa-sub").textContent = PUSH_TEXT[st];
+    var btn = box.querySelector("button");
+    btn.hidden = st !== "on" && st !== "off";
+    btn.dataset.act = st === "on" ? "push-disable" : "push-enable";
+    btn.textContent = st === "on" ? "Turn off" : "Turn on";
+    btn.className = "btn btn-sm" + (st === "on" ? "" : " btn-accent");
+    btn.disabled = false;
+  });
+}
+
+function desktopStatusText() {
+  if (!("Notification" in window)) return "This browser doesn't support notifications.";
+  if (Notification.permission === "granted") return "Allowed in this browser.";
+  if (Notification.permission === "denied") return "Blocked in the browser settings: only sounds play.";
+  return "Not allowed yet in this browser.";
+}
+
+function askDesktopPermission() {
+  if (!("Notification" in window)) return;
+  Notification.requestPermission().then(function () {
+    var el = $("desktop-status");
+    if (el) {
+      el.querySelector(".mfa-sub").textContent = desktopStatusText();
+      el.querySelector("button").hidden = Notification.permission !== "default";
+    }
+  });
+}
+
+function previewSound() {
+  var f = $("dialog-form");
+  Sounds.play(f.soundName.value, Number(f.volume.value));
+}
+
+function levelOptions(selected) {
+  return ["all", "mentions", "nothing"].map(function (l) {
+    return '<option value="' + l + '"' + (l === selected ? " selected" : "") + ">" + NOTIFY_LABELS[l] + "</option>";
+  }).join("");
+}
+
+function openNotifySettings() {
+  if (!S.notify) { loadNotify(); toast("Loading settings…", "info"); return; }
+  var st = notifySettings();
+  var html = '<div class="mfa notify">' +
+    '<section class="mfa-section"><label class="auth-field"><span>Desktop notifications (open tab)</span>' +
+    '<select class="auth-input" name="desktop">' + levelOptions(st.desktop) + "</select></label>" +
+    '<div class="mfa-row" id="desktop-status"><div class="mfa-sub">' + esc(desktopStatusText()) + "</div>" +
+    '<button type="button" class="btn btn-sm" data-act="desktop-allow"' + (("Notification" in window) && Notification.permission === "default" ? "" : " hidden") + ">Allow</button></div></section>" +
+
+    '<section class="mfa-section"><label class="auth-field"><span>Push notifications (phone, closed tab)</span>' +
+    '<select class="auth-input" name="push">' + levelOptions(st.push) + "</select></label>" +
+    '<div class="mfa-row" id="push-status"><div class="mfa-sub">…</div><button type="button" class="btn btn-sm" hidden>Turn on</button></div>' +
+    '<p class="modal-note">Messages are end-to-end encrypted, so your device decrypts each push itself. Below “All messages”, other messages show only as a quiet “new messages” summary per conversation.</p></section>' +
+
+    '<section class="mfa-section"><label class="modal-check"><input type="checkbox" name="sound"' + (st.sound ? " checked" : "") + "><span>Play a sound</span></label>" +
+    '<div class="notify-sound"><select class="auth-input" name="soundName">' +
+    Sounds.names.map(function (n) { return '<option value="' + n + '"' + (n === st.soundName ? " selected" : "") + ">" + esc(Sounds.label(n)) + "</option>"; }).join("") +
+    '</select><input type="range" name="volume" min="0" max="100" step="5" value="' + Number(st.volume) + '" aria-label="Volume">' +
+    '<button type="button" class="btn btn-sm" data-act="notify-preview">Preview</button></div></section>' +
+
+    '<section class="mfa-section"><label class="auth-field"><span>Keywords</span>' +
+    '<textarea class="auth-input" name="keywords" rows="3" maxlength="3000" placeholder="One per line, e.g. deploy, release notes">' + esc(S.keywords.join("\n")) + "</textarea></label>" +
+    '<p class="modal-note">Messages with these words are highlighted and notify you, like a mention. Whole words, any case. They\'re encrypted to your own key, so the server can\'t read them.</p></section>' +
+    "</div>";
+  dialog("Notifications", html, "Save", "Cancel", true).then(function (f) {
+    if (!f) return;
+    var list = NotifyRules.parseKeywords(f.keywords.value);
+    return sealKeywords(list).then(function (sealed) {
+      var next = {
+        desktop: f.desktop.value, push: f.push.value, sound: f.sound.checked,
+        soundName: f.soundName.value, volume: Number(f.volume.value), keywords: sealed,
+      };
+      return apiPost("/notify", next).then(function () {
+        S.keywords = list;
+        if (S.notify) S.notify.settings = next;
+        updateMenuLabels();
+        S.channels.forEach(function (ch) { if (ch.loaded) rerenderChannel(ch); });
+        toast("Notification settings saved", "success");
+      });
+    });
+  }).catch(function (err) { toast(err.message, "error"); });
+  renderPushStatus();
+}
+
+function openChannelNotify() {
+  var ch = currentChannel();
+  if (!ch || !S.notify) return;
+  var own = S.notify.channels[ch.id] || "default";
+  var opts = [
+    ["default", "Default (" + NOTIFY_LABELS[notifySettings().desktop] + " on desktop, " + NOTIFY_LABELS[notifySettings().push] + " for push)"],
+    ["all", NOTIFY_LABELS.all],
+    ["mentions", NOTIFY_LABELS.mentions],
+    ["nothing", "Nothing (muted)"],
+  ];
+  dialog("Notifications for " + channelLabel(ch),
+    '<div class="radio-list">' + opts.map(function (o) {
+      return '<label class="modal-check"><input type="radio" name="level" value="' + o[0] + '"' + (o[0] === own ? " checked" : "") + "><span>" + esc(o[1]) + "</span></label>";
+    }).join("") + "</div>", "Save").then(function (f) {
+    if (!f) return;
+    var level = f.level.value;
+    return apiPost("/notify/channel", { channel: ch.id, level: level }).then(function () {
+      if (level === "default") delete S.notify.channels[ch.id];
+      else S.notify.channels[ch.id] = level;
+      renderSidebar();
+    });
+  }).catch(function (err) { toast(err.message, "error"); });
+}
+
 // ── Two-factor authentication (Phase 7) ────────────────────────────────────
 //
 // Changes need the password: it proves it's you (the server checks the
@@ -3509,6 +3770,8 @@ function convMenuItems(ch) {
   if (!isDM(ch)) items.push(["set-topic", "Set topic"]);
   if (ch.kind === "private") items.push(["invite", "Invite people"]);
   items.push(["members", "Members"]);
+  var own = S.notify && S.notify.channels[ch.id];
+  items.push(["channel-notify", "Notifications: " + (own ? NOTIFY_LABELS[own] : "Default")]);
   if (dmPeer(ch)) items.push(["verify-dm", "Safety number"]);
   items.push(["export", "Export (JSON)"]);
   if (ch.kind === "private" || ch.kind === "group") items.push(["leave", "Leave", "danger"]);
@@ -3913,7 +4176,12 @@ var ACTIONS = {
   },
   "user-menu": function () { toggleMenu("user-menu"); },
   "conv-menu": openConvMenu,
-  "notify-level": cycleNotify,
+  "notify-level": openNotifySettings,
+  "notify-preview": previewSound,
+  "push-enable": function (el) { togglePush(true, el); },
+  "push-disable": function (el) { togglePush(false, el); },
+  "desktop-allow": askDesktopPermission,
+  "channel-notify": openChannelNotify,
   density: toggleDensity,
   theme: toggleTheme,
   "change-password": function () { $("pw-form").reset(); showModal("pw-modal"); },
@@ -4034,7 +4302,8 @@ document.addEventListener("DOMContentLoaded", function () {
   $("logout-form").addEventListener("submit", function (e) {
     e.preventDefault();
     var form = e.target;
-    Keystore.forget(S.me).then(function () { form.submit(); }, function () { form.submit(); });
+    var done = function () { form.submit(); };
+    stopPush().catch(function () {}).then(function () { return Keystore.forget(S.me); }).then(done, done);
   });
   if (!E2E.supported || !window.isSecureContext) {
     $("insecure-modal").hidden = false;
@@ -4044,6 +4313,14 @@ document.addEventListener("DOMContentLoaded", function () {
     S.channels.forEach(function (ch) { if (ch.loaded) rerenderChannel(ch); });
   });
   unlockIdentity().then(connectWS);
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.addEventListener("message", function (e) {
+      if (e.data && e.data.type === "open" && typeof e.data.url === "string") {
+        var h = new URL(e.data.url, location.href).hash;
+        if (h) location.hash = h;
+      }
+    });
+  }
 });
 
 })();
