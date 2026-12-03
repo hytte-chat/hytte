@@ -237,6 +237,16 @@ func validB64(s string, min, max int) bool {
 // root is its root message (with followers), so the client can show it on
 // top of the replies and whether username follows it.
 func (c *Chat) History(userID int64, channelID int64, parent, before, limit int) (msgs []Message, more bool, root *Message, err error) {
+	return c.history(userID, channelID, parent, before, limit, false)
+}
+
+// IndexHistory is History for the browser's search index (Phase 11): it
+// reads in the background, so nothing is marked as read.
+func (c *Chat) IndexHistory(userID int64, channelID int64, parent, before, limit int) (msgs []Message, more bool, root *Message, err error) {
+	return c.history(userID, channelID, parent, before, limit, true)
+}
+
+func (c *Chat) history(userID int64, channelID int64, parent, before, limit int, quiet bool) (msgs []Message, more bool, root *Message, err error) {
 	ch, err := c.Channel(channelID, userID)
 	if err != nil {
 		return
@@ -253,7 +263,7 @@ func (c *Chat) History(userID int64, channelID int64, parent, before, limit int)
 	if err != nil {
 		return
 	}
-	if parent > 0 && before == 0 && len(msgs) > 0 {
+	if parent > 0 && before == 0 && len(msgs) > 0 && !quiet {
 		_ = c.db.MarkThreadRead(userID, parent, msgs[len(msgs)-1].ID)
 	}
 	if parent == 0 && len(msgs) > 0 {

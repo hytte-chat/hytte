@@ -540,6 +540,7 @@ function onHello(h) {
   checkPins();
   scheduleFulfil();
   S.channels.forEach(autoKeys);
+  startIndex();
 }
 
 function fresh(c) {
@@ -772,8 +773,10 @@ function loadHistory(ch, older) {
 }
 
 function onHistory(h) {
+  if (h.tag === "index") return onIndexHistory(h);
   var ch = S.channels.get(h.channel);
   if (!ch) return;
+  indexMessages((h.root ? [h.root] : []).concat(h.messages || []), ch);
   if (h.parent) return onThreadHistory(ch, h);
   ch.loading = false;
   ch.more = h.more;
@@ -1425,6 +1428,7 @@ function toggleReactionPicker(id, anchor) {
 function onChatMessage(msg) {
   var ch = S.channels.get(msg.channel);
   if (!ch) return;
+  indexMsg(msg, ch);
   clearTyper(ch.id, msg.parent || 0, msg.author);
   if (msg.parent) return onReply(ch, msg);
 
@@ -1557,6 +1561,8 @@ function onReply(ch, msg) {
 function onChatUpdate(msg) {
   var ch = S.channels.get(msg.channel);
   if (!ch) return;
+  var known = S.index && S.index.docs.get(msg.id);
+  if (known && known.v !== envVersion(msg)) indexMsg(msg, ch);
   cardsFor(msg.id).forEach(function (card) {
     var before = card._msg && card._msg.content;
     card._msg = Object.assign(card._msg || {}, msg);
@@ -1601,6 +1607,7 @@ function onChatThread(root) {
 }
 
 function onChatDelete(msg) {
+  if (S.index) S.index.remove(msg.id);
   [COMPOSERS.main, COMPOSERS.thread].forEach(function (c) {
     if (c.editingId === msg.id) exitEdit(c);
   });
@@ -1647,6 +1654,7 @@ function onChannel(ev) {
 }
 
 function onChannelRemoved(ev) {
+  if (S.index) S.index.removeChannel(ev.id);
   var ch = S.channels.get(ev.id);
   if (!ch) return;
   if (ch.pane) ch.pane.remove();
@@ -1858,6 +1866,7 @@ function maybeNotify(ch, msg, plain) {
 // ══════════════════════════════════════════════════════════════════════════════
 
 function openThread(ch, rootId) {
+  closeSearchPanel(); // the thread takes the results' place
   var t = S.thread;
   var panel = $("thread");
   panel.hidden = false;
@@ -1871,13 +1880,7 @@ function openThread(ch, rootId) {
   var body = $("thread-body");
   body.innerHTML = '<div class="thread-root"></div><div class="thread-sep"></div><div class="thread-replies msgs"></div>';
   body.onscroll = function () {
-    var th = S.thread;
-    if (th && body.scrollTop < 120 && th.more && !th.loading) {
-      var first = body.querySelector(".thread-replies .msg");
-      if (!first) return;
-      th.loading = true;
-      wsSend("history", { channel: th.channel, parent: th.root, before: Number(first.dataset.id), limit: S.pageSize });
-    }
+    if (body.scrollTop < 120) loadOlderThread();
   };
   var comp = COMPOSERS.thread;
   if (comp.editingId !== null) exitEdit(comp);
@@ -1885,6 +1888,16 @@ function openThread(ch, rootId) {
   renderFollow();
   renderTyping();
   wsSend("history", { channel: ch.id, parent: rootId, limit: S.pageSize });
+}
+
+// loadOlderThread loads the previous page of the open thread's replies.
+function loadOlderThread() {
+  var th = S.thread;
+  if (!th || !th.more || th.loading) return;
+  var first = $("thread-body").querySelector(".thread-replies .msg");
+  if (!first) return;
+  th.loading = true;
+  wsSend("history", { channel: th.channel, parent: th.root, before: Number(first.dataset.id), limit: S.pageSize });
 }
 
 function onThreadHistory(ch, h) {
@@ -2909,7 +2922,7 @@ function unlockIdentity() {
       };
     });
   }).then(function (id) {
-    S.ident = { keyId: id.keyId, dh: id.dh, sign: id.sign };
+    S.ident = { keyId: id.keyId, dh: id.dh, sign: id.sign, persist: !!id.persist };
     unlocking = null;
     return S.ident;
   });
@@ -3048,6 +3061,7 @@ function readyKey(ch) {
 
 function onChannelKeys(ev) {
   var changed = addWrapped(ev.keys || []);
+  if (changed.length) retryPendingIndex();
   changed.forEach(function (id) {
     var ch = S.channels.get(id);
     if (!ch) return;
@@ -4593,6 +4607,441 @@ function mfaGate() {
   showModal("mfa-required-modal");
 }
 
+
+// ══════════════════════════════════════════════════════════════════════════════
+// SEARCH (Phase 11): on this device only
+// ══════════════════════════════════════════════════════════════════════════════
+//
+// The server can't search: it has no plaintext. This browser indexes what
+// it decrypts (live messages, loaded history) and, on devices that keep
+// their keys, reads all history in the background (D11.2). The index is
+// encrypted at rest (searchstore.js, D11.1).
+
+var IDX = { opening: null, running: false, waiting: null, total: 0, done: 0, failed: false };
+
+function envVersion(msg) { return String(msg.content || "").slice(-24); }
+
+function startIndex() {
+  if (!S.ident || !window.SearchStore) return;
+  if (S.index && S.index.keyId !== S.ident.keyId) { S.index.close(); S.index = null; IDX.opening = null; }
+  if (!IDX.opening) {
+    IDX.opening = new SearchStore.Index(S.me).open(S.ident, myPublicDH()).then(function (idx) {
+      S.index = idx;
+      return idx;
+    });
+  }
+  IDX.opening.then(function () {
+    retryPendingIndex();
+    if (S.index.persist) backfill();
+    renderSearchStatus();
+  });
+}
+
+function indexMessages(msgs, ch) { msgs.forEach(function (m) { indexMsg(m, ch, true); }); }
+
+// indexMsg decrypts a message into the index; one whose key hasn't arrived
+// waits in the pending list. quiet: don't refresh open search results
+// (history and backfill come in bulk).
+function indexMsg(msg, ch, quiet) {
+  if (!S.index || !msg || !msg.id) return Promise.resolve();
+  return openMessage(msg, ch).then(function (r) {
+    if (r.error === "nokey") {
+      S.index.addPending({ id: msg.id, channel: ch.id, parent: msg.parent || 0, author: msg.author, ts: msg.ts, content: msg.content });
+      return;
+    }
+    if (r.error) return;
+    var old = S.index.docs.get(msg.id);
+    var f = Search.flags(r.text, r.att, r.imgs, r.prev);
+    S.index.put({
+      id: msg.id, c: ch.id, p: msg.parent || 0, a: msg.author, ts: msg.ts || 0, t: r.text,
+      f: f.f, i: f.i, l: f.l,
+      // rc: replies of this root that are indexed (threads are read in full
+      // when it grows); v: which version of the message this is.
+      rc: old ? old.rc || 0 : 0, v: envVersion(msg),
+    });
+    if (!quiet && searchOpen()) scheduleSearch();
+  });
+}
+
+function retryPendingIndex() {
+  if (!S.index) return;
+  S.index.takePending().forEach(function (m) {
+    var ch = S.channels.get(m.channel);
+    if (ch) indexMsg(m, ch);
+  });
+}
+
+// ── Background backfill (devices that keep their keys) ──────────────────────
+
+function onIndexHistory(h) {
+  var w = IDX.waiting;
+  if (!w || w.channel !== h.channel || w.parent !== (h.parent || 0) || w.before !== (h.before || 0)) return;
+  IDX.waiting = null;
+  clearTimeout(w.timer);
+  w.resolve(h.failed ? null : h);
+}
+
+function fetchIndexPage(channel, parent, before) {
+  return new Promise(function (resolve) {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return resolve(null);
+    var w = { channel: channel, parent: parent, before: before, resolve: resolve };
+    w.timer = setTimeout(function () { if (IDX.waiting === w) { IDX.waiting = null; resolve(null); } }, 20000);
+    IDX.waiting = w;
+    ws.send(JSON.stringify({ type: "history", content: { channel: channel, parent: parent, before: before, limit: 100, tag: "index" } }));
+  });
+}
+
+function pause(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+
+// indexPage indexes one page; for roots whose thread grew it returns them.
+async function indexPage(ch, h) {
+  var threads = [];
+  await Promise.all(h.messages.map(function (m) {
+    var old = S.index.docs.get(m.id);
+    if (!m.parent && m.replies > 0 && (!old || (old.rc || 0) < m.replies)) threads.push(m);
+    if (old && old.v === envVersion(m)) return null;
+    return indexMsg(m, ch, true);
+  }));
+  return threads;
+}
+
+// indexChannel brings one conversation's index up to date: first the new
+// messages since last time (down to "hi"), then older history (below "lo")
+// until the beginning. Progress is saved after every page.
+async function indexChannel(id) {
+  var st = S.index.channelState(id);
+  var ch = S.channels.get(id);
+  if (!ch) return true;
+  var threads = [];
+  var before = 0, top = 0;
+  var fresh = !st.hi; // never indexed: this walk goes all the way down
+  for (;;) {
+    var h = await fetchIndexPage(id, 0, before);
+    if (!h) return false;
+    if (!S.channels.has(id)) return true;
+    threads = threads.concat(await indexPage(ch, h));
+    var ids = h.messages.map(function (m) { return m.id; });
+    if (!ids.length) { if (fresh) st.done = true; break; }
+    var min = Math.min.apply(null, ids);
+    if (!top) top = Math.max.apply(null, ids);
+    if (fresh) { st.hi = top; st.lo = min; S.index.touchState(); }
+    if (!h.more) { st.done = true; st.lo = st.lo ? Math.min(st.lo, min) : min; break; }
+    if (!fresh && min <= st.hi) break; // reached what's indexed
+    before = min;
+    await pause(250);
+  }
+  if (top) st.hi = Math.max(st.hi, top);
+  S.index.touchState();
+  // Older history, from where the last session stopped.
+  while (!st.done && st.lo) {
+    var older = await fetchIndexPage(id, 0, st.lo);
+    if (!older) return false;
+    if (!S.channels.has(id)) return true;
+    threads = threads.concat(await indexPage(ch, older));
+    var oids = older.messages.map(function (m) { return m.id; });
+    if (oids.length) st.lo = Math.min.apply(null, oids);
+    if (!older.more || !oids.length) st.done = true;
+    S.index.touchState();
+    await pause(250);
+  }
+  for (var i = 0; i < threads.length; i++) {
+    if (!(await indexThread(ch, threads[i]))) return false;
+  }
+  return true;
+}
+
+async function indexThread(ch, root) {
+  var before = 0;
+  for (;;) {
+    var h = await fetchIndexPage(ch.id, root.id, before);
+    if (!h) return false;
+    await indexPage(ch, h);
+    var ids = h.messages.map(function (m) { return m.id; });
+    if (!h.more || !ids.length) break;
+    before = Math.min.apply(null, ids);
+    await pause(250);
+  }
+  var doc = S.index.docs.get(root.id);
+  if (doc) { doc.rc = root.replies; S.index.put(doc); }
+  return true;
+}
+
+async function backfill() {
+  if (IDX.running) return;
+  IDX.running = true;
+  IDX.failed = false;
+  try {
+    var ids = Array.from(S.channels.values())
+      .sort(function (a, b) { return (b.lastId || 0) - (a.lastId || 0); })
+      .map(function (c) { return c.id; });
+    IDX.total = ids.length;
+    IDX.done = 0;
+    renderSearchStatus();
+    for (var i = 0; i < ids.length; i++) {
+      if (!(await indexChannel(ids[i]))) { IDX.failed = true; break; } // disconnected: the next hello resumes
+      IDX.done++;
+      renderSearchStatus();
+      if (searchOpen() && lastQuery) runSearch(); // more history is searchable now
+    }
+  } catch (err) {
+    console.warn("search index:", err);
+    IDX.failed = true;
+  } finally {
+    IDX.running = false;
+    if (S.index) S.index.flush();
+    renderSearchStatus();
+  }
+}
+
+// ── Search UI ───────────────────────────────────────────────────────────────
+
+var searchTimer = null;
+var lastQuery = null;
+
+function searchOpen() { return !$("search-panel").hidden; }
+
+function openSearchPanel() {
+  if (S.thread) { var ch = currentChannel(); if (ch) go(ch); } // the results take the thread's place
+  $("search-panel").hidden = false;
+  document.body.classList.add("search-open");
+}
+
+function closeSearchPanel() {
+  $("search-panel").hidden = true;
+  document.body.classList.remove("search-open");
+  closeSearchSuggest();
+}
+
+function scheduleSearch() {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(runSearch, 150);
+}
+
+function searchContext() {
+  var fold = Search.fold;
+  return {
+    author: function (doc, name) {
+      var n = fold(name);
+      return fold(doc.a) === n || fold(displayName(doc.a)).indexOf(n) >= 0;
+    },
+    channel: function (doc, spec) {
+      var ch = S.channels.get(doc.c);
+      if (!ch) return false;
+      var n = fold(spec.replace(/^[#@]/, ""));
+      var members = function () {
+        return (ch.members || []).some(function (m) { return m !== S.me && (fold(m) === n || fold(displayName(m)).indexOf(n) >= 0); });
+      };
+      if (spec.charAt(0) === "#") return !isDM(ch) && fold(ch.name) === n;
+      if (spec.charAt(0) === "@") return isDM(ch) && members();
+      return isDM(ch) ? members() : fold(ch.name) === n;
+    },
+    mentionsMe: function (doc) { return mentionsMe(doc.t, false, doc.a); },
+  };
+}
+
+function runSearch() {
+  var q = $("search-input").value;
+  var p = Search.parse(q);
+  if (Search.empty(p) && !p.errors.length) {
+    lastQuery = null;
+    if (!q.trim()) closeSearchPanel();
+    return;
+  }
+  openSearchPanel();
+  lastQuery = p;
+  var docs = [];
+  if (S.index) S.index.docs.forEach(function (d) { if (S.channels.has(d.c)) docs.push(d); });
+  var res = Search.run(docs, p, searchContext());
+  renderResults(res, p);
+}
+
+function renderSearchStatus() {
+  var el = $("search-status");
+  if (!el) return;
+  var n = S.index ? S.index.docs.size : 0;
+  var text;
+  if (!S.index) text = "Preparing search…";
+  else if (!S.index.persist) text = "Public computer: only messages loaded in this session are searched (" + n + ").";
+  else if (IDX.running) text = "Indexing your history on this device… " + IDX.done + " of " + IDX.total + " conversations, " + n + " messages so far.";
+  else if (IDX.failed) text = "Indexing paused (offline): " + n + " messages searchable. It continues when you're back.";
+  else text = n + " messages searchable on this device.";
+  el.textContent = text;
+}
+
+function renderResults(res, p) {
+  renderSearchStatus();
+  var box = $("search-results");
+  if (p.errors.length) {
+    box.innerHTML = '<p class="search-empty">' + p.errors.map(esc).join("<br>") + "</p>";
+    return;
+  }
+  if (!res.hits.length) {
+    box.innerHTML = '<p class="search-empty">No messages found.</p>';
+    return;
+  }
+  // Grouped by conversation (newest hit first), newest messages first.
+  var groups = new Map();
+  res.hits.forEach(function (d) {
+    if (!groups.has(d.c)) groups.set(d.c, []);
+    groups.get(d.c).push(d);
+  });
+  var html = '<p class="search-count">' + (res.total > res.hits.length
+    ? "Newest " + res.hits.length + " of " + res.total + " results"
+    : res.total + (res.total === 1 ? " result" : " results")) + "</p>";
+  groups.forEach(function (list, cid) {
+    var ch = S.channels.get(cid);
+    html += '<section class="search-group"><h3 class="search-where">' + esc(channelLabel(ch)) + "</h3>";
+    list.forEach(function (d) {
+      var snip = Search.snippet(d.t, p.terms).map(function (s) {
+        return s.hit ? "<mark>" + esc(s.text) + "</mark>" : esc(s.text);
+      }).join("") || '<i class="search-noText">' + (d.f ? "[attachment]" : "(no text)") + "</i>";
+      html += '<button type="button" class="search-hit" data-act="search-open" data-channel="' + d.c + '" data-id="' + d.id + '" data-parent="' + (d.p || 0) + '">' +
+        avatarHTML(d.a, "avatar-xs") +
+        '<span class="search-hit-main"><span class="search-hit-head"><b>' + esc(displayName(d.a)) + "</b>" +
+        '<span class="search-hit-time" title="' + esc(d.ts ? fmtFull(d.ts) : "") + '">' + esc(d.ts ? fmtDay(d.ts) + " " + fmtTime(d.ts) : "") + "</span>" +
+        (d.p ? '<span class="search-hit-tag">in thread</span>' : "") + "</span>" +
+        '<span class="search-hit-text">' + snip + "</span></span></button>";
+    });
+    html += "</section>";
+  });
+  var q = $("search-input").value;
+  var top = box.dataset.q === q ? box.scrollTop : 0; // the same search, refreshed: stay put
+  box.dataset.q = q;
+  box.innerHTML = html;
+  box.scrollTop = top;
+  paintAvatars(box);
+}
+
+// revealMessage opens a message in its conversation (or thread), loading
+// older pages until it's there, and highlights it.
+function revealMessage(chId, id, parent) {
+  var ch = S.channels.get(chId);
+  if (!ch) return;
+  if (parent) closeSearchPanel();
+  else if (window.innerWidth < 1100) closeSearchPanel();
+  go(ch, parent || 0);
+  var tries = 0;
+  var tick = function () {
+    tries++;
+    var scope = parent ? $("thread-body") : ch.pane;
+    var card = scope && scope.querySelector('.msg[data-id="' + id + '"]');
+    if (card) {
+      card.scrollIntoView({ block: "center" });
+      card.classList.remove("flash");
+      void card.offsetWidth;
+      card.classList.add("flash");
+      return;
+    }
+    if (tries > 600) return toast("Couldn't find that message any more", "error");
+    if (parent) {
+      var th = S.thread;
+      if (th && th.loaded && !th.loading) {
+        if (!th.more) return toast("Couldn't find that message any more", "error");
+        loadOlderThread();
+      }
+    } else if (ch.loaded && !ch.loading) {
+      if (!ch.more) return toast("Couldn't find that message any more", "error");
+      loadHistory(ch, true);
+    }
+    setTimeout(tick, 120);
+  };
+  setTimeout(tick, 60);
+}
+
+// ── Autocomplete for from: and in: ──────────────────────────────────────────
+
+var suggestIndex = -1;
+
+function closeSearchSuggest() {
+  $("search-suggest").hidden = true;
+  suggestIndex = -1;
+}
+
+function updateSearchSuggest() {
+  var input = $("search-input");
+  var k = Search.suggestKey(input.value.slice(0, input.selectionEnd));
+  if (!k) return closeSearchSuggest();
+  var part = Search.fold(k.partial.replace(/^[#@]/, ""));
+  var items = [];
+  var match = function (name, shown) { return !part || Search.fold(name).indexOf(part) === 0 || Search.fold(shown).indexOf(part) >= 0; };
+  if (k.key === "from") {
+    Array.from(S.users.keys()).sort().forEach(function (n) {
+      if (match(n, displayName(n))) items.push({ value: n, label: displayName(n), sub: "@" + n, user: n });
+    });
+  } else {
+    S.channels.forEach(function (ch) {
+      if (isDM(ch)) {
+        var peer = dmPeer(ch);
+        if (peer && match(peer, displayName(peer))) items.push({ value: "@" + peer, label: displayName(peer), sub: "direct message", user: peer });
+      } else if (match(ch.name, ch.name)) {
+        items.push({ value: "#" + ch.name, label: "#" + ch.name, sub: ch.kind === "private" ? "private channel" : "channel" });
+      }
+    });
+  }
+  items = items.slice(0, 8);
+  if (!items.length) return closeSearchSuggest();
+  var box = $("search-suggest");
+  box.innerHTML = items.map(function (it, i) {
+    return '<button type="button" role="option" data-act="search-suggest" data-value="' + esc(it.value) + '"' + (i === 0 ? ' class="active"' : "") + ">" +
+      (it.user ? avatarHTML(it.user, "avatar-xs") : "") + "<span>" + esc(it.label) + "</span><small>" + esc(it.sub) + "</small></button>";
+  }).join("");
+  paintAvatars(box);
+  suggestIndex = 0;
+  box.hidden = false;
+}
+
+function pickSuggest(value) {
+  var input = $("search-input");
+  var head = input.value.slice(0, input.selectionEnd);
+  var tail = input.value.slice(input.selectionEnd);
+  var k = Search.suggestKey(head);
+  if (!k) return;
+  var token = /\s/.test(value) ? '"' + value + '"' : value;
+  input.value = head.slice(0, k.start) + token + " " + tail.replace(/^\S*\s?/, "");
+  var at = k.start + token.length + 1;
+  input.setSelectionRange(at, at);
+  input.focus();
+  closeSearchSuggest();
+  scheduleSearch();
+}
+
+function initSearch() {
+  var input = $("search-input");
+  input.addEventListener("input", function () { updateSearchSuggest(); scheduleSearch(); });
+  input.addEventListener("focus", function () { if (input.value.trim()) runSearch(); });
+  input.addEventListener("keydown", function (e) {
+    var box = $("search-suggest");
+    var opts = box.hidden ? [] : box.querySelectorAll("button");
+    if (opts.length && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+      e.preventDefault();
+      suggestIndex = (suggestIndex + (e.key === "ArrowDown" ? 1 : -1) + opts.length) % opts.length;
+      opts.forEach(function (b, i) { b.classList.toggle("active", i === suggestIndex); });
+      return;
+    }
+    if (opts.length && (e.key === "Enter" || e.key === "Tab") && suggestIndex >= 0) {
+      e.preventDefault();
+      pickSuggest(opts[suggestIndex].dataset.value);
+      return;
+    }
+    if (e.key === "Enter") { e.preventDefault(); clearTimeout(searchTimer); runSearch(); return; }
+    if (e.key === "Escape") {
+      e.stopPropagation();
+      if (!box.hidden) return closeSearchSuggest();
+      input.value = "";
+      closeSearchPanel();
+      input.blur();
+    }
+  });
+  input.addEventListener("blur", function () { setTimeout(closeSearchSuggest, 150); });
+  document.addEventListener("keydown", function (e) {
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      input.focus();
+      input.select();
+    }
+  });
+}
+
 // ── Menus ───────────────────────────────────────────────────────────────────
 
 function closeMenus() {
@@ -4614,6 +5063,7 @@ var ACTIONS = {
   "toggle-nav": function () { document.body.classList.toggle("nav-open"); },
   "close-drawers": function () {
     document.body.classList.remove("nav-open");
+    if (searchOpen()) closeSearchPanel();
     if (S.thread && window.innerWidth < 1100) { var ch = currentChannel(); if (ch) go(ch); }
   },
   "user-menu": function () { toggleMenu("user-menu"); },
@@ -4630,6 +5080,10 @@ var ACTIONS = {
   "change-password": function () { $("pw-form").reset(); showModal("pw-modal"); },
   mfa: openMFA,
   admin: function () { openAdmin(); },
+  "search-open": function (el) { revealMessage(Number(el.dataset.channel), Number(el.dataset.id), Number(el.dataset.parent)); },
+  "search-suggest": function (el) { pickSuggest(el.dataset.value); },
+  "close-search": function () { closeSearchPanel(); },
+  "focus-search": function () { $("search-input").focus(); },
   "admin-tab": function (el) { openAdmin(el.dataset.tab); },
   "admin-user": adminUser,
   "admin-create-user": adminCreateUser,
@@ -4753,7 +5207,11 @@ document.addEventListener("DOMContentLoaded", function () {
     e.preventDefault();
     var form = e.target;
     var done = function () { form.submit(); };
-    stopPush().catch(function () {}).then(function () { return Keystore.forget(S.me); }).then(done, done);
+    if (S.index) S.index.close();
+    stopPush().catch(function () {})
+      .then(function () { return Keystore.forget(S.me); })
+      .then(function () { return SearchStore.wipe(S.me); })
+      .then(done, done);
   });
   if (!E2E.supported || !window.isSecureContext) {
     $("insecure-modal").hidden = false;
@@ -4770,6 +5228,7 @@ document.addEventListener("DOMContentLoaded", function () {
   document.addEventListener("visibilitychange", function () { if (!document.hidden && S.ident) connectWS(); });
   initTouch();
   initInstall();
+  initSearch();
   if ("serviceWorker" in navigator) {
     navigator.serviceWorker.register("/sw.js").catch(function (err) { console.warn("service worker:", err); });
     navigator.serviceWorker.addEventListener("message", function (e) {

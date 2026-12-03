@@ -190,12 +190,31 @@ func (c *Client) dispatchReadPump(packet Packet) {
 			Parent  int   `json:"parent"`
 			Before  int   `json:"before"`
 			Limit   int   `json:"limit"`
+			// Tag "index": the search indexer reading in the background
+			// (echoed back so the browser routes the answer to it).
+			Tag string `json:"tag"`
 		}
 		if !decode(&in) {
 			return
 		}
-		msgs, more, root, err := ch.History(c.UserID, in.Channel, in.Parent, in.Before, in.Limit)
+		history := ch.History
+		if in.Tag == "index" {
+			history = ch.IndexHistory
+		}
+		msgs, more, root, err := history(c.UserID, in.Channel, in.Parent, in.Before, in.Limit)
 		if err != nil {
+			if in.Tag == "index" {
+				// Not the user's doing: no error toast. The browser skips it.
+				c.sendDirect(struct {
+					Type    string `json:"type"`
+					Channel int64  `json:"channel"`
+					Parent  int    `json:"parent,omitempty"`
+					Before  int    `json:"before,omitempty"`
+					Tag     string `json:"tag"`
+					Failed  bool   `json:"failed"`
+				}{"history", in.Channel, in.Parent, in.Before, in.Tag, true})
+				return
+			}
 			c.fail("Loading history", err)
 			return
 		}
@@ -210,7 +229,8 @@ func (c *Client) dispatchReadPump(packet Packet) {
 			Messages []chat.Message `json:"messages"`
 			More     bool           `json:"more"`
 			Root     *chat.Message  `json:"root,omitempty"`
-		}{"history", in.Channel, in.Parent, in.Before, msgs, more, root})
+			Tag      string         `json:"tag,omitempty"`
+		}{"history", in.Channel, in.Parent, in.Before, msgs, more, root, in.Tag})
 
 	case "typing":
 		var in struct {
