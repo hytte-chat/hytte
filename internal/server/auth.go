@@ -10,6 +10,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"hyttechat.com/hytte/internal/db"
@@ -37,6 +38,9 @@ type authHandlers struct {
 	tmpl             *template.Template
 	openRegistration bool
 	secureCookies    bool
+	domain           string
+	quickTunnel      bool
+	mfa              *mfaStore
 	// httpsHost, when set, reports whether a Host is reached over HTTPS via a
 	// TLS-terminating proxy that doesn't send X-Forwarded-Proto (--tunnel).
 	httpsHost func(host string) bool
@@ -54,6 +58,7 @@ type loginPageData struct {
 	OpenRegistration bool
 	Register         bool
 	Setup            bool
+	Passkeys         bool
 	V                string
 }
 
@@ -125,11 +130,19 @@ func (a *authHandlers) secure(r *http.Request) bool {
 		(a.httpsHost != nil && a.httpsHost(r.Host))
 }
 
+func (a *authHandlers) cookieDomain(r *http.Request) string {
+	if a.domain != "" && a.domain != "localhost" && strings.EqualFold(hostOnly(r.Host), a.domain) {
+		return a.domain
+	}
+	return ""
+}
+
 func (a *authHandlers) setSessionCookie(w http.ResponseWriter, r *http.Request, token string) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookie,
 		Value:    token,
 		Path:     "/",
+		Domain:   a.cookieDomain(r),
 		Expires:  time.Now().Add(db.SessionTTL),
 		MaxAge:   int(db.SessionTTL.Seconds()),
 		HttpOnly: true,
@@ -143,6 +156,7 @@ func (a *authHandlers) clearSessionCookie(w http.ResponseWriter, r *http.Request
 		Name:     sessionCookie,
 		Value:    "",
 		Path:     "/",
+		Domain:   a.cookieDomain(r),
 		MaxAge:   -1,
 		HttpOnly: true,
 		Secure:   a.secure(r),
@@ -165,7 +179,10 @@ func (a *authHandlers) loginPage(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 		return
 	}
-	data := loginPageData{Register: r.URL.Query().Get("register") == "1" && a.openRegistration}
+	data := loginPageData{
+		Register: r.URL.Query().Get("register") == "1" && a.openRegistration,
+		Passkeys: a.passkeysAvailable(r),
+	}
 	if r.URL.Query().Get("loggedout") == "1" {
 		data.Notice = "You have been logged out."
 	}
@@ -290,7 +307,9 @@ func (a *authHandlers) prelogin(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"salt": salt, "kdf": kdf})
 }
 
-// login checks the auth key and answers with the wrapped private keys.
+// login checks the auth key. Without MFA it starts the session and answers
+// with the wrapped private keys; with MFA it returns a short-lived challenge
+// token instead, and the wrapped keys are released only after MFA succeeds.
 func (a *authHandlers) login(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Username string `json:"username"`
@@ -303,6 +322,29 @@ func (a *authHandlers) login(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		accountError(w, "Login", err)
 		return
+	}
+	if a.mfa != nil {
+		st, err := a.db.MFA(u.ID)
+		if err != nil {
+			log.Printf("Loading MFA for %s: %v", u.Username, err)
+			jsonError(w, http.StatusInternalServerError, "login failed")
+			return
+		}
+		if st.Enabled() {
+			tok, err := a.mfa.newTicket(u)
+			if err != nil {
+				jsonError(w, http.StatusInternalServerError, "login failed")
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"mfaRequired": true,
+				"mfaToken":    tok,
+				"totp":        st.TOTP,
+				"webauthn":    len(st.Keys) > 0 && a.passkeysAvailable(r),
+				"recovery":    st.RecoveryLeft > 0,
+			})
+			return
+		}
 	}
 	a.startSession(w, r, u)
 }

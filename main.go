@@ -29,7 +29,7 @@ const (
 
 func main() {
 	var cfg server.Config
-	var leDomains, newUser string
+	var leDomains, newUser, resetMFA string
 	var showVersion bool
 
 	flag.IntVar(&cfg.Port, "p", defaultPort, "")
@@ -40,8 +40,10 @@ func main() {
 	flag.StringVar(&cfg.DataDir, "data-dir", defaultDataDir, "")
 	flag.StringVar(&cfg.DBPath, "db", "", "")
 	flag.Int64Var(&cfg.MaxUpload, "max-upload", defaultMaxUpload, "")
+	flag.StringVar(&cfg.Domain, "domain", "", "")
 	flag.BoolVar(&cfg.Tunnel, "t", false, "")
 	flag.BoolVar(&cfg.Tunnel, "tunnel", false, "")
+	flag.StringVar(&cfg.TunnelToken, "tunnel-token", os.Getenv("HYTTE_TUNNEL_TOKEN"), "")
 
 	flag.BoolVar(&cfg.PersistImages, "i", false, "")
 	flag.BoolVar(&cfg.PersistImages, "persist-images", false, "")
@@ -52,6 +54,7 @@ func main() {
 	flag.BoolVar(&cfg.OpenRegistration, "open-registration", false, "")
 	flag.StringVar(&newUser, "u", "", "")
 	flag.StringVar(&newUser, "create-user", "", "")
+	flag.StringVar(&resetMFA, "reset-mfa", "", "")
 
 	flag.BoolVar(&cfg.TLS, "s", false, "")
 	flag.BoolVar(&cfg.TLS, "tls", false, "")
@@ -93,10 +96,36 @@ func main() {
 	if cfg.LetsEncrypt || cfg.CertFile != "" {
 		cfg.TLS = true
 	}
+	cfg.Domain = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(cfg.Domain)), ".")
+	if cfg.Domain == "" && len(cfg.LEDomains) > 0 {
+		cfg.Domain = strings.TrimSuffix(strings.ToLower(cfg.LEDomains[0]), ".")
+	}
+	if cfg.Domain != "" && !validDomain(cfg.Domain) {
+		log.Fatal("--domain must be a hostname such as chat.example.com (no https://, path, or port)")
+	}
+	cfg.TunnelToken = strings.TrimSpace(cfg.TunnelToken)
+	if strings.HasPrefix(cfg.TunnelToken, "-") {
+		log.Fatal("--tunnel-token expects a token value (or set HYTTE_TUNNEL_TOKEN in the environment)")
+	}
+	if cfg.TunnelToken != "" {
+		cfg.Tunnel = true
+		if cfg.Domain == "" {
+			log.Fatal("--tunnel-token / HYTTE_TUNNEL_TOKEN requires --domain (e.g. --domain chat.example.com)")
+		}
+	}
 
+	if newUser != "" && resetMFA != "" {
+		log.Fatal("--create-user and --reset-mfa cannot be used together")
+	}
 	if newUser != "" {
 		if err := server.CreateUser(cfg, newUser); err != nil {
 			log.Fatalf("Failed to create user: %v", err)
+		}
+		return
+	}
+	if resetMFA != "" {
+		if err := server.ResetMFA(cfg, resetMFA); err != nil {
+			log.Fatalf("Failed to reset MFA: %v", err)
 		}
 		return
 	}
@@ -117,8 +146,11 @@ Server options:
   -d, --data-dir           Directory for the database and uploads    (default: %[4]s)
       --db                 SQLite database path                      (default: <data-dir>/hytte.db)
       --max-upload         Max upload size in bytes, 0 = unlimited   (default: %[5]d = 50 MiB)
+      --domain             Stable public hostname (enables passkeys; defaults to first --le-domains)
   -t, --tunnel             Public HTTPS URL via a Cloudflare quick tunnel if
                            cloudflared is installed (fast), else localhost.run (slow)
+      --tunnel-token       Named Cloudflare tunnel token (implies --tunnel, needs --domain;
+                           env: HYTTE_TUNNEL_TOKEN, kept out of ps)
 
 Chat options:
   -i, --persist-images     Upload pasted images (encrypted) instead of inlining them
@@ -128,6 +160,7 @@ Account options:
   -r, --open-registration  Let anyone sign up on the login page      (default: off,
                            invite-only: accounts come from --create-user)
   -u, --create-user NAME   Create a user, print a one-time setup link and exit
+      --reset-mfa NAME     Remove a user's MFA (TOTP, passkeys, backup codes) and exit
 
 TLS options:
   -s, --tls                Serve HTTPS with a self-signed certificate
@@ -155,6 +188,7 @@ Usage examples:
   Public URL:                    %[1]s -t
   Self-signed HTTPS:             %[1]s -s
   Self-signed HTTPS + tunnel:    %[1]s -s -t
+  Named Cloudflare tunnel:       HYTTE_TUNNEL_TOKEN=… %[1]s --domain chat.example.com
   Your own certificate:          %[1]s --cert server.crt --key server.key
   Let's Encrypt:                 %[1]s -p 443 -l --le-domains chat.example.com
 
@@ -206,7 +240,14 @@ func buildVersion() string {
 	return "dev-" + rev
 }
 
-var pseudoVersion = regexp.MustCompile(`\d{14}-[0-9a-f]{12}`)
+var (
+	pseudoVersion = regexp.MustCompile(`\d{14}-[0-9a-f]{12}`)
+	domainRE      = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$`)
+)
+
+func validDomain(d string) bool {
+	return len(d) <= 253 && domainRE.MatchString(d)
+}
 
 func splitList(s string) []string {
 	var out []string

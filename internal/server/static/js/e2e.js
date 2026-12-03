@@ -235,6 +235,17 @@ function recoveryWrapKey(recoveryKey) {
   }).then(aesKey);
 }
 
+// prfWrapKey turns a passkey's WebAuthn PRF output (32 secret bytes only
+// that authenticator can produce) into the key that wraps a copy of the
+// private-key bundle, so a passkey sign-in can unlock it without the password.
+function prfWrapKey(prfOutput) {
+  return Promise.resolve().then(function () {
+    var b = new Uint8Array(prfOutput);
+    if (b.length < 32) throw new Error("PRF output too short");
+    return hkdfBits(b, "hytte/prf/v1");
+  }).then(aesKey);
+}
+
 // ── Channel keys ──────────────────────────────────────────────────────────
 
 function newChannelKey() { return random(32); }
@@ -405,6 +416,7 @@ var api = {
   newRecoveryKey: newRecoveryKey,
   parseRecoveryKey: parseRecoveryKey,
   recoveryWrapKey: recoveryWrapKey,
+  prfWrapKey: prfWrapKey,
   newChannelKey: newChannelKey,
   channelKey: channelKey,
   wrapChannelKey: wrapChannelKey,

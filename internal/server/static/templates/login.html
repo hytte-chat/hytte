@@ -77,6 +77,10 @@
             </label>
             <label class="modal-check"><input type="checkbox" name="public"><span>Public computer: don't keep my keys after I close this tab</span></label>
             <button class="btn btn-accent auth-submit" type="submit">Log in</button>
+            {{if .Passkeys}}
+            <div class="auth-or"><span>or</span></div>
+            <button class="btn auth-submit" type="button" id="passkey-login">Sign in with a passkey</button>
+            {{end}}
             {{if .OpenRegistration}}
             <p class="auth-switch">New here? <a href="/auth/login?register=1">Create an account</a></p>
             {{else}}
@@ -84,6 +88,18 @@
             {{end}}
         </form>
         {{end}}
+
+        <form class="auth-form" id="mfa-step" hidden>
+            <h1 class="auth-title">Two-factor authentication</h1>
+            <p class="auth-hint" id="mfa-hint">Enter the 6-digit code from your authenticator app.</p>
+            <label class="auth-field" id="mfa-code-field">
+                <span id="mfa-code-label">Authentication code</span>
+                <input class="auth-input auth-mono" name="code" autocomplete="one-time-code" inputmode="text" maxlength="32" spellcheck="false">
+            </label>
+            <button class="btn btn-accent auth-submit" type="submit" id="mfa-submit">Verify</button>
+            <button class="btn auth-submit" type="button" id="mfa-webauthn" hidden>Use a security key or passkey</button>
+            <p class="auth-switch"><a href="/auth/login">Cancel</a></p>
+        </form>
 
         <section class="auth-form" id="recovery-step" hidden>
             <h1 class="auth-title">Save your recovery key</h1>
@@ -102,6 +118,7 @@
     <script src="/static/js/argon2.min.js?v={{.V}}"></script>
     <script src="/static/js/e2e.js?v={{.V}}"></script>
     <script src="/static/js/keystore.js?v={{.V}}"></script>
+    <script src="/static/js/webauthn.js?v={{.V}}"></script>
     <script src="/static/js/auth.js?v={{.V}}"></script>
 </body>
 </html>
