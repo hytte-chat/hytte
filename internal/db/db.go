@@ -177,7 +177,17 @@ VALUES (1, 'general', 'channel', CAST(strftime('%s', 'now') AS INTEGER));
 
 // migrations upgrade a database from SchemaVersion onwards; entry i takes
 // it to SchemaVersion+i+1. Never edit an existing entry, append a new one.
-var migrations = []string{}
+var migrations = []string{
+	// 5: link preview cache (internal/unfurl). Holds what public pages say
+	// about themselves, keyed by a hash of the URL: no users, no messages.
+	`CREATE TABLE link_previews (
+		url_hash   TEXT PRIMARY KEY,
+		data       BLOB,
+		ok         INTEGER NOT NULL,
+		fetched_at INTEGER NOT NULL
+	);
+	CREATE INDEX link_previews_fetched ON link_previews (fetched_at);`,
+}
 
 // LegacySuffix is appended to a pre-E2E-v2 database (and its uploads
 // directory) when Open sets it aside.

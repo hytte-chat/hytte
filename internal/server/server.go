@@ -25,6 +25,7 @@ import (
 	"hyttechat.com/hytte/internal/chat"
 	"hyttechat.com/hytte/internal/db"
 	"hyttechat.com/hytte/internal/tunnel"
+	"hyttechat.com/hytte/internal/unfurl"
 	"hyttechat.com/hytte/internal/ws"
 )
 
@@ -190,6 +191,12 @@ func Run(cfg Config) error {
 
 	mux := http.NewServeMux()
 
+	mediaKey, err := database.Secret("media-proxy")
+	if err != nil {
+		return fmt.Errorf("media proxy key: %w", err)
+	}
+	mediaRoutes(mux, auth, unfurl.New(database, mediaKey))
+
 	// Auth (JSON; the browser derives keys from the password, see e2e.js)
 	mux.HandleFunc("GET /auth/login", auth.loginPage)
 	mux.HandleFunc("GET /auth/setup", auth.setupPage)
@@ -344,7 +351,7 @@ func Run(cfg Config) error {
 	addr := fmt.Sprintf("%s:%d", cfg.Bind, cfg.Port)
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           mux,
+		Handler:           securityHeaders(mux),
 		ReadHeaderTimeout: 10 * time.Second,
 		// Browsers reject a self-signed certificate until the user trusts
 		// it, and each rejected handshake would otherwise be logged.

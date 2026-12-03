@@ -161,8 +161,26 @@ function notifyLevel() {
   return v;
 }
 
+var PREVIEWS_KEY = "hytte-previews";
+
+// previewsOn: link previews for links you send (D5.4). Off: only YouTube,
+// built from the link itself without asking the server.
+function previewsOn() { return localStorage.getItem(PREVIEWS_KEY) !== "off"; }
+
+function togglePreviews() {
+  localStorage.setItem(PREVIEWS_KEY, previewsOn() ? "off" : "on");
+  updateMenuLabels();
+  [COMPOSERS.main, COMPOSERS.thread].forEach(function (c) {
+    if (!c || c.editingId !== null) return;
+    c.previews = {};
+    if (c.input.value.trim()) updatePreviews(c);
+    else renderPreviewBar(c);
+  });
+}
+
 function updateMenuLabels() {
   $("notify-level").textContent = NOTIFY_LABELS[notifyLevel()];
+  $("previews-label").textContent = previewsOn() ? "On" : "Off";
   $("density-label").textContent = document.body.classList.contains("density-cards") ? "Cards" : "Compact";
   $("theme-label").textContent = document.documentElement.dataset.theme === "light" ? "Light" : "Dark";
 }
@@ -817,7 +835,13 @@ function openMessage(msg, ch) {
     return E2E.decryptMessage({ content: msg.content, key: key, channel: ch.id, parent: msg.parent || 0, signPub: signPub })
       .then(function (r) {
         var p = r.payload || {};
-        return { text: typeof p.t === "string" ? p.t : "", att: Array.isArray(p.a) ? p.a : [], verified: r.verified };
+        return {
+          text: typeof p.t === "string" ? p.t : "",
+          att: Array.isArray(p.a) ? p.a : [],
+          prev: Array.isArray(p.p) ? p.p.slice(0, Media.MAX_PREVIEWS) : [],
+          imgs: p.i && typeof p.i === "object" && !Array.isArray(p.i) ? p.i : {},
+          verified: r.verified,
+        };
       }, function () { return { error: "bad" }; });
   });
 }
@@ -847,6 +871,8 @@ function renderBody(bodyEl, ch) {
     if (r.error) {
       delete bodyEl.dataset.plain;
       bodyEl._att = null;
+      bodyEl._prev = null;
+      bodyEl._imgs = null;
       if (warn) warn.hidden = true;
       renderLocked(bodyEl, r.error === "nokey"
         ? "🔒 Waiting for the key: a member who is online shares it automatically"
@@ -855,21 +881,52 @@ function renderBody(bodyEl, ch) {
     }
     bodyEl.dataset.plain = r.text;
     bodyEl._att = r.att;
+    bodyEl._prev = r.prev;
+    bodyEl._imgs = r.imgs;
     if (warn) warn.hidden = r.verified;
-    renderMarkdown(bodyEl, r.text);
+    renderMarkdown(bodyEl, r.text, r.imgs);
     renderFiles(bodyEl, r.att);
+    renderPreviews(bodyEl, r.prev);
     return plain;
   });
 }
 
-function renderMarkdown(bodyEl, raw) {
+// External images never load from their own site (that would tell it who
+// reads the message): the sender captured them into the encrypted message
+// (payload "i"), and the src is parked in data-ext-src before the browser
+// can request it.
+DOMPurify.addHook("afterSanitizeAttributes", function (node) {
+  if (node.tagName !== "IMG") return;
+  var src = node.getAttribute("src") || "";
+  if (/^(data:image\/|blob:)/i.test(src)) return;
+  node.removeAttribute("src");
+  node.removeAttribute("srcset");
+  if (src) node.setAttribute("data-ext-src", src);
+});
+
+function renderMarkdown(bodyEl, raw, imgs) {
   bodyEl.innerHTML = DOMPurify.sanitize(marked.parse(applyEmoji(raw)));
   bodyEl.querySelectorAll("pre code").forEach(function (code) { hljs.highlightElement(code); });
   collapseLongCode(bodyEl);
   decorateMentions(bodyEl);
   bodyEl.querySelectorAll("img").forEach(function (img) {
+    var ext = img.getAttribute("data-ext-src");
+    if (ext !== null) {
+      var key = Media.normalize(ext);
+      var att = key && imgs && imgs[key];
+      var asLink = function () {
+        var a = document.createElement("a");
+        a.href = key || "#";
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        a.textContent = "🖼 " + (img.alt || ext);
+        img.replaceWith(a);
+      };
+      if (!validAttachment(att)) return asLink();
+      fileURL(att).then(function (u) { img.src = u; }, asLink);
+    }
     img.classList.add("chat-img");
-    img.addEventListener("click", function () { openLightbox(img.src); });
+    img.addEventListener("click", function () { if (img.src) openLightbox(img.src); });
   });
 }
 
@@ -1763,6 +1820,7 @@ function makeComposer(slot, kind) {
     '<div class="composer">' +
     '<div class="chat-editing" hidden><span>Editing your message &middot; <b>Esc</b> to cancel</span>' +
     '<button type="button" class="btn btn-sm btn-ghost" data-act="cancel-edit">cancel</button></div>' +
+    '<div class="chat-previews"></div>' +
     '<div class="chat-attachments"></div>' +
     '<div class="chat-input-wrap">' +
     '<div class="chat-suggest" hidden></div>' +
@@ -1787,6 +1845,10 @@ function makeComposer(slot, kind) {
     input: root.querySelector(".chat-textarea"),
     suggestBox: root.querySelector(".chat-suggest"),
     attachBar: root.querySelector(".chat-attachments"),
+    previewBar: root.querySelector(".chat-previews"),
+    previews: {},
+    removedPreviews: {},
+    previewTimer: null,
     editBar: root.querySelector(".chat-editing"),
     editingId: null,
     pending: [],
@@ -1797,7 +1859,7 @@ function makeComposer(slot, kind) {
   var input = comp.input;
   input.addEventListener("keydown", function (e) { handleComposerKey(comp, e); });
   input.addEventListener("paste", function (e) { handleComposerPaste(comp, e); });
-  input.addEventListener("input", function () { autosize(input); updateSuggest(comp); sendTyping(comp); });
+  input.addEventListener("input", function () { autosize(input); updateSuggest(comp); sendTyping(comp); schedulePreviews(comp); });
   input.addEventListener("keyup", function (e) {
     if (e.key.startsWith("Arrow") || e.key === "Home" || e.key === "End") {
       if (!suggestOpen(comp)) updateSuggest(comp);
@@ -2082,6 +2144,10 @@ function safeMime(m) {
   return /^image\/(png|jpeg|gif|webp|avif|bmp)$/.test(m || "") ? m : "application/octet-stream";
 }
 
+function validAttachment(a) {
+  return !!a && typeof a.u === "string" && /^\/uploads\/[0-9a-f]{32}$/.test(a.u) && typeof a.k === "string";
+}
+
 function fileURL(a) {
   if (!fileURLs.has(a.u)) {
     var p = fetch(a.u, { credentials: "same-origin" })
@@ -2105,7 +2171,7 @@ function renderFiles(bodyEl, att) {
   var box = document.createElement("div");
   box.className = "msg-files";
   att.forEach(function (a) {
-    if (!a || typeof a.u !== "string" || !/^\/uploads\/[0-9a-f]{32}$/.test(a.u) || typeof a.k !== "string") return;
+    if (!validAttachment(a)) return;
     var name = String(a.n || "file").slice(0, 200);
     if (safeMime(a.m) !== "application/octet-stream") {
       var img = document.createElement("img");
@@ -2134,6 +2200,286 @@ function renderFiles(bodyEl, att) {
   if (box.children.length) bodyEl.appendChild(box);
 }
 
+// ── Link previews (Phase 5) ─────────────────────────────────────────────────
+//
+// The sender's browser asks the server for a preview of each link (at most
+// three), fetches the preview image through the server's media proxy,
+// encrypts it like an attachment, and puts it all into the encrypted message
+// (payload "p"; captured markdown images go into "i"). Readers render from
+// the message alone: no request to the server or the site, until they press
+// play on a video.
+
+var PLAY_SVG = '<svg viewBox="0 0 68 48" width="56" height="40" aria-hidden="true"><path d="M66.5 7.7a8.5 8.5 0 0 0-6-6C55.3.3 34 .3 34 .3s-21.3 0-26.5 1.4a8.5 8.5 0 0 0-6 6C.1 12.9.1 24 .1 24s0 11.1 1.4 16.3a8.5 8.5 0 0 0 6 6C12.7 47.7 34 47.7 34 47.7s21.3 0 26.5-1.4a8.5 8.5 0 0 0 6-6c1.4-5.2 1.4-16.3 1.4-16.3s0-11.1-1.4-16.3z" fill="rgba(20,20,20,.8)"/><path d="M45 24 27 14v20z" fill="#fff"/></svg>';
+var COLLAPSED_KEY = "hytte-collapsed-previews";
+
+function collapsedPreviews() {
+  try { return JSON.parse(localStorage.getItem(COLLAPSED_KEY)) || []; } catch (e) { return []; }
+}
+
+function setCollapsed(key, on) {
+  var list = collapsedPreviews().filter(function (k) { return k !== key; });
+  if (on) list.push(key);
+  localStorage.setItem(COLLAPSED_KEY, JSON.stringify(list.slice(-500)));
+}
+
+function el(tag, cls, text) {
+  var e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+function str(v, max) { return typeof v === "string" ? v.slice(0, max) : ""; }
+
+function previewThumb(att, cls) {
+  var img = el("img", cls);
+  img.alt = "";
+  if (validAttachment(att)) fileURL(att).then(function (u) { img.src = u; }, function () { img.remove(); });
+  return img;
+}
+
+function renderPreviews(bodyEl, prev) {
+  if (!prev || !prev.length) return;
+  var card = bodyEl.closest(".msg");
+  var id = card ? card.dataset.id : "";
+  var box = el("div", "msg-previews");
+  var collapsed = collapsedPreviews();
+  prev.slice(0, Media.MAX_PREVIEWS).forEach(function (e, i) {
+    var node = buildPreview(e, id + ":" + i, collapsed);
+    if (node) box.appendChild(node);
+  });
+  if (box.children.length) bodyEl.appendChild(box);
+}
+
+// buildPreview renders one preview from untrusted (if signed and encrypted)
+// data: text via textContent only, links checked, the player built from the
+// link itself.
+function buildPreview(e, key, collapsed) {
+  if (!e || typeof e !== "object") return null;
+  var url = Media.normalize(e.u);
+  if (!url) return null;
+  var host = new URL(url).hostname.replace(/^www\./, "");
+  var yt = e.k === "youtube" ? Media.youtube(url) : null;
+  var kind = yt ? "youtube" : ["media", "image", "card"].indexOf(e.k) >= 0 ? e.k : "card";
+  var site = str(e.s, 80) || host;
+  var title = str(e.t, 200);
+  var desc = str(e.d, 400);
+
+  var box = el("div", "preview preview-" + kind);
+  var head = el("div", "preview-head");
+  head.appendChild(el("span", "preview-site", site));
+  var hide = el("button", "preview-toggle");
+  hide.type = "button";
+  head.appendChild(hide);
+  box.appendChild(head);
+  var body = el("div", "preview-body");
+  box.appendChild(body);
+  var setHidden = function (on) {
+    box.classList.toggle("collapsed", on);
+    hide.textContent = on ? "show preview" : "×";
+    hide.title = on ? "Show the preview" : "Hide this preview (on this device)";
+  };
+  hide.addEventListener("click", function () {
+    var on = !box.classList.contains("collapsed");
+    setHidden(on);
+    setCollapsed(key, on);
+  });
+  setHidden(collapsed.indexOf(key) >= 0);
+
+  var link = function () {
+    var a = el("a", "preview-title", title || url);
+    a.href = url;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    return a;
+  };
+  var player = function (start) {
+    var p = el("button", "preview-player");
+    p.type = "button";
+    p.title = "Play";
+    if (validAttachment(e.th)) p.appendChild(previewThumb(e.th, "preview-poster"));
+    var play = el("span", "preview-play");
+    play.innerHTML = PLAY_SVG;
+    p.appendChild(play);
+    p.addEventListener("click", function () { start(p); });
+    return p;
+  };
+
+  if (kind === "youtube") {
+    body.appendChild(player(function (p) {
+      var f = document.createElement("iframe");
+      f.className = "preview-frame";
+      f.src = Media.embedURL(yt);
+      f.title = title || "YouTube video";
+      f.allow = "autoplay; encrypted-media; fullscreen; picture-in-picture";
+      f.allowFullscreen = true;
+      f.referrerPolicy = "strict-origin";
+      f.setAttribute("sandbox", "allow-scripts allow-same-origin allow-presentation allow-popups");
+      p.replaceWith(f);
+    }));
+    body.appendChild(link());
+  } else if (kind === "media" && typeof e.v === "string" && /^\/media\/p\?/.test(e.v)) {
+    body.appendChild(player(function (p) {
+      var v = document.createElement("video");
+      v.className = "preview-video";
+      v.controls = true;
+      v.autoplay = true;
+      v.playsInline = true;
+      v.src = e.v;
+      p.replaceWith(v);
+    }));
+    body.appendChild(link());
+    if (desc) body.appendChild(el("p", "preview-desc", desc));
+  } else if ((kind === "media" || kind === "image") && validAttachment(e.th)) {
+    var big = previewThumb(e.th, "preview-image chat-img");
+    big.addEventListener("click", function () { if (big.src) openLightbox(big.src); });
+    body.appendChild(big);
+    if (kind === "media") {
+      body.appendChild(link());
+      if (desc) body.appendChild(el("p", "preview-desc", desc));
+    }
+  } else {
+    box.classList.add("preview-card");
+    var text = el("div", "preview-text");
+    text.appendChild(link());
+    if (desc) text.appendChild(el("p", "preview-desc", desc));
+    body.appendChild(text);
+    if (validAttachment(e.th)) body.appendChild(previewThumb(e.th, "preview-thumb"));
+  }
+  return box;
+}
+
+// ── Composer side: fetch previews while typing, capture them on send
+
+function schedulePreviews(comp) {
+  clearTimeout(comp.previewTimer);
+  comp.previewTimer = setTimeout(function () { updatePreviews(comp); }, 600);
+}
+
+function updatePreviews(comp) {
+  var links = Media.extractLinks(comp.input.value).links;
+  Object.keys(comp.previews).forEach(function (u) { if (links.indexOf(u) < 0) delete comp.previews[u]; });
+  links.forEach(function (u) {
+    if (comp.previews[u] || comp.removedPreviews[u]) return;
+    var entry = comp.previews[u] = { url: u, state: "loading" };
+    loadPreview(entry).then(function () { renderPreviewBar(comp); });
+  });
+  renderPreviewBar(comp);
+}
+
+function localYouTube(url) {
+  var yt = Media.youtube(url);
+  return yt ? { kind: "youtube", site: "YouTube" } : null;
+}
+
+function loadPreview(entry) {
+  var done = function (data) {
+    entry.data = data;
+    entry.state = data ? "ready" : "none";
+  };
+  if (!previewsOn()) {
+    done(localYouTube(entry.url));
+    return Promise.resolve();
+  }
+  return apiPost("/media/unfurl", { url: entry.url })
+    .then(function (d) { done(d && d.kind ? d : localYouTube(entry.url)); })
+    .catch(function () { done(localYouTube(entry.url)); });
+}
+
+function renderPreviewBar(comp) {
+  var bar = comp.previewBar;
+  bar.innerHTML = "";
+  Object.keys(comp.previews).forEach(function (u) {
+    var p = comp.previews[u];
+    if (p.state === "none") return;
+    var chip = el("div", "chat-preview-chip" + (p.state === "loading" ? " loading" : ""));
+    var label = p.state === "loading" ? "Loading preview…" : (p.data.title || p.data.site || new URL(u).hostname);
+    chip.appendChild(el("span", "chat-preview-label", "🔗 " + label));
+    chip.title = u;
+    var rm = el("button", "chat-attachment-remove", "×");
+    rm.type = "button";
+    rm.title = "Send without this preview";
+    rm.onclick = function () {
+      comp.removedPreviews[u] = true;
+      delete comp.previews[u];
+      renderPreviewBar(comp);
+    };
+    chip.appendChild(rm);
+    bar.appendChild(chip);
+  });
+  bar.classList.toggle("has-previews", bar.children.length > 0);
+}
+
+function resetPreviews(comp) {
+  clearTimeout(comp.previewTimer);
+  comp.previews = {};
+  comp.removedPreviews = {};
+  renderPreviewBar(comp);
+}
+
+// captureImage fetches a signed proxy path and uploads it encrypted.
+function captureImage(path) {
+  if (typeof path !== "string" || !/^\/media\/p\?/.test(path)) return Promise.reject(new Error("bad image"));
+  return fetch(path, { credentials: "same-origin" }).then(function (r) {
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    return r.blob();
+  }).then(function (b) {
+    if (!/^image\//.test(b.type) || b.size > 16 << 20) throw new Error("not an image");
+    return uploadEncrypted(new File([b], "preview", { type: b.type }));
+  });
+}
+
+function previewEntry(url, d) {
+  var e = { u: url, k: d.kind };
+  if (d.site) e.s = d.site;
+  if (d.title) e.t = d.title;
+  if (d.description) e.d = d.description;
+  if (d.video) e.v = d.video;
+  if (d.width && d.height) { e.w = d.width; e.h = d.height; }
+  if (!d.image) return Promise.resolve(e);
+  return captureImage(d.image).then(function (att) { e.th = att; return e; }, function () { return e; });
+}
+
+// payloadExtras builds the preview ("p") and image ("i") parts of a
+// message's payload for its text.
+function payloadExtras(comp, text, opts) {
+  opts = opts || {};
+  if (comp) {
+    clearTimeout(comp.previewTimer);
+    updatePreviews(comp);
+  }
+  var found = Media.extractLinks(text);
+  var waitLoaded = comp ? waitFor(function () {
+    return Object.keys(comp.previews).every(function (u) { return comp.previews[u].state !== "loading"; });
+  }, 4000) : Promise.resolve(true);
+  return waitLoaded.then(function () {
+    var prev = Promise.all(found.links.filter(function (u) {
+      var p = comp && comp.previews[u];
+      return p && (p.state === "ready" || p.state === "kept");
+    }).map(function (u) {
+      var p = comp.previews[u];
+      return p.state === "kept" ? Promise.resolve(p.kept) : previewEntry(u, p.data);
+    }));
+    var imgs = {};
+    var have = opts.imgs || {};
+    var allowFetch = previewsOn() || opts.giphy;
+    var caps = found.images.map(function (u) {
+      if (validAttachment(have[u])) { imgs[u] = have[u]; return null; }
+      if (!allowFetch) return null;
+      return apiPost("/media/unfurl", { url: u })
+        .then(function (d) { if (d && d.kind === "image") return captureImage(d.image); })
+        .then(function (att) { if (att) imgs[u] = att; })
+        .catch(function () {});
+    });
+    return Promise.all([prev, Promise.all(caps)]).then(function (r) {
+      var out = {};
+      if (r[0].length) out.p = r[0];
+      if (Object.keys(imgs).length) out.i = imgs;
+      return out;
+    });
+  });
+}
+
 // ── Editing ─────────────────────────────────────────────────────────────────
 
 function ownCards(comp) {
@@ -2155,12 +2501,22 @@ function plainOf(id) {
 function loadEdit(comp, id) {
   var raw = plainOf(id);
   if (raw == null) return;
+  var origBody = document.querySelector('.msg[data-id="' + id + '"] .msg-body');
   comp.pending = [];
   renderAttachments(comp);
+  resetPreviews(comp);
   closeSuggest(comp);
   document.querySelectorAll(".msg.editing").forEach(function (c) { c.classList.remove("editing"); });
   comp.editingId = id;
   comp.input.value = raw;
+  ((origBody && origBody._prev) || []).forEach(function (e) {
+    var u = Media.normalize(e && e.u);
+    if (u) comp.previews[u] = { url: u, state: "kept", kept: e, data: { title: e.t, site: e.s } };
+  });
+  Media.extractLinks(raw).links.forEach(function (u) {
+    if (!comp.previews[u]) comp.removedPreviews[u] = true;
+  });
+  renderPreviewBar(comp);
   autosize(comp.input);
   comp.input.focus();
   comp.input.setSelectionRange(raw.length, raw.length);
@@ -2175,6 +2531,7 @@ function exitEdit(comp) {
   autosize(comp.input);
   comp.pending = [];
   renderAttachments(comp);
+  resetPreviews(comp);
   closeSuggest(comp);
   comp.editBar.hidden = true;
 }
@@ -2289,7 +2646,10 @@ function send(comp) {
     var orig = card && card._msg;
     var origBody = card && card.querySelector(".msg-body");
     comp.sending = true;
-    sealFor(t.ch, orig ? orig.parent || 0 : t.parent, { t: txt, a: (origBody && origBody._att) || [] })
+    payloadExtras(comp, txt, { imgs: origBody && origBody._imgs })
+      .then(function (extra) {
+        return sealFor(t.ch, orig ? orig.parent || 0 : t.parent, Object.assign({ t: txt, a: (origBody && origBody._att) || [] }, extra));
+      })
       .then(function (content) {
         wsSend("editMessage", { id: id, content: content });
         exitEdit(comp);
@@ -2317,6 +2677,9 @@ function send(comp) {
       ? resolveGiphy(giphyQuery).then(function (md) { return { t: md, a: [] }; })
       : Promise.resolve(payload);
     ready
+      .then(function (p) {
+        return payloadExtras(comp, p.t, { giphy: giphyQuery !== null }).then(function (extra) { return Object.assign(p, extra); });
+      })
       .then(function (p) { return sealFor(t.ch, t.parent, p); })
       .then(function (content) {
         wsSend("newMessage", { channel: t.ch.id, parent: t.parent, content: content });
@@ -2324,6 +2687,7 @@ function send(comp) {
         autosize(input);
         comp.pending = [];
         renderAttachments(comp);
+        resetPreviews(comp);
         input.focus();
       })
       .catch(function (err) { if (err && err.message) toast(err.message, "error"); })
@@ -3022,6 +3386,7 @@ var ACTIONS = {
   "dm-user": function (el) { closeModals(); dmUser(el.dataset.user); },
   "user-card": function (el) { showUserCard(el.dataset.user); },
   "recovery-key": newRecoveryKey,
+  previews: togglePreviews,
   "verify-dm": function () { var p = dmPeer(currentChannel()); if (p) verifyUser(p); },
   "verify-user": function (el) { closeModals(); verifyUser(el.dataset.user); },
   members: function () { var ch = currentChannel(); if (ch) showMembers(ch); },
