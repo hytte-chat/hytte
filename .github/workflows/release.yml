@@ -37,14 +37,16 @@ jobs:
           # v0.1.0-rc.1 uses the notes of 0.1.0, else those under Unreleased.
           version="${TAG#v}"; version="${version%%-*}"
           section() { awk -v h="## [$1]" 'index($0, h) == 1 { on = 1; next } on && /^## \[/ { exit } on { print }' CHANGELOG.md; }
-          section "$version" > notes.md
-          if ! grep -q '[^[:space:]]' notes.md; then section Unreleased > notes.md; fi
-          cat notes.md
+          # Outside the checkout: goreleaser refuses a dirty tree.
+          notes="$RUNNER_TEMP/notes.md"
+          section "$version" > "$notes"
+          if ! grep -q '[^[:space:]]' "$notes"; then section Unreleased > "$notes"; fi
+          cat "$notes"
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
           distribution: goreleaser
           version: "~> v2"
-          args: release --clean --release-notes notes.md
+          args: release --clean --release-notes ${{ runner.temp }}/notes.md
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
