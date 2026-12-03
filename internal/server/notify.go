@@ -1,12 +1,9 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
-	"fmt"
-	"io/fs"
 	"log"
 	"net/http"
 	"strconv"
@@ -145,22 +142,6 @@ func (n *notifier) sendAll(subs []db.PushTarget, wake push.WakeUp) {
 			log.Printf("push: %v", err)
 		}
 	}
-}
-
-// serviceWorker serves static/js/sw.js at /sw.js, so it may control the
-// whole site. The static version is stamped in: any change to the front end
-// changes the worker's bytes, and the browser updates it.
-func serviceWorker(version string) (http.HandlerFunc, error) {
-	src, err := fs.ReadFile(staticFS, "static/js/sw.js")
-	if err != nil {
-		return nil, fmt.Errorf("service worker: %w", err)
-	}
-	body := bytes.ReplaceAll(src, []byte("__V__"), []byte(version))
-	return func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-cache")
-		w.Write(body)
-	}, nil
 }
 
 // ── HTTP: settings, subscriptions, and the service worker's message fetch ──

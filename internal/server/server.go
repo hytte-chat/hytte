@@ -236,11 +236,9 @@ func Run(cfg Config) error {
 	mediaRoutes(mux, auth, unfurl.New(database, mediaKey))
 	profileRoutes(mux, auth, database, avatarDir, hub.ProfileChanged)
 	notifyRoutes(mux, &notifyHandlers{auth: auth, db: database, chat: ch, vapid: vapid, changed: hub.SendUser})
-	sw, err := serviceWorker(static.version)
-	if err != nil {
+	if err := pwaRoutes(mux, static.version); err != nil {
 		return err
 	}
-	mux.HandleFunc("GET /sw.js", sw)
 
 	// Auth (JSON; the browser derives keys from the password, see e2e.js)
 	mux.HandleFunc("GET /auth/login", auth.loginPage)

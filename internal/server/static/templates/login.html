@@ -2,11 +2,17 @@
 <html lang="en" data-theme="dark">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="theme-color" content="#2e3440">
     <title>hytte · {{if .Setup}}set up your account{{else if .Register}}register{{else}}log in{{end}}</title>
     <link rel="stylesheet" href="/static/css/style.css?v={{.V}}">
     <link rel="icon" href="/static/images/favicon.svg?v={{.V}}" type="image/svg+xml">
-    <link rel="apple-touch-icon" href="/static/images/icon-192.png?v={{.V}}">
+    <link rel="apple-touch-icon" href="/static/images/apple-touch-icon.png?v={{.V}}">
+    <link rel="manifest" href="/manifest.webmanifest">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-title" content="hytte">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <script src="/static/js/theme.js?v={{.V}}"></script>
 </head>
 <body class="auth-body">
