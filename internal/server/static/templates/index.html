@@ -33,10 +33,11 @@
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="12" height="12"><polyline points="6 9 12 15 18 9"/></svg>
                 </button>
                 <div class="menu" id="user-menu" role="menu" hidden>
+                    <button role="menuitem" data-act="profile"><span>Profile</span></button>
+                    <hr>
                     <button role="menuitem" data-act="notify-level"><span>Notifications</span><b id="notify-level"></b></button>
                     <button role="menuitem" data-act="density"><span>Layout</span><b id="density-label"></b></button>
                     <button role="menuitem" data-act="theme"><span>Theme</span><b id="theme-label"></b></button>
-                    <button role="menuitem" data-act="previews" title="Previews for links you send. Off: only YouTube, made without asking the server."><span>Link previews</span><b id="previews-label"></b></button>
                     <hr>
                     <button role="menuitem" data-act="change-password"><span>Change password</span></button>
                     <button role="menuitem" data-act="recovery-key" id="recovery-item"><span>Recovery key</span><b class="menu-warn"></b></button>
@@ -109,6 +110,45 @@
     </div>
 
     <div class="toast-container" id="toast-container"></div>
+
+    <!-- Profile -->
+    <div class="modal-backdrop" id="profile-modal" hidden>
+        <form class="modal modal-wide" id="profile-form">
+            <h2 class="modal-title">Your profile</h2>
+            <div class="profile-avatar-row">
+                <span class="avatar avatar-xl" id="profile-avatar-preview"></span>
+                <div class="profile-avatar-controls">
+                    <div class="profile-avatar-btns">
+                        <button class="btn btn-sm" type="button" id="profile-avatar-pick">Upload photo</button>
+                        <button class="btn btn-sm btn-ghost" type="button" id="profile-avatar-remove" hidden>Remove</button>
+                    </div>
+                    <small class="auth-hint">PNG, JPEG, WebP or GIF · cropped to a square and resized to 256 px (metadata stripped).</small>
+                </div>
+            </div>
+            <div class="avatar-cropper" id="avatar-cropper" hidden>
+                <canvas id="avatar-crop-canvas" width="256" height="256"></canvas>
+                <div class="avatar-crop-bar">
+                    <span class="auth-hint">Drag to position · zoom</span>
+                    <input type="range" id="avatar-crop-zoom" min="100" max="400" value="100">
+                    <button class="btn btn-sm btn-ghost" type="button" id="avatar-crop-cancel">Cancel</button>
+                </div>
+            </div>
+            <input type="file" id="avatar-input" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
+            <label class="auth-field"><span>Username</span>
+                <input class="auth-input auth-mono" id="profile-username" readonly>
+                <small class="auth-hint">Fixed handle for @mentions and login.</small></label>
+            <label class="auth-field"><span>Full name <small>(optional)</small></span>
+                <input class="auth-input" name="fullName" maxlength="80" autocomplete="name" placeholder="e.g. Ada Lovelace"></label>
+            <label class="auth-field"><span>Nickname <small>(optional)</small></span>
+                <input class="auth-input" name="nickname" maxlength="40" autocomplete="nickname" placeholder="Shown instead of full name or username"></label>
+            <label class="modal-check"><input type="checkbox" name="linkPreviews"><span>Create previews for links I send (off: only YouTube, made locally)</span></label>
+            <p class="modal-note">Your profile and picture are visible to everyone on this server and stay unencrypted.</p>
+            <div class="modal-actions">
+                <button class="btn" type="button" data-act="close-modal">Cancel</button>
+                <button class="btn btn-accent" type="submit" id="profile-submit">Save profile</button>
+            </div>
+        </form>
+    </div>
 
     <!-- Change password -->
     <div class="modal-backdrop" id="pw-modal" hidden>

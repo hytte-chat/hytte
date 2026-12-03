@@ -114,7 +114,7 @@ function relTime(ts) {
   return fmtDay(ts);
 }
 
-// ── Avatars (initials until profile pictures exist) ─────────────────────────
+// ── Avatars & display names (Phase 6) ───────────────────────────────────────
 
 var AVATAR_COLORS = ["#5e81ac", "#88c0d0", "#81a1c1", "#a3be8c", "#b48ead", "#d08770", "#ebcb8b", "#8fbcbb"];
 
@@ -124,16 +124,50 @@ function hashCode(s) {
   return Math.abs(h);
 }
 
+function profileOf(name) { return (name && S && S.profiles && S.profiles.get(name)) || {}; }
+
+// D6.1: nickname -> full name -> username.
+function displayName(name) {
+  var p = profileOf(name);
+  return p.nickname || p.fullName || name || "";
+}
+
 function initials(name) {
-  var parts = String(name).split(/[-_.\s]+/).filter(Boolean);
-  var s = parts.length > 1 ? parts[0][0] + parts[1][0] : String(name).slice(0, 2);
+  var parts = String(name || "").trim().split(/[-_.\s]+/).filter(Boolean);
+  var first = function (w) { return Array.from(w)[0] || ""; };
+  var s = parts.length > 1 ? first(parts[0]) + first(parts[1]) : Array.from(parts[0] || String(name)).slice(0, 2).join("");
   return s.toUpperCase();
 }
 
-function paintAvatar(el, name) {
-  el.textContent = initials(name);
+function paintInitials(el, name, shown) {
+  el.innerHTML = "";
+  el.textContent = initials(shown || name);
   el.style.background = AVATAR_COLORS[hashCode(name) % AVATAR_COLORS.length];
-  el.title = name;
+}
+
+function paintAvatar(el, name) {
+  if (!el || !name) return;
+  var p = profileOf(name);
+  var shown = displayName(name);
+  el.title = shown === name ? name : shown + " (@" + name + ")";
+  if (p.avatar) {
+    if (el.dataset.avatarUrl === p.avatar && el.querySelector("img")) return;
+    el.dataset.avatarUrl = p.avatar;
+    el.textContent = "";
+    el.style.background = "transparent";
+    var img = document.createElement("img");
+    img.className = "avatar-img";
+    img.src = p.avatar;
+    img.alt = "";
+    img.onerror = function () {
+      delete el.dataset.avatarUrl;
+      paintInitials(el, name, shown);
+    };
+    el.appendChild(img);
+    return;
+  }
+  delete el.dataset.avatarUrl;
+  paintInitials(el, name, shown);
 }
 
 function avatarHTML(name, cls) {
@@ -142,12 +176,12 @@ function avatarHTML(name, cls) {
 
 function paintAvatars(root) {
   (root || document).querySelectorAll("[data-avatar]").forEach(function (el) {
-    if (!el.textContent) paintAvatar(el, el.dataset.avatar);
+    paintAvatar(el, el.dataset.avatar);
   });
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
-// PREFERENCES: theme, density, notification level
+// PREFERENCES: theme, density, notification level, account link previews
 // ══════════════════════════════════════════════════════════════════════════════
 
 var NOTIFY_KEY = "hytte-notify";
@@ -161,15 +195,14 @@ function notifyLevel() {
   return v;
 }
 
-var PREVIEWS_KEY = "hytte-previews";
+// previewsOn: account-level link preview setting (D5.4, D6.5). Off: only
+// YouTube, built from the link itself without asking the server.
+function previewsOn() { return S.linkPreviews !== false; }
 
-// previewsOn: link previews for links you send (D5.4). Off: only YouTube,
-// built from the link itself without asking the server.
-function previewsOn() { return localStorage.getItem(PREVIEWS_KEY) !== "off"; }
-
-function togglePreviews() {
-  localStorage.setItem(PREVIEWS_KEY, previewsOn() ? "off" : "on");
-  updateMenuLabels();
+function applyLinkPreviews(on) {
+  var prev = S.linkPreviews;
+  S.linkPreviews = on !== false;
+  if (prev === S.linkPreviews) return;
   [COMPOSERS.main, COMPOSERS.thread].forEach(function (c) {
     if (!c || c.editingId !== null) return;
     c.previews = {};
@@ -180,12 +213,12 @@ function togglePreviews() {
 
 function updateMenuLabels() {
   $("notify-level").textContent = NOTIFY_LABELS[notifyLevel()];
-  $("previews-label").textContent = previewsOn() ? "On" : "Off";
   $("density-label").textContent = document.body.classList.contains("density-cards") ? "Cards" : "Compact";
   $("theme-label").textContent = document.documentElement.dataset.theme === "light" ? "Light" : "Dark";
 }
 
 function initPrefs() {
+  localStorage.removeItem("hytte-previews"); // moved to account profile in Phase 6
   document.documentElement.dataset.theme = localStorage.getItem("hytte-theme") || "dark";
   var cards = localStorage.getItem("hytte-density") === "cards";
   document.body.classList.toggle("density-cards", cards);
@@ -293,6 +326,8 @@ var S = {
   maxGroup: 9,
   channels: new Map(), // id -> channel (server fields + pane, loaded, more, loading, mentions)
   users: new Map(),    // username -> "active" | "away" | "offline"
+  profiles: new Map(), // username -> { fullName, nickname, avatar }
+  linkPreviews: true,  // account-level link preview preference (D6.5)
   current: null,       // open channel id
   thread: null,        // { channel, root, more, loading, followers }
   typing: new Map(),   // "channel:parent" -> Map(user -> expiry)
@@ -318,7 +353,7 @@ function isOwn(author) { return !!S.me && author === S.me; }
 function channelName(ch) {
   if (!isDM(ch)) return ch.name;
   var others = (ch.members || []).filter(function (m) { return m !== S.me; });
-  return others.length ? others.join(", ") : S.me;
+  return others.length ? others.map(displayName).join(", ") : displayName(S.me);
 }
 
 function channelLabel(ch) { return isDM(ch) ? channelName(ch) : "#" + ch.name; }
@@ -393,7 +428,42 @@ var HANDLERS = {
   channelKeys: onChannelKeys,
   keyRequests: onKeyRequests,
   user: onUser,
+  prefs: onPrefs,
 };
+
+function storeProfile(u) {
+  S.profiles.set(u.name, {
+    fullName: u.fullName || "",
+    nickname: u.nickname || "",
+    avatar: u.avatar || "",
+  });
+}
+
+function updateTopbarMe() {
+  var chipName = document.querySelector(".user-chip-name");
+  if (chipName && S.me) chipName.textContent = displayName(S.me);
+  var chip = document.querySelector(".user-chip");
+  if (chip && S.me) chip.title = "Logged in as @" + S.me;
+  paintAvatars(document.querySelector(".topbar"));
+}
+
+function refreshUserInMessages(name) {
+  var shown = displayName(name);
+  document.querySelectorAll('.msg[data-author="' + CSS.escape(name) + '"]').forEach(function (card) {
+    var btn = card.querySelector(".msg-author");
+    if (btn) {
+      btn.textContent = shown;
+      btn.title = "@" + name;
+    }
+    paintAvatars(card);
+  });
+  var cur = currentChannel();
+  if (cur && COMPOSERS.main) COMPOSERS.main.input.placeholder = "Message " + channelLabel(cur);
+}
+
+function onPrefs(ev) {
+  applyLinkPreviews(ev.linkPreviews);
+}
 
 function onHello(h) {
   S.me = h.me;
@@ -405,6 +475,7 @@ function onHello(h) {
     return;
   }
   S.hasRecovery = !!h.hasRecovery;
+  applyLinkPreviews(h.linkPreviews);
   S.pageSize = h.pageSize || 50;
   S.maxGroup = h.maxGroup || 9;
   // A (re)connect starts from a clean slate: anything may have happened
@@ -413,7 +484,11 @@ function onHello(h) {
   S.channels = new Map();
   (h.channels || []).forEach(function (c) { S.channels.set(c.id, fresh(c)); });
   S.users = new Map();
-  (h.users || []).forEach(function (u) { S.users.set(u.name, u.status); });
+  S.profiles = new Map();
+  (h.users || []).forEach(function (u) {
+    S.users.set(u.name, u.status);
+    storeProfile(u);
+  });
   rebuildKeyIndex(h.users || []);
   S.wrapped = new Map();
   S.keyCache = new Map();
@@ -421,6 +496,7 @@ function onHello(h) {
   S.requests = h.requests || [];
   S.helloSeen = true;
   sendPresence(true);
+  updateTopbarMe();
   renderSidebar();
   var cur = S.current;
   S.current = null; // force a reload of the open view
@@ -541,16 +617,18 @@ function renderSidebar() {
   var names = Array.from(S.users.keys()).filter(function (n) { return n !== S.me; });
   var rank = { active: 0, away: 1, offline: 2 };
   names.sort(function (a, b) {
-    return (rank[S.users.get(a)] - rank[S.users.get(b)]) || a.localeCompare(b);
+    return (rank[S.users.get(a)] - rank[S.users.get(b)]) || displayName(a).localeCompare(displayName(b));
   });
   names.forEach(function (n) {
+    var shown = displayName(n);
     var b = document.createElement("button");
     b.type = "button";
     b.className = "side-item side-person " + (S.users.get(n) || "offline");
     b.dataset.act = "dm-user";
     b.dataset.user = n;
+    b.title = shown === n ? "@" + n : shown + " (@" + n + ")";
     b.innerHTML = '<span class="side-avatar">' + avatarHTML(n, "avatar-xs") + presenceDot(n) + "</span>" +
-      '<span class="side-name">' + esc(n) + "</span>";
+      '<span class="side-name">' + esc(shown) + "</span>";
     people.appendChild(b);
   });
   paintAvatars($("sidebar"));
@@ -765,11 +843,12 @@ function buildMessage(msg, ch, ctx) {
   card.classList.toggle("own", isOwn(msg.author));
   var time = msg.ts ? fmtTime(msg.ts) : esc(msg.time || "");
   var full = msg.ts ? fmtFull(msg.ts) : msg.time || "";
+  var shownAuthor = displayName(msg.author);
   card.innerHTML =
-    '<div class="msg-gutter"><button type="button" class="user-link" data-act="user-card" data-user="' + esc(msg.author) + '" title="' + esc(msg.author) + '">' + avatarHTML(msg.author) + "</button>" +
+    '<div class="msg-gutter"><button type="button" class="user-link" data-act="user-card" data-user="' + esc(msg.author) + '" title="@' + esc(msg.author) + '">' + avatarHTML(msg.author) + "</button>" +
     '<span class="msg-hover-time" title="' + esc(full) + '">' + time + "</span></div>" +
     '<div class="msg-main">' +
-    '<div class="msg-head"><button type="button" class="msg-author user-link" data-act="user-card" data-user="' + esc(msg.author) + '">' + esc(msg.author) + "</button>" +
+    '<div class="msg-head"><button type="button" class="msg-author user-link" data-act="user-card" data-user="' + esc(msg.author) + '" title="@' + esc(msg.author) + '">' + esc(shownAuthor) + "</button>" +
     '<span class="msg-ts" title="' + esc(full) + '">' + time + "</span>" +
     '<span class="msg-edited"' + (msg.edited ? "" : " hidden") + ">(edited)</span>" +
     '<span class="msg-warn" hidden title="The signature doesn\'t match the sender: this message may not be from ' + esc(msg.author) + '">' + WARN_SVG + " unverified</span></div>" +
@@ -1583,7 +1662,7 @@ function typersText(channel, parent) {
   if (!m) return "";
   var now = Date.now();
   var names = [];
-  m.forEach(function (exp, u) { if (exp > now) names.push(u); else m.delete(u); });
+  m.forEach(function (exp, u) { if (exp > now) names.push(displayName(u)); else m.delete(u); });
   if (!names.length) return "";
   if (names.length === 1) return names[0] + " is typing…";
   if (names.length === 2) return names[0] + " and " + names[1] + " are typing…";
@@ -1915,11 +1994,27 @@ function mentionCandidates(q) {
   if (t && t.ch.kind !== "channel") pool = (t.ch.members || []).slice();
   else pool = Array.from(S.users.keys());
   var out = pool
-    .filter(function (n) { return n !== S.me && n.toLowerCase().indexOf(q) >= 0; })
-    .sort(function (a, b) {
-      return (a.toLowerCase().indexOf(q) === 0 ? 0 : 1) - (b.toLowerCase().indexOf(q) === 0 ? 0 : 1) || a.localeCompare(b);
+    .filter(function (n) {
+      if (n === S.me) return false;
+      var p = profileOf(n);
+      return n.toLowerCase().indexOf(q) >= 0 ||
+        (p.nickname && p.nickname.toLowerCase().indexOf(q) >= 0) ||
+        (p.fullName && p.fullName.toLowerCase().indexOf(q) >= 0);
     })
-    .map(function (n) { return { insert: "@" + n + " ", label: n, icon: avatarHTML(n, "avatar-xs") + presenceDot(n) }; });
+    .sort(function (a, b) {
+      var sa = a.toLowerCase().indexOf(q) === 0 || displayName(a).toLowerCase().indexOf(q) === 0 ? 0 : 1;
+      var sb = b.toLowerCase().indexOf(q) === 0 || displayName(b).toLowerCase().indexOf(q) === 0 ? 0 : 1;
+      return sa - sb || displayName(a).localeCompare(displayName(b));
+    })
+    .map(function (n) {
+      var shown = displayName(n);
+      return {
+        insert: "@" + n + " ",
+        label: "@" + n,
+        note: shown !== n ? shown : "",
+        icon: avatarHTML(n, "avatar-xs") + presenceDot(n),
+      };
+    });
   var hints = { channel: "notify everyone in this conversation", all: "notify everyone in this conversation", here: "notify everyone who is active now" };
   BROADCAST.forEach(function (b) {
     if (b.indexOf(q) === 0) out.push({ insert: "@" + b + " ", label: b, note: hints[b], icon: '<span class="sug-at">@</span>' });
@@ -2943,10 +3038,14 @@ function onUser(ev) {
   var u = ev.user;
   var known = S.users.has(u.name);
   S.users.set(u.name, u.status);
+  storeProfile(u);
   indexUser(u);
   checkPins();
+  if (u.name === S.me) updateTopbarMe();
+  refreshUserInMessages(u.name);
   renderSidebar();
-  if (!known) renderHeader();
+  renderHeader();
+  renderTyping();
   scheduleFulfil();
 }
 
@@ -2993,28 +3092,36 @@ function isVerified(name) {
   return !!(p && k && p.verified === k.id);
 }
 
+function toggleVerifyPin(name) {
+  var them = currentKeyOf(name);
+  if (!them) return false;
+  var verified = isVerified(name);
+  var p = S.pins[name] || { keys: [], verified: 0 };
+  if (p.keys.indexOf(them.id) < 0) p.keys.push(them.id);
+  p.verified = verified ? 0 : them.id;
+  delete p.changed;
+  S.pins[name] = p;
+  Keystore.savePins(S.me, S.pins);
+  renderHeader();
+  renderSidebar();
+  toast(verified ? displayName(name) + " is no longer marked as verified" : displayName(name) + " is verified", "success");
+  return !verified;
+}
+
 function verifyUser(name) {
   var me = currentKeyOf(S.me), them = currentKeyOf(name);
-  if (!me || !them) return toast(name + " hasn't set up their account yet", "error");
+  var shown = displayName(name);
+  if (!me || !them) return toast(shown + " hasn't set up their account yet", "error");
   E2E.safetyNumber({ name: S.me, dh: me.dh, sign: me.sign }, { name: name, dh: them.dh, sign: them.sign }).then(function (num) {
     var verified = isVerified(name);
     var html =
-      '<p class="modal-text">Compare this number with <b>' + esc(name) + "</b> in person or on a call. " +
+      '<p class="modal-text">Compare this number with <b>' + esc(shown) + "</b> (@" + esc(name) + ") in person or on a call. " +
       "If it's the same on both screens, your conversations are encrypted for the right people and nobody, not even the server, can read along.</p>" +
       '<div class="safety-number">' + num.split(" ").map(function (g) { return "<span>" + g + "</span>"; }).join("") + "</div>" +
-      (keyChanged(name) ? '<p class="modal-note warn">' + esc(name) + "'s security key changed recently. That's normal after they reset their account; check the number to be sure.</p>" : "") +
-      (verified ? '<p class="modal-note">' + CHECK_SVG + " You verified " + esc(name) + ".</p>" : "");
-    dialog("Safety number with " + name, html, verified ? "Mark as not verified" : "Mark as verified").then(function (f) {
-      if (!f) return;
-      var p = S.pins[name] || { keys: [], verified: 0 };
-      if (p.keys.indexOf(them.id) < 0) p.keys.push(them.id);
-      p.verified = verified ? 0 : them.id;
-      delete p.changed;
-      S.pins[name] = p;
-      Keystore.savePins(S.me, S.pins);
-      renderHeader();
-      renderSidebar();
-      toast(verified ? name + " is no longer marked as verified" : name + " is verified", "success");
+      (keyChanged(name) ? '<p class="modal-note warn">' + esc(shown) + "'s security key changed recently. That's normal after they reset their account; check the number to be sure.</p>" : "") +
+      (verified ? '<p class="modal-note">' + CHECK_SVG + " You verified " + esc(shown) + ".</p>" : "");
+    dialog("Safety number with " + shown, html, verified ? "Mark as not verified" : "Mark as verified").then(function (f) {
+      if (f) toggleVerifyPin(name);
     });
   });
 }
@@ -3118,9 +3225,13 @@ function confirmDialog(title, text, ok) {
 function peopleChecklist(names, checked, name) {
   if (!names.length) return '<p class="modal-note">Nobody to add.</p>';
   return '<div class="people-pick">' + names.map(function (n) {
-    return '<label class="people-row" data-name="' + esc(n.toLowerCase()) + '">' +
+    var p = profileOf(n);
+    var shown = displayName(n);
+    var search = (n + " " + shown + " " + (p.fullName || "")).toLowerCase();
+    var handle = shown !== n ? '<small class="people-handle">@' + esc(n) + "</small>" : "";
+    return '<label class="people-row" data-name="' + esc(search) + '">' +
       '<input type="checkbox" name="' + (name || "user") + '" value="' + esc(n) + '"' + (checked.indexOf(n) >= 0 ? " checked" : "") + ">" +
-      avatarHTML(n, "avatar-xs") + presenceDot(n) + "<span>" + esc(n) + "</span></label>";
+      avatarHTML(n, "avatar-xs") + presenceDot(n) + "<span>" + esc(shown) + handle + "</span></label>";
   }).join("") + "</div>";
 }
 
@@ -3229,43 +3340,60 @@ function openConvMenu() {
 
 function showMembers(ch) {
   var names = ch.kind === "channel" ? Array.from(S.users.keys()) : (ch.members || []).slice();
-  names.sort();
+  names.sort(function (a, b) { return displayName(a).localeCompare(displayName(b)); });
   var html = '<div class="people-list">' + names.map(function (n) {
+    var shown = displayName(n);
+    var handle = shown !== n ? ' <small class="people-handle">@' + esc(n) + "</small>" : "";
     var verify = n !== S.me && currentKeyOf(n)
       ? '<button type="button" class="btn btn-sm btn-ghost" data-act="verify-user" data-user="' + esc(n) + '" title="Compare safety numbers">' +
         (isVerified(n) ? CHECK_SVG + " verified" : keyChanged(n) ? WARN_SVG + " key changed" : "verify") + "</button>"
       : "";
     return '<div class="people-row">' + avatarHTML(n, "avatar-xs") + presenceDot(n) +
-      '<button type="button" class="user-link" data-act="user-card" data-user="' + esc(n) + '">' + esc(n) + (n === S.me ? " (you)" : "") +
+      '<button type="button" class="user-link" data-act="user-card" data-user="' + esc(n) + '">' + esc(shown) + handle + (n === S.me ? " (you)" : "") +
       '</button><span class="people-status">' + esc(S.users.get(n) || "offline") + "</span>" + verify + "</div>";
   }).join("") + "</div>";
   dialog(channelLabel(ch) + " · " + names.length + (names.length === 1 ? " member" : " members"), html, null);
 }
 
-// showUserCard: who someone is, whether their key is verified on this
-// device, and the ways to reach or verify them.
+// showUserCard: profile popover with display name, @username, presence, and
+// the Phase 4 safety number right on the card.
 function showUserCard(name) {
   var me = name === S.me;
+  var p = profileOf(name);
+  var shown = displayName(name);
   var status = S.users.get(name) || "offline";
-  var hasKey = !!currentKeyOf(name);
+  var meKey = currentKeyOf(S.me), themKey = currentKeyOf(name);
+  var hasKey = !!themKey;
   var trust;
   if (me) trust = '<p class="modal-note">This is you.</p>';
-  else if (!hasKey) trust = '<p class="modal-note">' + esc(name) + " hasn't set up their account yet.</p>";
-  else if (keyChanged(name)) trust = '<p class="modal-note warn">' + WARN_SVG + " " + esc(name) + "'s security key changed. Compare safety numbers to be sure it's really them.</p>";
-  else if (isVerified(name)) trust = '<p class="modal-note user-card-ok">' + CHECK_SVG + " You verified " + esc(name) + "'s security key.</p>";
-  else trust = '<p class="modal-note">Not verified yet. Compare safety numbers in person or on a call to be sure your messages reach the right person.</p>';
-  var actions = me ? "" :
-    '<div class="user-card-actions">' +
-    '<button type="button" class="btn" data-act="dm-user" data-user="' + esc(name) + '">Message</button>' +
-    (hasKey ? '<button type="button" class="btn btn-accent" data-act="verify-user" data-user="' + esc(name) + '">' +
-      (isVerified(name) ? "Safety number" : "Verify safety number") + "</button>" : "") +
-    "</div>";
+  else if (!hasKey) trust = '<p class="modal-note">' + esc(shown) + " hasn't set up their account yet.</p>";
+  else if (keyChanged(name)) trust = '<p class="modal-note warn">' + WARN_SVG + " " + esc(shown) + "'s security key changed. Compare safety numbers to be sure it's really them.</p>";
+  else if (isVerified(name)) trust = '<p class="modal-note user-card-ok">' + CHECK_SVG + " You verified " + esc(shown) + "'s security key.</p>";
+  else trust = '<p class="modal-note">Compare this safety number in person or on a call to be sure your messages reach the right person.</p>';
+
+  var fullLine = p.nickname && p.fullName ? '<div class="user-card-fullname">' + esc(p.fullName) + "</div>" : "";
+  var safetySlot = !me && meKey && hasKey ? '<div class="user-card-safety" id="user-card-safety"></div>' : "";
+  var actions = me
+    ? '<div class="user-card-actions"><button type="button" class="btn btn-accent" data-act="profile">Edit profile</button></div>'
+    : '<div class="user-card-actions">' +
+      '<button type="button" class="btn" data-act="dm-user" data-user="' + esc(name) + '">Message</button>' +
+      (hasKey ? '<button type="button" class="btn btn-accent" data-act="toggle-verify" data-user="' + esc(name) + '">' +
+        (isVerified(name) ? "Mark as not verified" : "Mark as verified") + "</button>" : "") +
+      "</div>";
   var html =
     '<div class="user-card">' + avatarHTML(name, "avatar-lg") +
-    '<div><div class="user-card-name">' + esc(name) + "</div>" +
-    '<div class="user-card-status">' + presenceDot(name) + " " + esc(status) + "</div></div></div>" +
-    trust + actions;
-  dialog(name, html, null);
+    '<div><div class="user-card-name">' + esc(shown) + "</div>" + fullLine +
+    '<div class="user-card-status"><span class="auth-mono">@' + esc(name) + "</span> · " + presenceDot(name) + " " + esc(status) + "</div></div></div>" +
+    trust + safetySlot + actions;
+  dialog(shown, html, null);
+
+  if (!me && meKey && hasKey) {
+    E2E.safetyNumber({ name: S.me, dh: meKey.dh, sign: meKey.sign }, { name: name, dh: themKey.dh, sign: themKey.sign }).then(function (num) {
+      var slot = $("user-card-safety");
+      if (!slot) return;
+      slot.innerHTML = '<div class="safety-number">' + num.split(" ").map(function (g) { return "<span>" + g + "</span>"; }).join("") + "</div>";
+    });
+  }
 }
 
 function inviteTo(ch) {
@@ -3351,6 +3479,228 @@ function submitChangePassword(e) {
     .then(function () { btn.disabled = false; btn.textContent = "Change password"; });
 }
 
+// ── Profile & avatar cropper (Phase 6) ──────────────────────────────────────
+
+var cropState = null;       // { img, natW, natH, baseScale, zoom, cx, cy }
+var avatarPendingRemove = false;
+
+function resetCropper() {
+  cropState = null;
+  $("avatar-cropper").hidden = true;
+  $("avatar-input").value = "";
+  $("avatar-crop-zoom").value = "100";
+}
+
+function renderProfileAvatarPreview() {
+  var el = $("profile-avatar-preview");
+  var p = profileOf(S.me);
+  var f = $("profile-form");
+  var draftShown = (f && (f.nickname.value.trim() || f.fullName.value.trim())) || S.me;
+  delete el.dataset.avatarUrl;
+  if (!avatarPendingRemove && p.avatar) {
+    paintAvatar(el, S.me);
+    $("profile-avatar-remove").hidden = false;
+  } else {
+    paintInitials(el, S.me, draftShown);
+    $("profile-avatar-remove").hidden = true;
+  }
+}
+
+function openProfile() {
+  closeModals();
+  var p = profileOf(S.me);
+  var f = $("profile-form");
+  f.reset();
+  $("profile-username").value = "@" + S.me;
+  f.fullName.value = p.fullName || "";
+  f.nickname.value = p.nickname || "";
+  f.linkPreviews.checked = previewsOn();
+  avatarPendingRemove = false;
+  resetCropper();
+  renderProfileAvatarPreview();
+  showModal("profile-modal");
+  setTimeout(function () { f.fullName.focus(); }, 0);
+}
+
+function clampCrop(cs) {
+  var half = 128 / (cs.baseScale * cs.zoom);
+  cs.cx = Math.max(half, Math.min(cs.natW - half, cs.cx));
+  cs.cy = Math.max(half, Math.min(cs.natH - half, cs.cy));
+}
+
+function drawCrop() {
+  if (!cropState) return;
+  clampCrop(cropState);
+  var canvas = $("avatar-crop-canvas");
+  var ctx = canvas.getContext("2d");
+  var half = 128 / (cropState.baseScale * cropState.zoom);
+  ctx.clearRect(0, 0, 256, 256);
+  ctx.drawImage(cropState.img, cropState.cx - half, cropState.cy - half, half * 2, half * 2, 0, 0, 256, 256);
+}
+
+function exportCroppedAvatar() {
+  return new Promise(function (resolve, reject) {
+    if (!cropState) return resolve(null);
+    clampCrop(cropState);
+    var out = document.createElement("canvas");
+    out.width = 512;
+    out.height = 512;
+    var ctx = out.getContext("2d");
+    var half = 128 / (cropState.baseScale * cropState.zoom);
+    ctx.drawImage(cropState.img, cropState.cx - half, cropState.cy - half, half * 2, half * 2, 0, 0, 512, 512);
+    out.toBlob(function (blob) {
+      if (!blob) reject(new Error("Could not encode cropped image"));
+      else resolve(blob);
+    }, "image/png");
+  });
+}
+
+function uploadAvatarBlob(blob) {
+  var fd = new FormData();
+  fd.append("avatar", blob, "avatar.png");
+  return fetch("/profile/avatar", {
+    method: "POST",
+    headers: { "X-CSRF-Token": csrf() },
+    body: fd,
+    credentials: "same-origin",
+  }).then(function (r) {
+    return r.json().catch(function () { return {}; }).then(function (data) {
+      if (!r.ok) throw new Error(data.error || "HTTP " + r.status);
+      return data;
+    });
+  });
+}
+
+function initProfileModal() {
+  var f = $("profile-form");
+  var canvas = $("avatar-crop-canvas");
+  var zoom = $("avatar-crop-zoom");
+  var drag = null;
+
+  $("profile-avatar-pick").addEventListener("click", function () { $("avatar-input").click(); });
+  $("profile-avatar-remove").addEventListener("click", function () {
+    avatarPendingRemove = true;
+    resetCropper();
+    renderProfileAvatarPreview();
+  });
+  $("avatar-crop-cancel").addEventListener("click", function () {
+    resetCropper();
+    renderProfileAvatarPreview();
+  });
+  f.addEventListener("input", function (e) {
+    if ((e.target.name === "fullName" || e.target.name === "nickname") && (avatarPendingRemove || !profileOf(S.me).avatar)) {
+      renderProfileAvatarPreview();
+    }
+  });
+  $("avatar-input").addEventListener("change", function (e) {
+    var file = e.target.files && e.target.files[0];
+    if (!file) return;
+    if (file.size > 8 << 20) {
+      toast("Image is too large (max 8 MB)", "error");
+      e.target.value = "";
+      return;
+    }
+    var url = URL.createObjectURL(file);
+    var img = new Image();
+    img.onload = function () {
+      URL.revokeObjectURL(url);
+      if (img.naturalWidth < 1 || img.naturalHeight < 1) {
+        toast("Unsupported image", "error");
+        return;
+      }
+      avatarPendingRemove = false;
+      cropState = {
+        img: img,
+        natW: img.naturalWidth,
+        natH: img.naturalHeight,
+        baseScale: 256 / Math.min(img.naturalWidth, img.naturalHeight),
+        zoom: 1,
+        cx: img.naturalWidth / 2,
+        cy: img.naturalHeight / 2,
+      };
+      zoom.value = "100";
+      $("avatar-cropper").hidden = false;
+      drawCrop();
+    };
+    img.onerror = function () {
+      URL.revokeObjectURL(url);
+      toast("Unsupported image: use PNG, JPEG, WebP or GIF", "error");
+    };
+    img.src = url;
+  });
+
+  zoom.addEventListener("input", function () {
+    if (!cropState) return;
+    cropState.zoom = Number(zoom.value) / 100;
+    drawCrop();
+  });
+  canvas.addEventListener("wheel", function (e) {
+    if (!cropState) return;
+    e.preventDefault();
+    var next = Math.max(100, Math.min(400, Number(zoom.value) - Math.sign(e.deltaY) * 15));
+    zoom.value = String(next);
+    cropState.zoom = next / 100;
+    drawCrop();
+  }, { passive: false });
+  canvas.addEventListener("pointerdown", function (e) {
+    if (!cropState) return;
+    canvas.setPointerCapture(e.pointerId);
+    drag = { id: e.pointerId, x: e.clientX, y: e.clientY, cx: cropState.cx, cy: cropState.cy };
+  });
+  canvas.addEventListener("pointermove", function (e) {
+    if (!drag || !cropState || e.pointerId !== drag.id) return;
+    var rect = canvas.getBoundingClientRect();
+    var cssToCanvas = 256 / (rect.width || 256);
+    var scale = cropState.baseScale * cropState.zoom;
+    cropState.cx = drag.cx - ((e.clientX - drag.x) * cssToCanvas) / scale;
+    cropState.cy = drag.cy - ((e.clientY - drag.y) * cssToCanvas) / scale;
+    drawCrop();
+  });
+  var endDrag = function (e) { if (drag && e.pointerId === drag.id) drag = null; };
+  canvas.addEventListener("pointerup", endDrag);
+  canvas.addEventListener("pointercancel", endDrag);
+
+  f.addEventListener("submit", function (e) {
+    e.preventDefault();
+    var btn = $("profile-submit");
+    btn.disabled = true;
+    btn.textContent = "Saving…";
+    var avatarStep = cropState
+      ? exportCroppedAvatar().then(uploadAvatarBlob)
+      : avatarPendingRemove
+        ? apiPost("/profile/avatar/delete", {})
+        : Promise.resolve(null);
+    avatarStep
+      .then(function () {
+        return apiPost("/profile", {
+          fullName: f.fullName.value.trim(),
+          nickname: f.nickname.value.trim(),
+          linkPreviews: f.linkPreviews.checked,
+        });
+      })
+      .then(function (saved) {
+        if (saved) {
+          storeProfile({
+            name: S.me,
+            fullName: saved.fullName,
+            nickname: saved.nickname,
+            avatar: saved.avatar || "",
+          });
+          applyLinkPreviews(saved.linkPreviews);
+          updateTopbarMe();
+          refreshUserInMessages(S.me);
+          renderSidebar();
+          renderHeader();
+        }
+        resetCropper();
+        closeModals();
+        toast("Profile saved", "success");
+      })
+      .catch(function (err) { toast(err.message || "Saving profile failed", "error"); })
+      .then(function () { btn.disabled = false; btn.textContent = "Save profile"; });
+  });
+}
+
 // ── Menus ───────────────────────────────────────────────────────────────────
 
 function closeMenus() {
@@ -3386,9 +3736,16 @@ var ACTIONS = {
   "dm-user": function (el) { closeModals(); dmUser(el.dataset.user); },
   "user-card": function (el) { showUserCard(el.dataset.user); },
   "recovery-key": newRecoveryKey,
-  previews: togglePreviews,
+  profile: openProfile,
   "verify-dm": function () { var p = dmPeer(currentChannel()); if (p) verifyUser(p); },
   "verify-user": function (el) { closeModals(); verifyUser(el.dataset.user); },
+  "toggle-verify": function (el) {
+    var u = el.dataset.user;
+    if (u) {
+      toggleVerifyPin(u);
+      showUserCard(u);
+    }
+  },
   members: function () { var ch = currentChannel(); if (ch) showMembers(ch); },
   "set-topic": function () { var ch = currentChannel(); if (ch) setTopic(ch); },
   invite: function () { var ch = currentChannel(); if (ch) inviteTo(ch); },
@@ -3478,6 +3835,7 @@ document.addEventListener("DOMContentLoaded", function () {
   COMPOSERS.thread = makeComposer($("composer-thread"), "thread");
   $("pw-form").addEventListener("submit", submitChangePassword);
   $("create-form").addEventListener("submit", submitCreate);
+  initProfileModal();
   $("file-input").addEventListener("change", handleChatFile);
   // Logging out also wipes this device's keys.
   $("logout-form").addEventListener("submit", function (e) {

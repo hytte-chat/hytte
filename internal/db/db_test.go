@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -644,5 +645,49 @@ func TestPreviewCache(t *testing.T) {
 	}
 	if s2, _ := d.Secret("media-proxy"); !bytes.Equal(s1, s2) {
 		t.Error("secret changed across calls")
+	}
+}
+
+func TestProfile(t *testing.T) {
+	d := openTest(t)
+	a := mkUser(t, d, "alice")
+	b := mkUser(t, d, "bob")
+
+	// Default: link previews on, empty profile fields.
+	keys, err := d.Keys(a.ID)
+	if err != nil || !keys.LinkPreviews {
+		t.Fatalf("default LinkPreviews = %+v, %v", keys, err)
+	}
+
+	if err := d.UpdateProfile(a.ID, Profile{FullName: "  Ada   Lovelace \n", Nickname: "Ada", LinkPreviews: false}); err != nil {
+		t.Fatal(err)
+	}
+	// D6.2: nicknames do not need to be unique.
+	if err := d.UpdateProfile(b.ID, Profile{Nickname: "Ada", LinkPreviews: true}); err != nil {
+		t.Fatalf("duplicate nickname rejected: %v", err)
+	}
+	if err := d.UpdateProfile(a.ID, Profile{FullName: strings.Repeat("x", MaxFullName+1)}); !errors.Is(err, ErrBadProfile) {
+		t.Errorf("overlong full name = %v", err)
+	}
+	if err := d.UpdateProfile(a.ID, Profile{Nickname: strings.Repeat("x", MaxNickname+1)}); !errors.Is(err, ErrBadProfile) {
+		t.Errorf("overlong nickname = %v", err)
+	}
+
+	old, err := d.SetAvatar(a.ID, "a1.jpg")
+	if err != nil || old != "" {
+		t.Fatalf("first SetAvatar = %q, %v", old, err)
+	}
+	old, err = d.SetAvatar(a.ID, "a2.png")
+	if err != nil || old != "a1.jpg" {
+		t.Fatalf("second SetAvatar = %q, %v", old, err)
+	}
+
+	p, av, err := d.GetProfile(a.ID)
+	if err != nil || p.FullName != "Ada Lovelace" || p.Nickname != "Ada" || p.LinkPreviews || av != "a2.png" {
+		t.Fatalf("GetProfile = %+v av=%q err=%v", p, av, err)
+	}
+	u, err := d.User(a.ID)
+	if err != nil || u.FullName != "Ada Lovelace" || u.Nickname != "Ada" || u.Avatar != "a2.png" {
+		t.Fatalf("User = %+v, %v", u, err)
 	}
 }

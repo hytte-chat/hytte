@@ -187,6 +187,12 @@ var migrations = []string{
 		fetched_at INTEGER NOT NULL
 	);
 	CREATE INDEX link_previews_fetched ON link_previews (fetched_at);`,
+	// 6: user profiles and account-level link preview preference (Phase 6).
+	// Profiles are metadata and stay unencrypted.
+	`ALTER TABLE users ADD COLUMN full_name     TEXT    NOT NULL DEFAULT '';
+	 ALTER TABLE users ADD COLUMN nickname      TEXT    NOT NULL DEFAULT '';
+	 ALTER TABLE users ADD COLUMN avatar        TEXT    NOT NULL DEFAULT '';
+	 ALTER TABLE users ADD COLUMN link_previews INTEGER NOT NULL DEFAULT 1;`,
 }
 
 // LegacySuffix is appended to a pre-E2E-v2 database (and its uploads

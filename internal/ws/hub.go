@@ -232,12 +232,33 @@ func (h *Hub) updatePresence(uid int64, name string) {
 	h.deliver(outbound{data: data})
 }
 
-// userState is a user as the browser sees it: name, presence and public
-// identity keys (oldest first, the last one current).
+// userState is a user as the browser sees it: name, profile metadata,
+// presence and public identity keys (oldest first, the last one current).
 type userState struct {
-	Name   string           `json:"name"`
-	Status string           `json:"status"`
-	Keys   []db.IdentityKey `json:"keys"`
+	Name     string           `json:"name"`
+	FullName string           `json:"fullName,omitempty"`
+	Nickname string           `json:"nickname,omitempty"`
+	Avatar   string           `json:"avatar,omitempty"`
+	Status   string           `json:"status"`
+	Keys     []db.IdentityKey `json:"keys"`
+}
+
+func toUserState(u db.UserInfo, status string) userState {
+	if status == "" {
+		status = StatusOffline
+	}
+	av := ""
+	if u.Avatar != "" {
+		av = "/avatars/" + u.Avatar
+	}
+	return userState{
+		Name:     u.Name,
+		FullName: u.FullName,
+		Nickname: u.Nickname,
+		Avatar:   av,
+		Status:   status,
+		Keys:     u.Keys,
+	}
 }
 
 // users lists every user with presence; self counts as active (it is
@@ -253,11 +274,7 @@ func (h *Hub) users(self string) ([]userState, error) {
 	}
 	out := make([]userState, len(all))
 	for i, u := range all {
-		st := presence[u.Name]
-		if st == "" {
-			st = StatusOffline
-		}
-		out[i] = userState{u.Name, st, u.Keys}
+		out[i] = toUserState(u, presence[u.Name])
 	}
 	return out, nil
 }
@@ -318,18 +335,33 @@ func (h *Hub) pushKeyRequests() {
 // refreshes key requests (members' browsers then share channel keys with
 // the new identity). Safe to call from any goroutine.
 func (h *Hub) UserChanged(userID int64) {
+	h.announceUser(userID)
+	h.pushKeyRequests()
+}
+
+// ProfileChanged announces a user's updated profile/avatar to everyone and
+// syncs account preferences across that user's own connected devices.
+func (h *Hub) ProfileChanged(userID int64) {
+	h.announceUser(userID)
+	acc, err := h.chat.Account(userID)
+	if err != nil {
+		log.Printf("Loading account prefs for %d: %v", userID, err)
+		return
+	}
+	h.send(struct {
+		Type         string `json:"type"`
+		LinkPreviews bool   `json:"linkPreviews"`
+	}{"prefs", acc.LinkPreviews}, map[int64]bool{userID: true})
+}
+
+func (h *Hub) announceUser(userID int64) {
 	u, err := h.chat.User(userID)
 	if err != nil {
 		log.Printf("Announcing user %d: %v", userID, err)
 		return
 	}
-	st := h.Presence()[u.Name]
-	if st == "" {
-		st = StatusOffline
-	}
 	h.send(struct {
 		Type string    `json:"type"`
 		User userState `json:"user"`
-	}{"user", userState{u.Name, st, u.Keys}}, nil)
-	h.pushKeyRequests()
+	}{"user", toUserState(u, h.Presence()[u.Name])}, nil)
 }

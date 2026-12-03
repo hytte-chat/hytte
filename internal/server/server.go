@@ -145,6 +145,10 @@ func Run(cfg Config) error {
 	if err := os.MkdirAll(uploadDir, 0o755); err != nil {
 		return fmt.Errorf("creating upload directory: %w", err)
 	}
+	avatarDir := filepath.Join(cfg.DataDir, "avatars")
+	if err := os.MkdirAll(avatarDir, 0o755); err != nil {
+		return fmt.Errorf("creating avatar directory: %w", err)
+	}
 
 	database, err := openDB(cfg)
 	if err != nil {
@@ -196,6 +200,7 @@ func Run(cfg Config) error {
 		return fmt.Errorf("media proxy key: %w", err)
 	}
 	mediaRoutes(mux, auth, unfurl.New(database, mediaKey))
+	profileRoutes(mux, auth, database, avatarDir, hub.ProfileChanged)
 
 	// Auth (JSON; the browser derives keys from the password, see e2e.js)
 	mux.HandleFunc("GET /auth/login", auth.loginPage)

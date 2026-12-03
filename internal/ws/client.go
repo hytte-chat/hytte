@@ -544,17 +544,18 @@ func (c *Client) hello() ([]byte, error) {
 		channels = []chat.Channel{}
 	}
 	return json.Marshal(struct {
-		Type     string          `json:"type"`
-		Me       string          `json:"me"`
-		MeKey    int64           `json:"meKey"`
-		Recovery bool            `json:"hasRecovery"`
-		PageSize int             `json:"pageSize"`
-		MaxGroup int             `json:"maxGroup"`
-		Channels []chat.Channel  `json:"channels"`
-		Users    []userState     `json:"users"`
-		Keys     []db.WrappedKey `json:"keys"`
-		Requests []db.KeyRequest `json:"requests"`
-	}{"hello", c.Username, account.KeyID, account.HasRecovery, 50, db.MaxGroup, channels, users, keys, requests})
+		Type         string          `json:"type"`
+		Me           string          `json:"me"`
+		MeKey        int64           `json:"meKey"`
+		Recovery     bool            `json:"hasRecovery"`
+		LinkPreviews bool            `json:"linkPreviews"`
+		PageSize     int             `json:"pageSize"`
+		MaxGroup     int             `json:"maxGroup"`
+		Channels     []chat.Channel  `json:"channels"`
+		Users        []userState     `json:"users"`
+		Keys         []db.WrappedKey `json:"keys"`
+		Requests     []db.KeyRequest `json:"requests"`
+	}{"hello", c.Username, account.KeyID, account.HasRecovery, account.LinkPreviews, 50, db.MaxGroup, channels, users, keys, requests})
 }
 
 // ServeWS will handle the socket connections for an authenticated user.
