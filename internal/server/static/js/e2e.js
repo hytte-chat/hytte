@@ -1,274 +1,426 @@
-// End-to-end encryption for hytte: one key per encrypted conversation.
+// hytte end-to-end encryption: the crypto core. Pure functions over WebCrypto,
+// no DOM, no storage, so the same file runs in the browser and under
+// `node --test` (see e2e.test.mjs).
 //
-// Everyone who knows a channel's passphrase derives the same AES-256-GCM key
-// with PBKDF2-SHA256 and the channel's random salt (stored on the server; a
-// salt isn't secret). Message bodies are encrypted in the browser; the server
-// only stores and relays "ENC:<base64(iv|ciphertext)>".
+// Accounts
+//   The password never leaves the browser. Argon2id(password, salt) gives a
+//   master key; HKDF splits it into an auth key (sent as the login secret,
+//   the server stores only a bcrypt of it) and a wrap key (AES-GCM, never
+//   sent). The user's private keys (X25519 for key agreement, Ed25519 for
+//   signatures) travel to the server only wrapped by the wrap key, or by an
+//   optional recovery key.
 //
-// Each channel also stores a "check": a known string encrypted with its key.
-// It lets the browser reject a wrong passphrase even in an empty channel.
+// Channel keys
+//   Every conversation has random 256-bit keys, one per epoch (a new epoch
+//   starts when someone leaves). A member wraps a key for another member with
+//   X25519(own private, their public) -> HKDF -> AES-GCM, bound to the
+//   channel, epoch and both identity key IDs.
 //
-// Where a key is kept is the user's choice when unlocking:
-//   "memory"  this page only; gone on reload
-//   "session" this tab (sessionStorage, raw key bytes); gone when it closes
-//   "device"  this browser profile (IndexedDB, a non-extractable CryptoKey),
-//             so the service worker can decrypt notifications and the device
-//             can keep a search index. Removed with "forget" and on logout.
+// Messages
+//   "E2:" + base64(JSON {v:2, e, k, iv, ct, sig}). ct is AES-GCM over a JSON
+//   payload with AAD "hytte/msg/v1|channel|epoch|parent|senderKey", so a
+//   ciphertext can't be moved to another channel, thread or author. sig is
+//   the sender's Ed25519 signature over AAD, IV and ciphertext.
 //
-// Channels migrated from hytte's single-room E2E have no salt; they use the
-// old fixed salt so existing history stays readable.
-(function () {
+// Reactions: tag = HMAC(channel key, message id, emoji), so equal emoji group
+// on the server without it learning which; the emoji itself is encrypted.
+// Files: encrypted with a fresh random key that travels in the message.
+(function (root) {
 "use strict";
 
-var PREFIX = "ENC:";
-var ITERATIONS = 600000;
-var LEGACY_SALT = new TextEncoder().encode("hytte/e2e/v1");
-var LEGACY_STORAGE_KEY = "hytte-e2e-key";
-var CHECK_TEXT = "hytte-check-v1";
-var IDB_NAME = "hytte-e2e";
-var IDB_STORE = "keys";
+var subtle = root.crypto && root.crypto.subtle;
+var te = new TextEncoder();
+var td = new TextDecoder();
 
-var keys = new Map(); // channel id -> { key: CryptoKey, mode: string }
+var PREFIX = "E2:";
+var MIN_KDF = { m: 19456, t: 2 }; // refuse weaker parameters from a server
+var DEFAULT_KDF = { alg: "argon2id", m: 65536, t: 3, p: 1 };
 
-function storageKey(id) { return "hytte-e2e-key:" + id; }
+// ── Encoding ──────────────────────────────────────────────────────────────
 
-function bytesToB64(bytes) {
+function b64(bytes) {
+  bytes = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
   var s = "";
-  var CHUNK = 0x8000; // avoid call-stack limits on large (image) messages
-  for (var i = 0; i < bytes.length; i += CHUNK) {
-    s += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+  for (var i = 0; i < bytes.length; i += 0x8000) {
+    s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
   }
   return btoa(s);
 }
 
-function b64ToBytes(b64) {
-  var s = atob(b64);
-  var out = new Uint8Array(s.length);
-  for (var i = 0; i < s.length; i++) out[i] = s.charCodeAt(i);
+function unb64(s) {
+  var bin = atob(s);
+  var out = new Uint8Array(bin.length);
+  for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
   return out;
 }
 
-function importRaw(raw) {
-  return crypto.subtle.importKey("raw", raw, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+function concat() {
+  var n = 0, i;
+  for (i = 0; i < arguments.length; i++) n += arguments[i].length;
+  var out = new Uint8Array(n), off = 0;
+  for (i = 0; i < arguments.length; i++) { out.set(arguments[i], off); off += arguments[i].length; }
+  return out;
 }
 
-function saltBytes(saltB64) {
-  return saltB64 ? b64ToBytes(saltB64) : LEGACY_SALT;
+function random(n) { return root.crypto.getRandomValues(new Uint8Array(n)); }
+
+// ── Symmetric helpers ─────────────────────────────────────────────────────
+
+function hkdfBits(ikm, info, bits) {
+  return subtle.importKey("raw", ikm, "HKDF", false, ["deriveBits"]).then(function (k) {
+    return subtle.deriveBits({ name: "HKDF", hash: "SHA-256", salt: new Uint8Array(0), info: te.encode(info) }, k, bits || 256);
+  }).then(function (b) { return new Uint8Array(b); });
 }
 
-// derive(passphrase, saltB64) -> Promise<{ key, raw }>
-function derive(passphrase, saltB64) {
-  return crypto.subtle
-    .importKey("raw", new TextEncoder().encode(passphrase), "PBKDF2", false, ["deriveBits"])
-    .then(function (base) {
-      return crypto.subtle.deriveBits(
-        { name: "PBKDF2", salt: saltBytes(saltB64), iterations: ITERATIONS, hash: "SHA-256" },
-        base,
-        256
-      );
-    })
-    .then(function (bits) {
-      var raw = new Uint8Array(bits);
-      return importRaw(raw).then(function (key) { return { key: key, raw: raw }; });
+function aesKey(raw, usages) {
+  return subtle.importKey("raw", raw, { name: "AES-GCM" }, false, usages || ["encrypt", "decrypt"]);
+}
+
+// seal -> iv(12) || ciphertext+tag
+function seal(key, plain, aad) {
+  var iv = random(12);
+  var p = { name: "AES-GCM", iv: iv };
+  if (aad) p.additionalData = te.encode(aad);
+  return subtle.encrypt(p, key, plain).then(function (ct) { return concat(iv, new Uint8Array(ct)); });
+}
+
+// open rejects on a wrong key or tampered data.
+function open(key, data, aad) {
+  if (data.length < 12 + 16) return Promise.reject(new Error("ciphertext too short"));
+  var p = { name: "AES-GCM", iv: data.subarray(0, 12) };
+  if (aad) p.additionalData = te.encode(aad);
+  return subtle.decrypt(p, key, data.subarray(12)).then(function (b) { return new Uint8Array(b); });
+}
+
+// ── Accounts ──────────────────────────────────────────────────────────────
+
+function checkKDF(kdf) {
+  if (!kdf || kdf.alg !== "argon2id" || !(kdf.m >= MIN_KDF.m) || !(kdf.t >= MIN_KDF.t) ||
+      !(kdf.p >= 1 && kdf.p <= 8) || kdf.m > 1048576 || kdf.t > 20) {
+    throw new Error("The server asked for unsafe password settings; refusing to log in.");
+  }
+}
+
+function argon2(password, salt, kdf) {
+  var hw = root.hashwasm;
+  if (!hw || !hw.argon2id) return Promise.reject(new Error("Argon2 is not loaded"));
+  return hw.argon2id({
+    password: password, salt: salt, parallelism: kdf.p, iterations: kdf.t,
+    memorySize: kdf.m, hashLength: 32, outputType: "binary",
+  });
+}
+
+// deriveAccount(password, saltB64, kdf) -> { auth (base64), wrapKey }
+function deriveAccount(password, saltB64, kdf) {
+  return Promise.resolve().then(function () {
+    checkKDF(kdf);
+    return argon2(password, unb64(saltB64), kdf);
+  }).then(function (master) {
+    return Promise.all([hkdfBits(master, "hytte/auth/v1"), hkdfBits(master, "hytte/wrap/v1")]);
+  }).then(function (r) {
+    return aesKey(r[1]).then(function (wrapKey) { return { auth: b64(r[0]), wrapKey: wrapKey }; });
+  });
+}
+
+function newSalt() { return b64(random(16)); }
+
+// generateIdentity -> { priv: { dh, sign } (PKCS#8 bytes), pubDH, pubSign (base64 raw) }
+function generateIdentity() {
+  return Promise.all([
+    subtle.generateKey({ name: "X25519" }, true, ["deriveBits"]),
+    subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]),
+  ]).then(function (pairs) {
+    return Promise.all([
+      subtle.exportKey("pkcs8", pairs[0].privateKey),
+      subtle.exportKey("pkcs8", pairs[1].privateKey),
+      subtle.exportKey("raw", pairs[0].publicKey),
+      subtle.exportKey("raw", pairs[1].publicKey),
+    ]);
+  }).then(function (k) {
+    return {
+      priv: { dh: new Uint8Array(k[0]), sign: new Uint8Array(k[1]) },
+      pubDH: b64(k[2]),
+      pubSign: b64(k[3]),
+    };
+  });
+}
+
+function bundleAAD(username) { return "hytte/bundle/v1|" + String(username).toLowerCase(); }
+
+// wrapBundle(wrapKey, priv, username) -> opaque string for the server
+function wrapBundle(wrapKey, priv, username) {
+  var plain = te.encode(JSON.stringify({ v: 1, dh: b64(priv.dh), sign: b64(priv.sign) }));
+  return seal(wrapKey, plain, bundleAAD(username)).then(function (data) {
+    return JSON.stringify({ v: 1, data: b64(data) });
+  });
+}
+
+// unwrapBundle(wrapKey, bundle, username) -> priv { dh, sign } (PKCS#8 bytes);
+// rejects on a wrong password.
+function unwrapBundle(wrapKey, bundle, username) {
+  return Promise.resolve().then(function () {
+    var b = JSON.parse(bundle);
+    if (b.v !== 1) throw new Error("unknown key bundle version");
+    return open(wrapKey, unb64(b.data), bundleAAD(username));
+  }).then(function (plain) {
+    var p = JSON.parse(td.decode(plain));
+    return { dh: unb64(p.dh), sign: unb64(p.sign) };
+  });
+}
+
+// importIdentity(priv) -> { dh, sign } non-extractable CryptoKeys for use and storage
+function importIdentity(priv) {
+  return Promise.all([
+    subtle.importKey("pkcs8", priv.dh, { name: "X25519" }, false, ["deriveBits"]),
+    subtle.importKey("pkcs8", priv.sign, { name: "Ed25519" }, false, ["sign"]),
+  ]).then(function (k) { return { dh: k[0], sign: k[1] }; });
+}
+
+// publicOf(priv) -> { pubDH, pubSign }: the public halves, to check that a
+// recovered bundle matches the identity on record.
+function publicOf(priv) {
+  return Promise.all([
+    subtle.importKey("pkcs8", priv.dh, { name: "X25519" }, true, ["deriveBits"]),
+    subtle.importKey("pkcs8", priv.sign, { name: "Ed25519" }, true, ["sign"]),
+  ]).then(function (k) {
+    return Promise.all([subtle.exportKey("jwk", k[0]), subtle.exportKey("jwk", k[1])]);
+  }).then(function (j) {
+    var fromJwk = function (x) { return b64(unb64(x.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((x.length + 3) % 4))); };
+    return { pubDH: fromJwk(j[0].x), pubSign: fromJwk(j[1].x) };
+  });
+}
+
+// accountFor builds what /auth/register, /auth/setup and a password change
+// send: salt, KDF, auth key, wrapped bundle and public keys.
+function accountFor(username, password, identity, kdf) {
+  kdf = kdf || DEFAULT_KDF;
+  var salt = newSalt();
+  return deriveAccount(password, salt, kdf).then(function (acc) {
+    return wrapBundle(acc.wrapKey, identity.priv, username).then(function (bundle) {
+      return { salt: salt, kdf: kdf, auth: acc.auth, bundle: bundle, pubDH: identity.pubDH, pubSign: identity.pubSign };
     });
+  });
 }
 
-function isEncrypted(s) {
-  return typeof s === "string" && s.indexOf(PREFIX) === 0;
+// ── Recovery key ──────────────────────────────────────────────────────────
+
+var B32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+function newRecoveryKey() {
+  var bytes = random(32), bits = 0, val = 0, out = "";
+  for (var i = 0; i < bytes.length; i++) {
+    val = (val << 8) | bytes[i];
+    bits += 8;
+    while (bits >= 5) { out += B32[(val >>> (bits - 5)) & 31]; bits -= 5; }
+  }
+  if (bits > 0) out += B32[(val << (5 - bits)) & 31];
+  return out.match(/.{1,4}/g).join("-");
 }
 
-// encrypt(key, plaintext) -> Promise<"ENC:...">
-function encrypt(key, plaintext) {
-  var iv = crypto.getRandomValues(new Uint8Array(12));
-  return crypto.subtle
-    .encrypt({ name: "AES-GCM", iv: iv }, key, new TextEncoder().encode(plaintext))
-    .then(function (ct) {
-      var ctBytes = new Uint8Array(ct);
-      var out = new Uint8Array(iv.length + ctBytes.length);
-      out.set(iv, 0);
-      out.set(ctBytes, iv.length);
-      return PREFIX + bytesToB64(out);
+function parseRecoveryKey(s) {
+  var clean = String(s).toUpperCase().replace(/[^A-Z2-7]/g, "");
+  if (clean.length !== 52) throw new Error("A recovery key has 52 letters and digits");
+  var bits = 0, val = 0, out = [];
+  for (var i = 0; i < clean.length; i++) {
+    val = (val << 5) | B32.indexOf(clean[i]);
+    bits += 5;
+    if (bits >= 8) { out.push((val >>> (bits - 8)) & 255); bits -= 8; }
+  }
+  return new Uint8Array(out.slice(0, 32));
+}
+
+function recoveryWrapKey(recoveryKey) {
+  return Promise.resolve().then(function () {
+    return hkdfBits(parseRecoveryKey(recoveryKey), "hytte/recovery/v1");
+  }).then(aesKey);
+}
+
+// ── Channel keys ──────────────────────────────────────────────────────────
+
+function newChannelKey() { return random(32); }
+
+// channelKey(raw) -> { raw, aes, react } ready to use
+function channelKey(raw) {
+  return Promise.all([
+    aesKey(raw),
+    hkdfBits(raw, "hytte/react/v1").then(function (k) {
+      return subtle.importKey("raw", k, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    }),
+  ]).then(function (k) { return { raw: raw, aes: k[0], react: k[1] }; });
+}
+
+function wrapInfo(ctx) {
+  return "hytte/chkey/v1|" + ctx.channel + "|" + ctx.epoch + "|" + ctx.sender + "|" + ctx.recipient;
+}
+
+function sharedKey(myDH, theirPubB64, info) {
+  return subtle.importKey("raw", unb64(theirPubB64), { name: "X25519" }, false, []).then(function (pub) {
+    return subtle.deriveBits({ name: "X25519", public: pub }, myDH, 256);
+  }).then(function (shared) {
+    return hkdfBits(new Uint8Array(shared), info);
+  }).then(aesKey);
+}
+
+// wrapChannelKey(myDH, recipientPubDH, raw, ctx {channel, epoch, sender, recipient}) -> base64
+function wrapChannelKey(myDH, recipientPub, raw, ctx) {
+  var info = wrapInfo(ctx);
+  return sharedKey(myDH, recipientPub, info).then(function (k) { return seal(k, raw, info); }).then(b64);
+}
+
+// unwrapChannelKey(myDH, senderPubDH, wrapped, ctx) -> raw 32 bytes
+function unwrapChannelKey(myDH, senderPub, wrapped, ctx) {
+  var info = wrapInfo(ctx);
+  return sharedKey(myDH, senderPub, info).then(function (k) { return open(k, unb64(wrapped), info); });
+}
+
+// ── Messages ──────────────────────────────────────────────────────────────
+
+function msgAAD(channel, epoch, parent, senderKey) {
+  return "hytte/msg/v1|" + channel + "|" + epoch + "|" + (parent || 0) + "|" + senderKey;
+}
+
+function signed(aad, iv, ct) { return concat(te.encode(aad), new Uint8Array([0]), iv, ct); }
+
+// encryptMessage(o) -> "E2:..." with o = { key (channelKey), signKey, channel,
+// epoch, parent, senderKey, payload (object) }
+function encryptMessage(o) {
+  var aad = msgAAD(o.channel, o.epoch, o.parent, o.senderKey);
+  var iv = random(12);
+  return subtle.encrypt({ name: "AES-GCM", iv: iv, additionalData: te.encode(aad) }, o.key.aes,
+    te.encode(JSON.stringify(o.payload))).then(function (ctBuf) {
+    var ct = new Uint8Array(ctBuf);
+    return subtle.sign({ name: "Ed25519" }, o.signKey, signed(aad, iv, ct)).then(function (sig) {
+      var env = { v: 2, e: o.epoch, k: o.senderKey, iv: b64(iv), ct: b64(ct), sig: b64(sig) };
+      return PREFIX + b64(te.encode(JSON.stringify(env)));
     });
+  });
 }
 
-// decrypt(key, encoded) -> Promise<string|null>; null on a wrong key or
-// malformed input (GCM authentication fails).
-function decrypt(key, encoded) {
-  if (!key || !isEncrypted(encoded)) return Promise.resolve(null);
-  var data;
+// parseEnvelope(content) -> { e, k, iv, ct, sig } or null
+function parseEnvelope(content) {
+  if (typeof content !== "string" || content.indexOf(PREFIX) !== 0) return null;
   try {
-    data = b64ToBytes(encoded.slice(PREFIX.length));
+    var env = JSON.parse(td.decode(unb64(content.slice(PREFIX.length))));
+    if (env.v !== 2 || !(env.e >= 1) || !(env.k >= 1) || !env.iv || !env.ct || !env.sig) return null;
+    return env;
   } catch (_) {
-    return Promise.resolve(null);
+    return null;
   }
-  if (data.length < 12 + 16) return Promise.resolve(null);
-  return crypto.subtle
-    .decrypt({ name: "AES-GCM", iv: data.subarray(0, 12) }, key, data.subarray(12))
-    .then(function (pt) { return new TextDecoder().decode(pt); })
-    .catch(function () { return null; });
 }
 
-function makeCheck(key) { return encrypt(key, CHECK_TEXT); }
-
-function verify(key, check) {
-  return decrypt(key, check).then(function (p) { return p === CHECK_TEXT; });
-}
-
-// newSecret(passphrase) -> Promise<{ key, raw, salt, check }> for a new channel.
-function newSecret(passphrase) {
-  var salt = bytesToB64(crypto.getRandomValues(new Uint8Array(16)));
-  return derive(passphrase, salt).then(function (res) {
-    return makeCheck(res.key).then(function (check) {
-      return { key: res.key, raw: res.raw, salt: salt, check: check };
+// decryptMessage(o) -> { payload, verified } with o = { content, key
+// (channelKey of the envelope's epoch), channel, parent, signPub (base64
+// Ed25519 public key of the envelope's sender key, or null if unknown) }.
+// Rejects if the ciphertext doesn't open; verified is false for a missing
+// or bad signature.
+function decryptMessage(o) {
+  var env = parseEnvelope(o.content);
+  if (!env) return Promise.reject(new Error("not an encrypted message"));
+  var aad = msgAAD(o.channel, env.e, o.parent, env.k);
+  var iv = unb64(env.iv), ct = unb64(env.ct);
+  return subtle.decrypt({ name: "AES-GCM", iv: iv, additionalData: te.encode(aad) }, o.key.aes, ct).then(function (pt) {
+    var payload = JSON.parse(td.decode(pt));
+    if (!o.signPub) return { payload: payload, verified: false };
+    return subtle.importKey("raw", unb64(o.signPub), { name: "Ed25519" }, false, ["verify"]).then(function (pub) {
+      return subtle.verify({ name: "Ed25519" }, pub, unb64(env.sig), signed(aad, iv, ct));
+    }).then(function (ok) { return { payload: payload, verified: ok }; }, function () {
+      return { payload: payload, verified: false };
     });
   });
 }
 
-// ── IndexedDB (mode "device") ─────────────────────────────────────────────
+// ── Reactions ─────────────────────────────────────────────────────────────
 
-function idb() {
-  return new Promise(function (resolve, reject) {
-    if (!window.indexedDB) return reject(new Error("IndexedDB unavailable"));
-    var req = indexedDB.open(IDB_NAME, 1);
-    req.onupgradeneeded = function () { req.result.createObjectStore(IDB_STORE); };
-    req.onsuccess = function () { resolve(req.result); };
-    req.onerror = function () { reject(req.error); };
+function reactionTag(key, msgId, emoji) {
+  return subtle.sign("HMAC", key.react, te.encode("hytte/react/v1|" + msgId + "|" + emoji)).then(function (mac) {
+    return b64(new Uint8Array(mac).subarray(0, 16));
   });
 }
 
-function idbRun(mode, fn) {
-  return idb().then(function (db) {
-    return new Promise(function (resolve, reject) {
-      var tx = db.transaction(IDB_STORE, mode);
-      var res = fn(tx.objectStore(IDB_STORE));
-      tx.oncomplete = function () { db.close(); resolve(res && res.result); };
-      tx.onerror = function () { db.close(); reject(tx.error); };
-    });
-  });
+function encryptReaction(key, msgId, emoji) {
+  return seal(key.aes, te.encode(emoji), "hytte/react/v1|" + msgId).then(b64);
 }
 
-function idbGet(id) { return idbRun("readonly", function (s) { return s.get(id); }).catch(function () { return null; }); }
-function idbPut(id, key) { return idbRun("readwrite", function (s) { s.put({ key: key }, id); }); }
-function idbDel(id) { return idbRun("readwrite", function (s) { s.delete(id); }).catch(function () {}); }
-function idbClear() { return idbRun("readwrite", function (s) { s.clear(); }).catch(function () {}); }
-
-// ── Key state per channel ─────────────────────────────────────────────────
-
-function hasKey(id) { return keys.has(id); }
-function getKey(id) { var k = keys.get(id); return k ? k.key : null; }
-function modeOf(id) { var k = keys.get(id); return k ? k.mode : null; }
-
-function sessionSet(id, raw) {
-  try { sessionStorage.setItem(storageKey(id), bytesToB64(raw)); } catch (_) { /* unavailable */ }
-}
-function sessionDel(id) {
-  try { sessionStorage.removeItem(storageKey(id)); } catch (_) { /* unavailable */ }
+function decryptReaction(key, msgId, enc) {
+  return open(key.aes, unb64(enc), "hytte/react/v1|" + msgId).then(function (b) { return td.decode(b); });
 }
 
-// adopt(id, key, raw, mode) keeps a key in the chosen place.
-function adopt(id, key, raw, mode) {
-  keys.set(id, { key: key, mode: mode });
-  sessionDel(id);
-  var p = idbDel(id);
-  if (mode === "session") sessionSet(id, raw);
-  if (mode === "device") p = p.then(function () { return idbPut(id, key); });
-  return p.then(function () { return key; });
+// ── Files ─────────────────────────────────────────────────────────────────
+
+// encryptFile(bytes) -> { key (base64), data (Uint8Array iv||ct) }
+function encryptFile(bytes) {
+  var raw = random(32);
+  return aesKey(raw).then(function (k) { return seal(k, new Uint8Array(bytes), "hytte/file/v1"); })
+    .then(function (data) { return { key: b64(raw), data: data }; });
 }
 
-// unlock(ch, passphrase, mode, candidates) -> Promise<{ key, check }>.
-// With a check value the passphrase must match it. A channel without one
-// (legacy) is checked against existing ciphertexts instead; then the result
-// carries a fresh check for the caller to store on the server.
-function unlock(ch, passphrase, mode, candidates) {
-  return derive(passphrase, ch.salt).then(function (res) {
-    var ok;
-    if (ch.check) {
-      ok = verify(res.key, ch.check);
-    } else {
-      var sample = (candidates || []).filter(isEncrypted).slice(-5);
-      ok = sample.length
-        ? Promise.all(sample.map(function (c) { return decrypt(res.key, c); }))
-            .then(function (out) { return out.some(function (p) { return p !== null; }); })
-        : Promise.resolve(true);
-    }
-    return ok.then(function (good) {
-      if (!good) throw new Error("Wrong passphrase");
-      return adopt(ch.id, res.key, res.raw, mode).then(function () {
-        if (ch.check) return { key: res.key, check: null };
-        return makeCheck(res.key).then(function (check) { return { key: res.key, check: check }; });
-      });
-    });
-  });
+function decryptFile(keyB64, data) {
+  return aesKey(unb64(keyB64)).then(function (k) { return open(k, new Uint8Array(data), "hytte/file/v1"); });
 }
 
-// restore(ch) -> Promise<boolean>: finds a key kept for this channel in this
-// tab or on this device. The old single-room key is taken over for the
-// legacy #general.
-function restore(ch) {
-  if (keys.has(ch.id)) return Promise.resolve(true);
-  var b64 = null;
-  try { b64 = sessionStorage.getItem(storageKey(ch.id)); } catch (_) { /* ignore */ }
-  var legacy = false;
-  if (!b64 && !ch.salt) {
-    try { b64 = sessionStorage.getItem(LEGACY_STORAGE_KEY); legacy = !!b64; } catch (_) { /* ignore */ }
-  }
-  var accept = function (key, mode) {
-    var ok = ch.check ? verify(key, ch.check) : Promise.resolve(true);
-    return ok.then(function (good) {
-      if (!good) return false;
-      keys.set(ch.id, { key: key, mode: mode });
-      return true;
-    });
+// ── Safety numbers ────────────────────────────────────────────────────────
+
+// fingerprint: 30 digits for one user's identity (Signal-style: an iterated
+// SHA-512 over the name and both public keys, 5 digits per 5 bytes).
+function fingerprint(username, pubDH, pubSign) {
+  var keys = concat(te.encode("hytte/safety/v1|" + String(username).toLowerCase() + "|"), unb64(pubDH), unb64(pubSign));
+  var i = 0;
+  var step = function (h) {
+    if (i++ >= 5200) return Promise.resolve(h);
+    return subtle.digest("SHA-512", concat(h, keys)).then(function (d) { return step(new Uint8Array(d)); });
   };
-  if (b64) {
-    var raw = b64ToBytes(b64);
-    return importRaw(raw).then(function (key) {
-      return accept(key, "session").then(function (ok) {
-        if (ok && legacy) {
-          sessionSet(ch.id, raw);
-          try { sessionStorage.removeItem(LEGACY_STORAGE_KEY); } catch (_) { /* ignore */ }
-        }
-        return ok;
-      });
-    }).catch(function () { return false; });
-  }
-  return idbGet(ch.id).then(function (rec) {
-    return rec && rec.key ? accept(rec.key, "device") : false;
+  return step(new Uint8Array(0)).then(function (h) {
+    var out = "";
+    for (var c = 0; c < 6; c++) {
+      var n = 0;
+      for (var j = 0; j < 5; j++) n = n * 256 + h[c * 5 + j];
+      out += String(n % 100000).padStart(5, "0");
+    }
+    return out;
   });
 }
 
-function forget(id) {
-  keys.delete(id);
-  sessionDel(id);
-  return idbDel(id);
+// safetyNumber(a, b) with a/b = { name, dh, sign } -> 60 digits in 12 groups,
+// the same on both sides.
+function safetyNumber(a, b) {
+  var pair = [a, b].sort(function (x, y) { return x.name.toLowerCase() < y.name.toLowerCase() ? -1 : 1; });
+  return Promise.all(pair.map(function (u) { return fingerprint(u.name, u.dh, u.sign); })).then(function (f) {
+    return (f[0] + f[1]).match(/.{5}/g).join(" ");
+  });
 }
 
-// forgetAll wipes every key this browser holds (logout).
-function forgetAll() {
-  keys.clear();
-  try {
-    for (var i = sessionStorage.length - 1; i >= 0; i--) {
-      var k = sessionStorage.key(i);
-      if (k && k.indexOf("hytte-e2e-key") === 0) sessionStorage.removeItem(k);
-    }
-  } catch (_) { /* ignore */ }
-  return idbClear();
-}
-
-window.E2E = {
-  supported: !!(window.crypto && crypto.subtle),
-  isEncrypted: isEncrypted,
-  encrypt: encrypt,
-  decrypt: decrypt,
-  newSecret: newSecret,
-  verify: verify,
-  unlock: unlock,
-  adopt: adopt,
-  restore: restore,
-  hasKey: hasKey,
-  getKey: getKey,
-  modeOf: modeOf,
-  forget: forget,
-  forgetAll: forgetAll,
+var api = {
+  supported: !!(subtle && root.crypto.getRandomValues),
+  DEFAULT_KDF: DEFAULT_KDF,
+  b64: b64,
+  unb64: unb64,
+  deriveAccount: deriveAccount,
+  newSalt: newSalt,
+  generateIdentity: generateIdentity,
+  wrapBundle: wrapBundle,
+  unwrapBundle: unwrapBundle,
+  importIdentity: importIdentity,
+  publicOf: publicOf,
+  accountFor: accountFor,
+  newRecoveryKey: newRecoveryKey,
+  parseRecoveryKey: parseRecoveryKey,
+  recoveryWrapKey: recoveryWrapKey,
+  newChannelKey: newChannelKey,
+  channelKey: channelKey,
+  wrapChannelKey: wrapChannelKey,
+  unwrapChannelKey: unwrapChannelKey,
+  encryptMessage: encryptMessage,
+  parseEnvelope: parseEnvelope,
+  decryptMessage: decryptMessage,
+  reactionTag: reactionTag,
+  encryptReaction: encryptReaction,
+  decryptReaction: decryptReaction,
+  encryptFile: encryptFile,
+  decryptFile: decryptFile,
+  fingerprint: fingerprint,
+  safetyNumber: safetyNumber,
 };
-})();
+
+root.E2E = api;
+if (typeof module === "object" && module.exports) module.exports = api;
+})(typeof globalThis !== "undefined" ? globalThis : this);

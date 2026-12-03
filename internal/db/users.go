@@ -1,7 +1,12 @@
 package db
 
 import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -13,16 +18,21 @@ import (
 
 var (
 	ErrInvalidUsername = errors.New("username must be 1-32 characters: letters, digits, '_' or '-'")
-	ErrWeakPassword    = errors.New("password must be 8-72 bytes long")
 	ErrUserExists      = errors.New("username is already taken")
 	ErrBadCredentials  = errors.New("invalid username or password")
+	ErrBadAccount      = errors.New("invalid account data")
+	ErrNotSetUp        = errors.New("this account has not been set up yet: use the setup link")
+	ErrBadSetupToken   = errors.New("this setup link is invalid or has expired")
 )
 
 var usernameRE = regexp.MustCompile(`^[A-Za-z0-9_-]{1,32}$`)
 
-// dummyHash is compared against when a username doesn't exist so a failed
-// login takes the same time whether or not the user is real.
-var dummyHash, _ = bcrypt.GenerateFromPassword([]byte("hytte-dummy-password"), bcrypt.DefaultCost)
+// dummyHash is compared against when a username doesn't exist (or isn't set
+// up), so a failed login takes the same time either way.
+var dummyHash, _ = bcrypt.GenerateFromPassword([]byte("hytte-dummy-auth-key"), bcrypt.DefaultCost)
+
+// SetupTTL is how long a setup link stays valid.
+const SetupTTL = 24 * time.Hour
 
 // User is an authenticated account.
 type User struct {
@@ -30,34 +40,138 @@ type User struct {
 	Username string
 }
 
-func validatePassword(pw string) error {
-	// bcrypt silently ignores bytes past 72; reject instead of truncating.
-	if len(pw) < 8 || len(pw) > 72 {
-		return ErrWeakPassword
+// ValidUsername reports whether name is an acceptable username.
+func ValidUsername(name string) bool { return usernameRE.MatchString(name) }
+
+// KDF are the password key-derivation parameters (see static/js/e2e.js).
+// The browser refuses parameters below its own minimum, so a malicious
+// server can't make it derive a cheaply crackable key.
+type KDF struct {
+	Alg string `json:"alg"` // "argon2id"
+	M   int    `json:"m"`   // memory in KiB
+	T   int    `json:"t"`   // iterations
+	P   int    `json:"p"`   // parallelism
+}
+
+// DefaultKDF is what new accounts use: Argon2id, 64 MiB, 3 passes.
+var DefaultKDF = KDF{Alg: "argon2id", M: 65536, T: 3, P: 1}
+
+func (k KDF) valid() bool {
+	return k.Alg == "argon2id" && k.M >= 19456 && k.M <= 1<<20 && k.T >= 2 && k.T <= 20 && k.P >= 1 && k.P <= 8
+}
+
+// Account is what the browser sends to register or set a password. Auth is
+// the base64 auth key derived from the password: the server never sees the
+// password itself. Bundle is the user's private keys wrapped by a key
+// derived from the same password, opaque to the server.
+type Account struct {
+	Salt    string `json:"salt"`
+	KDF     KDF    `json:"kdf"`
+	Auth    string `json:"auth"`
+	Bundle  string `json:"bundle"`
+	PubDH   string `json:"pubDH"`
+	PubSign string `json:"pubSign"`
+}
+
+func decodeLen(b64 string, n int) bool {
+	b, err := base64.StdEncoding.DecodeString(b64)
+	return err == nil && len(b) == n
+}
+
+func (a Account) validate() error {
+	if !decodeLen(a.Salt, 16) || !decodeLen(a.Auth, 32) || !a.KDF.valid() ||
+		a.Bundle == "" || len(a.Bundle) > 8192 || !decodeLen(a.PubDH, 32) || !decodeLen(a.PubSign, 32) {
+		return ErrBadAccount
 	}
 	return nil
 }
 
-// ValidUsername reports whether name is an acceptable username.
-func ValidUsername(name string) bool { return usernameRE.MatchString(name) }
+func hashAuth(auth string) (string, error) {
+	h, err := bcrypt.GenerateFromPassword([]byte(auth), bcrypt.DefaultCost)
+	return string(h), err
+}
 
-// CreateUser registers a new user and returns it.
-func (d *DB) CreateUser(username, password string) (User, error) {
+// IdentityKey is one public identity of a user.
+type IdentityKey struct {
+	ID   int64  `json:"id"`
+	DH   string `json:"dh"`
+	Sign string `json:"sign"`
+}
+
+// UserInfo is a user as every client sees it: name and public identities,
+// oldest first; the last one is current. A user without keys hasn't set up
+// the account yet.
+type UserInfo struct {
+	ID   int64         `json:"-"`
+	Name string        `json:"name"`
+	Keys []IdentityKey `json:"keys"`
+}
+
+// CurrentKey is the user's current identity key ID, 0 if none.
+func (u UserInfo) CurrentKey() int64 {
+	if len(u.Keys) == 0 {
+		return 0
+	}
+	return u.Keys[len(u.Keys)-1].ID
+}
+
+// CreateUser registers a new user with the keys the browser created.
+func (d *DB) CreateUser(username string, a Account) (User, error) {
 	username = strings.TrimSpace(username)
 	if !ValidUsername(username) {
 		return User{}, ErrInvalidUsername
 	}
-	if err := validatePassword(password); err != nil {
+	if err := a.validate(); err != nil {
 		return User{}, err
 	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	hash, err := hashAuth(a.Auth)
 	if err != nil {
 		return User{}, err
 	}
-	res, err := d.sql.Exec(
-		`INSERT INTO users (username, password_hash, created_at) VALUES (?, ?, ?)`,
-		username, string(hash), time.Now().Unix(),
-	)
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return User{}, err
+	}
+	defer tx.Rollback()
+	u, err := insertUser(tx, username)
+	if err != nil {
+		return User{}, err
+	}
+	if err := setAccount(tx, u.ID, a, hash, true); err != nil {
+		return User{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return User{}, err
+	}
+	return u, d.SyncAllKeyRequests()
+}
+
+// CreatePendingUser adds an account without a password and returns a setup
+// token for it: the user opens the setup link and sets the password in the
+// browser, which creates their keys.
+func (d *DB) CreatePendingUser(username string) (User, string, error) {
+	username = strings.TrimSpace(username)
+	if !ValidUsername(username) {
+		return User{}, "", ErrInvalidUsername
+	}
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return User{}, "", err
+	}
+	defer tx.Rollback()
+	u, err := insertUser(tx, username)
+	if err != nil {
+		return User{}, "", err
+	}
+	if err := tx.Commit(); err != nil {
+		return User{}, "", err
+	}
+	token, err := d.NewSetupToken(u.ID)
+	return u, token, err
+}
+
+func insertUser(tx *sql.Tx, username string) (User, error) {
+	res, err := tx.Exec(`INSERT INTO users (username, created_at) VALUES (?, ?)`, username, time.Now().Unix())
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
 			return User{}, ErrUserExists
@@ -69,7 +183,7 @@ func (d *DB) CreateUser(username, password string) (User, error) {
 		return User{}, err
 	}
 	// A new user starts with every public channel read, not with "99+".
-	if _, err := d.sql.Exec(`
+	if _, err := tx.Exec(`
 		INSERT OR IGNORE INTO channel_reads (user_id, channel_id, last_read)
 		SELECT ?, c.id, COALESCE((SELECT MAX(m.id) FROM messages m WHERE m.channel_id = c.id), 0)
 		FROM channels c WHERE c.kind = 'channel'`, id); err != nil {
@@ -78,22 +192,332 @@ func (d *DB) CreateUser(username, password string) (User, error) {
 	return User{ID: id, Username: username}, nil
 }
 
-// Usernames lists every user, sorted case-insensitively.
-func (d *DB) Usernames() ([]string, error) {
-	rows, err := d.sql.Query(`SELECT username FROM users ORDER BY username COLLATE NOCASE`)
+// setAccount stores the password-derived parts of an account. With newKeys
+// the public keys become a new identity; otherwise they must match the
+// current one.
+func setAccount(tx *sql.Tx, userID int64, a Account, authHash string, newKeys bool) error {
+	kdf, _ := json.Marshal(a.KDF)
+	if _, err := tx.Exec(`UPDATE users SET auth_hash = ?, salt = ?, kdf = ?, key_bundle = ? WHERE id = ?`,
+		authHash, a.Salt, string(kdf), a.Bundle, userID); err != nil {
+		return err
+	}
+	if !newKeys {
+		return nil
+	}
+	res, err := tx.Exec(`INSERT INTO identity_keys (user_id, dh, sign, created_at) VALUES (?, ?, ?, ?)`,
+		userID, a.PubDH, a.PubSign, time.Now().Unix())
+	if err != nil {
+		return err
+	}
+	kid, err := res.LastInsertId()
+	if err != nil {
+		return err
+	}
+	// The old identity's recovery copy can't open the new keys.
+	_, err = tx.Exec(`UPDATE users SET identity_key_id = ?, recovery_bundle = '' WHERE id = ?`, kid, userID)
+	return err
+}
+
+// secret returns a 32-byte server secret, creating it on first use.
+func (d *DB) secret(name string) ([]byte, error) {
+	var v []byte
+	err := d.sql.QueryRow(`SELECT value FROM server_secrets WHERE name = ?`, name).Scan(&v)
+	if err == nil {
+		return v, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	v = make([]byte, 32)
+	if _, err := rand.Read(v); err != nil {
+		return nil, err
+	}
+	if _, err := d.sql.Exec(`INSERT OR IGNORE INTO server_secrets (name, value) VALUES (?, ?)`, name, v); err != nil {
+		return nil, err
+	}
+	return d.secret(name)
+}
+
+// Prelogin returns the salt and KDF parameters to derive username's auth
+// key. An unknown (or not yet set up) username gets a stable made-up salt,
+// so the answer doesn't reveal which accounts exist.
+func (d *DB) Prelogin(username string) (salt string, kdf KDF, err error) {
+	var s, k string
+	err = d.sql.QueryRow(`SELECT salt, kdf FROM users WHERE username = ? AND auth_hash != ''`,
+		strings.TrimSpace(username)).Scan(&s, &k)
+	if err == nil && json.Unmarshal([]byte(k), &kdf) == nil {
+		return s, kdf, nil
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", KDF{}, err
+	}
+	key, err := d.secret("prelogin")
+	if err != nil {
+		return "", KDF{}, err
+	}
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte(strings.ToLower(strings.TrimSpace(username))))
+	return base64.StdEncoding.EncodeToString(mac.Sum(nil)[:16]), DefaultKDF, nil
+}
+
+// AuthenticateUser checks a username and auth key. On any mismatch it
+// returns ErrBadCredentials without revealing which part was wrong.
+func (d *DB) AuthenticateUser(username, auth string) (User, error) {
+	var u User
+	var hash string
+	err := d.sql.QueryRow(`SELECT id, username, auth_hash FROM users WHERE username = ?`,
+		strings.TrimSpace(username)).Scan(&u.ID, &u.Username, &hash)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && hash == "") {
+		_ = bcrypt.CompareHashAndPassword(dummyHash, []byte(auth))
+		return User{}, ErrBadCredentials
+	}
+	if err != nil {
+		return User{}, err
+	}
+	if bcrypt.CompareHashAndPassword([]byte(hash), []byte(auth)) != nil {
+		return User{}, ErrBadCredentials
+	}
+	return u, nil
+}
+
+// AccountKeys is what a logged-in browser needs to unlock its keys with the
+// password: salt and KDF to derive the wrapping key, and the wrapped bundle.
+type AccountKeys struct {
+	Salt        string `json:"salt"`
+	KDF         KDF    `json:"kdf"`
+	Bundle      string `json:"bundle"`
+	KeyID       int64  `json:"keyId"`
+	HasRecovery bool   `json:"hasRecovery"`
+}
+
+// Keys returns userID's AccountKeys.
+func (d *DB) Keys(userID int64) (AccountKeys, error) {
+	var k AccountKeys
+	var kdf, rec string
+	var kid sql.NullInt64
+	err := d.sql.QueryRow(`SELECT salt, kdf, key_bundle, recovery_bundle, identity_key_id FROM users WHERE id = ?`, userID).
+		Scan(&k.Salt, &kdf, &k.Bundle, &rec, &kid)
+	if errors.Is(err, sql.ErrNoRows) {
+		return AccountKeys{}, ErrNotFound
+	}
+	if err != nil {
+		return AccountKeys{}, err
+	}
+	if err := json.Unmarshal([]byte(kdf), &k.KDF); err != nil {
+		return AccountKeys{}, ErrNotSetUp
+	}
+	k.KeyID, k.HasRecovery = kid.Int64, rec != ""
+	return k, nil
+}
+
+// ChangePassword verifies the old auth key and stores the new password's
+// salt, auth key and re-wrapped bundle. The identity keys stay the same.
+func (d *DB) ChangePassword(userID int64, oldAuth string, a Account) error {
+	var hash string
+	err := d.sql.QueryRow(`SELECT auth_hash FROM users WHERE id = ?`, userID).Scan(&hash)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if hash == "" || bcrypt.CompareHashAndPassword([]byte(hash), []byte(oldAuth)) != nil {
+		return ErrBadCredentials
+	}
+	if err := d.checkSameKeys(userID, a); err != nil {
+		return err
+	}
+	newHash, err := hashAuth(a.Auth)
+	if err != nil {
+		return err
+	}
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := setAccount(tx, userID, a, newHash, false); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// checkSameKeys validates a and requires its public keys to be the user's
+// current identity.
+func (d *DB) checkSameKeys(userID int64, a Account) error {
+	if err := a.validate(); err != nil {
+		return err
+	}
+	var dh, sign string
+	err := d.sql.QueryRow(`SELECT k.dh, k.sign FROM users u JOIN identity_keys k ON k.id = u.identity_key_id WHERE u.id = ?`, userID).Scan(&dh, &sign)
+	if err != nil || dh != a.PubDH || sign != a.PubSign {
+		return ErrBadAccount
+	}
+	return nil
+}
+
+// SetRecovery stores the private keys wrapped by the user's recovery key.
+func (d *DB) SetRecovery(userID int64, bundle string) error {
+	if bundle == "" || len(bundle) > 8192 {
+		return ErrBadAccount
+	}
+	_, err := d.sql.Exec(`UPDATE users SET recovery_bundle = ? WHERE id = ?`, bundle, userID)
+	return err
+}
+
+// NewSetupToken creates a one-time setup link token for userID.
+func (d *DB) NewSetupToken(userID int64) (string, error) {
+	token, err := randomHex(32)
+	if err != nil {
+		return "", err
+	}
+	if _, err := d.sql.Exec(`DELETE FROM setup_tokens WHERE expires_at < ?`, time.Now().Unix()); err != nil {
+		return "", err
+	}
+	_, err = d.sql.Exec(`INSERT INTO setup_tokens (token_hash, user_id, expires_at) VALUES (?, ?, ?)`,
+		hashToken(token), userID, time.Now().Add(SetupTTL).Unix())
+	return token, err
+}
+
+// SetupInfo is what the setup page shows before the password is chosen.
+type SetupInfo struct {
+	Username string `json:"username"`
+	// Recovery is the bundle wrapped by the recovery key, if one was saved:
+	// with the recovery key the user keeps their identity and history.
+	Recovery string `json:"recovery,omitempty"`
+	HasKeys  bool   `json:"hasKeys"`
+}
+
+func (d *DB) setupUser(token string) (int64, error) {
+	var uid int64
+	err := d.sql.QueryRow(`SELECT user_id FROM setup_tokens WHERE token_hash = ? AND expires_at > ?`,
+		hashToken(token), time.Now().Unix()).Scan(&uid)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, ErrBadSetupToken
+	}
+	return uid, err
+}
+
+// SetupInfo resolves a setup token.
+func (d *DB) SetupInfo(token string) (SetupInfo, error) {
+	uid, err := d.setupUser(token)
+	if err != nil {
+		return SetupInfo{}, err
+	}
+	var s SetupInfo
+	var kid sql.NullInt64
+	err = d.sql.QueryRow(`SELECT username, recovery_bundle, identity_key_id FROM users WHERE id = ?`, uid).
+		Scan(&s.Username, &s.Recovery, &kid)
+	s.HasKeys = kid.Valid
+	return s, err
+}
+
+// CompleteSetup sets the password of the account behind token and uses the
+// token up. If the public keys equal the current identity (restored with the
+// recovery key) it stays; otherwise they become a new identity, other members
+// share the channel keys with it again, and contacts see a key change.
+func (d *DB) CompleteSetup(token string, a Account) (User, error) {
+	uid, err := d.setupUser(token)
+	if err != nil {
+		return User{}, err
+	}
+	if err := a.validate(); err != nil {
+		return User{}, err
+	}
+	same := d.checkSameKeys(uid, a) == nil
+	hash, err := hashAuth(a.Auth)
+	if err != nil {
+		return User{}, err
+	}
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return User{}, err
+	}
+	defer tx.Rollback()
+	if err := setAccount(tx, uid, a, hash, !same); err != nil {
+		return User{}, err
+	}
+	if _, err := tx.Exec(`DELETE FROM setup_tokens WHERE user_id = ?`, uid); err != nil {
+		return User{}, err
+	}
+	if !same {
+		// A new identity can't use the old one's sessions' cached keys.
+		if _, err := tx.Exec(`DELETE FROM sessions WHERE user_id = ?`, uid); err != nil {
+			return User{}, err
+		}
+	}
+	var u User
+	if err := tx.QueryRow(`SELECT id, username FROM users WHERE id = ?`, uid).Scan(&u.ID, &u.Username); err != nil {
+		return User{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return User{}, err
+	}
+	return u, d.SyncAllKeyRequests()
+}
+
+// UserByName returns the user with that name (case-insensitive).
+func (d *DB) UserByName(name string) (User, error) {
+	var u User
+	err := d.sql.QueryRow(`SELECT id, username FROM users WHERE username = ?`, strings.TrimSpace(name)).Scan(&u.ID, &u.Username)
+	if errors.Is(err, sql.ErrNoRows) {
+		return User{}, ErrNotFound
+	}
+	return u, err
+}
+
+// Users lists every user with their identity keys, sorted by name.
+func (d *DB) Users() ([]UserInfo, error) {
+	rows, err := d.sql.Query(`
+		SELECT u.id, u.username, k.id, k.dh, k.sign
+		FROM users u LEFT JOIN identity_keys k ON k.user_id = u.id
+		ORDER BY u.username COLLATE NOCASE, k.id`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []string
+	var out []UserInfo
 	for rows.Next() {
-		var n string
-		if err := rows.Scan(&n); err != nil {
+		var id int64
+		var name string
+		var kid sql.NullInt64
+		var dh, sign sql.NullString
+		if err := rows.Scan(&id, &name, &kid, &dh, &sign); err != nil {
 			return nil, err
 		}
-		out = append(out, n)
+		if len(out) == 0 || out[len(out)-1].ID != id {
+			out = append(out, UserInfo{ID: id, Name: name, Keys: []IdentityKey{}})
+		}
+		if kid.Valid {
+			u := &out[len(out)-1]
+			u.Keys = append(u.Keys, IdentityKey{kid.Int64, dh.String, sign.String})
+		}
 	}
 	return out, rows.Err()
+}
+
+// User returns one user's UserInfo.
+func (d *DB) User(id int64) (UserInfo, error) {
+	all, err := d.Users()
+	if err != nil {
+		return UserInfo{}, err
+	}
+	for _, u := range all {
+		if u.ID == id {
+			return u, nil
+		}
+	}
+	return UserInfo{}, ErrNotFound
+}
+
+// CurrentKeyID returns userID's current identity key ID (0: not set up).
+func (d *DB) CurrentKeyID(userID int64) (int64, error) {
+	var kid sql.NullInt64
+	err := d.sql.QueryRow(`SELECT identity_key_id FROM users WHERE id = ?`, userID).Scan(&kid)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, ErrNotFound
+	}
+	return kid.Int64, err
 }
 
 // UserIDs resolves usernames (case-insensitive) to IDs. Any unknown name
@@ -101,61 +525,11 @@ func (d *DB) Usernames() ([]string, error) {
 func (d *DB) UserIDs(names []string) ([]int64, error) {
 	out := make([]int64, 0, len(names))
 	for _, n := range names {
-		var id int64
-		err := d.sql.QueryRow(`SELECT id FROM users WHERE username = ?`, strings.TrimSpace(n)).Scan(&id)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, ErrNotFound
-		}
+		u, err := d.UserByName(n)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, id)
+		out = append(out, u.ID)
 	}
 	return out, nil
-}
-
-// AuthenticateUser checks a username/password pair. On any mismatch it returns
-// ErrBadCredentials without revealing which part was wrong.
-func (d *DB) AuthenticateUser(username, password string) (User, error) {
-	var u User
-	var hash string
-	err := d.sql.QueryRow(
-		`SELECT id, username, password_hash FROM users WHERE username = ?`,
-		strings.TrimSpace(username),
-	).Scan(&u.ID, &u.Username, &hash)
-	if errors.Is(err, sql.ErrNoRows) {
-		_ = bcrypt.CompareHashAndPassword(dummyHash, []byte(password))
-		return User{}, ErrBadCredentials
-	}
-	if err != nil {
-		return User{}, err
-	}
-	if bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)) != nil {
-		return User{}, ErrBadCredentials
-	}
-	return u, nil
-}
-
-// ChangePassword verifies oldPassword and replaces it with newPassword.
-func (d *DB) ChangePassword(userID int64, oldPassword, newPassword string) error {
-	var hash string
-	err := d.sql.QueryRow(`SELECT password_hash FROM users WHERE id = ?`, userID).Scan(&hash)
-	if errors.Is(err, sql.ErrNoRows) {
-		return ErrNotFound
-	}
-	if err != nil {
-		return err
-	}
-	if bcrypt.CompareHashAndPassword([]byte(hash), []byte(oldPassword)) != nil {
-		return ErrBadCredentials
-	}
-	if err := validatePassword(newPassword); err != nil {
-		return err
-	}
-	newHash, err := bcrypt.GenerateFromPassword([]byte(newPassword), bcrypt.DefaultCost)
-	if err != nil {
-		return err
-	}
-	_, err = d.sql.Exec(`UPDATE users SET password_hash = ? WHERE id = ?`, string(newHash), userID)
-	return err
 }

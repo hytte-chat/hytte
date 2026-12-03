@@ -43,16 +43,21 @@ func main() {
 	flag.BoolVar(&cfg.Tunnel, "t", false, "")
 	flag.BoolVar(&cfg.Tunnel, "tunnel", false, "")
 
-	flag.BoolVar(&cfg.E2E, "e2e", false, "")
+	flag.BoolVar(&cfg.PersistImages, "i", false, "")
 	flag.BoolVar(&cfg.PersistImages, "persist-images", false, "")
+	flag.StringVar(&cfg.GiphyKey, "g", os.Getenv("GIPHY_API_KEY"), "")
 	flag.StringVar(&cfg.GiphyKey, "giphy-key", os.Getenv("GIPHY_API_KEY"), "")
 
-	flag.BoolVar(&cfg.OpenRegistration, "open-registration", true, "")
+	flag.BoolVar(&cfg.OpenRegistration, "r", false, "")
+	flag.BoolVar(&cfg.OpenRegistration, "open-registration", false, "")
+	flag.StringVar(&newUser, "u", "", "")
 	flag.StringVar(&newUser, "create-user", "", "")
 
+	flag.BoolVar(&cfg.TLS, "s", false, "")
 	flag.BoolVar(&cfg.TLS, "tls", false, "")
 	flag.StringVar(&cfg.CertFile, "cert", "", "")
 	flag.StringVar(&cfg.KeyFile, "key", "", "")
+	flag.BoolVar(&cfg.LetsEncrypt, "l", false, "")
 	flag.BoolVar(&cfg.LetsEncrypt, "lets-encrypt", false, "")
 	flag.StringVar(&leDomains, "le-domains", "", "")
 	flag.StringVar(&cfg.LEEmail, "le-email", "", "")
@@ -73,15 +78,6 @@ func main() {
 	if showVersion {
 		fmt.Println("hytte", buildVersion())
 		return
-	}
-
-	// A tunnel means a third party terminates TLS and could read every
-	// message, so new channels are encrypted by default unless --e2e was
-	// given explicitly (--e2e=false opts out).
-	e2eSet := false
-	flag.Visit(func(f *flag.Flag) { e2eSet = e2eSet || f.Name == "e2e" })
-	if cfg.Tunnel && !e2eSet {
-		cfg.E2E = true
 	}
 
 	cfg.LEDomains = splitList(leDomains)
@@ -125,22 +121,19 @@ Server options:
                            cloudflared is installed (fast), else localhost.run (slow)
 
 Chat options:
-      --e2e                New channels are end-to-end encrypted by default (each with
-                           its own passphrase; needs HTTPS or localhost). On by
-                           default with --tunnel; --e2e=false turns that off
-      --persist-images     Write pasted images to disk instead of inlining them
-      --giphy-key          Giphy API key, enables /giphy             (env: GIPHY_API_KEY)
+  -i, --persist-images     Upload pasted images (encrypted) instead of inlining them
+  -g, --giphy-key          Giphy API key, enables /giphy             (env: GIPHY_API_KEY)
 
 Account options:
-      --open-registration  Allow sign-up on the login page           (default: true)
-                           Use --open-registration=false to disable
-      --create-user NAME   Create a user with a random initial password, print it and exit
+  -r, --open-registration  Let anyone sign up on the login page      (default: off,
+                           invite-only: accounts come from --create-user)
+  -u, --create-user NAME   Create a user, print a one-time setup link and exit
 
 TLS options:
-      --tls                Serve HTTPS with a self-signed certificate
+  -s, --tls                Serve HTTPS with a self-signed certificate
                            (generated once, kept in <data-dir>/tls)
       --cert, --key        Serve HTTPS with your own certificate and key
-      --lets-encrypt       Serve HTTPS with a Let's Encrypt certificate (auto-renewed)
+  -l, --lets-encrypt       Serve HTTPS with a Let's Encrypt certificate (auto-renewed)
       --le-domains         Domain(s) for Let's Encrypt               (comma separated)
       --le-email           Contact email for the Let's Encrypt account (optional)
       --le-http            Local port for the HTTP-01 challenge      (default: %[6]d)
@@ -151,15 +144,19 @@ Misc options:
   -v, --version            Print the version and exit
   -h, --help               Show this help
 
+Everything is end-to-end encrypted in the browser, which needs a secure
+origin: open hytte via https:// (--tls, --tunnel, a reverse proxy) or on
+http://localhost. A plain http:// LAN address can't run the encryption.
+
 Usage examples:
-  Start with default values:     %[1]s
-  Public URL, encrypted chat:    %[1]s -t --e2e
-  Self-signed HTTPS:             %[1]s --tls
-  Self-signed HTTPS + tunnel:    %[1]s --tls -t
+  Start (invite-only):           %[1]s
+  Add a user:                    %[1]s -u alice
+  Open sign-up:                  %[1]s -r
+  Public URL:                    %[1]s -t
+  Self-signed HTTPS:             %[1]s -s
+  Self-signed HTTPS + tunnel:    %[1]s -s -t
   Your own certificate:          %[1]s --cert server.crt --key server.key
-  Let's Encrypt:                 %[1]s -p 443 --lets-encrypt --le-domains chat.example.com
-  Invite-only:                   %[1]s --open-registration=false
-  Add a user:                    %[1]s --create-user alice
+  Let's Encrypt:                 %[1]s -p 443 -l --le-domains chat.example.com
 
 `, progName(), defaultPort, defaultBind, defaultDataDir, defaultMaxUpload, defaultLEHTTP, defaultLETLS)
 }

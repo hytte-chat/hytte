@@ -83,9 +83,9 @@ func Print(w io.Writer, version string, cfg server.Config) {
 	if db == "" {
 		db = filepath.Join(cfg.DataDir, "hytte.db")
 	}
-	registration := "open"
+	registration := "open (-r)"
 	if !cfg.OpenRegistration {
-		registration = "invite-only (--create-user)"
+		registration = "invite-only (add users with -u NAME, open sign-up with -r)"
 	}
 
 	rows := [][2]string{
@@ -94,7 +94,7 @@ func Print(w io.Writer, version string, cfg server.Config) {
 		{"Tunnel", onOff(cfg.Tunnel)},
 		{"Database", db},
 		{"Registration", registration},
-		{"E2E", onOff(cfg.E2E)},
+		{"E2E", "always on (open via https:// or localhost)"},
 		{"Giphy", onOff(cfg.GiphyKey != "")},
 	}
 	for _, r := range rows {

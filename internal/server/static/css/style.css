@@ -49,6 +49,17 @@
     /* Brand: the lit cabin window */
     --glow: #ebcb8b;
 
+    /* Code highlighting (Nord) */
+    --hl-keyword: #81a1c1;
+    --hl-string: #a3be8c;
+    --hl-number: #b48ead;
+    --hl-comment: #7b88a1;
+    --hl-title: #88c0d0;
+    --hl-type: #8fbcbb;
+    --hl-attr: #ebcb8b;
+    --hl-meta: #5e81ac;
+    --hl-deleted: #bf616a;
+
     --mono:
         "Fira Code VF", "JetBrains Mono", "Cascadia Code", "Fira Code",
         "Consolas", monospace;
@@ -99,6 +110,17 @@
 
     --green: #a3be8c;
     --glow: #d08770;
+
+    /* Code highlighting: darker Nord shades for contrast on light backgrounds */
+    --hl-keyword: #4c6f9c;
+    --hl-string: #4e7a34;
+    --hl-number: #8c5584;
+    --hl-comment: #6b7589;
+    --hl-title: #2c7486;
+    --hl-type: #2a7672;
+    --hl-attr: #9a6a12;
+    --hl-meta: #5e6f8c;
+    --hl-deleted: #b0444f;
 }
 
 /* ═══════════════════════════════════════════════
@@ -523,18 +545,11 @@ select {
     text-overflow: ellipsis;
     white-space: nowrap;
 }
-.side-e2e,
-.side-insecure {
+.side-warn {
     display: inline-flex;
     align-items: center;
     flex-shrink: 0;
-    opacity: 0.85;
-}
-.side-e2e {
-    color: var(--green);
-}
-.side-insecure {
-    color: var(--danger);
+    color: var(--warn);
 }
 .badge {
     display: inline-flex;
@@ -581,11 +596,7 @@ select {
     display: flex;
     flex-direction: column;
     background: var(--bg0);
-    border: 2px solid transparent;
     position: relative;
-}
-.conv.insecure {
-    border-color: var(--danger);
 }
 .conv-header {
     height: 46px;
@@ -640,9 +651,12 @@ select {
     background: var(--warn-dim);
 }
 .conv-badge.insecure {
-    color: var(--danger);
-    border-color: var(--danger);
-    background: var(--danger-dim);
+    color: var(--warn);
+    border-color: color-mix(in srgb, var(--warn) 45%, transparent);
+    background: var(--warn-dim);
+}
+.conv-badge[data-act] {
+    cursor: pointer;
 }
 .conv-topic {
     font-size: 12px;
@@ -657,12 +671,6 @@ select {
     align-items: center;
     gap: 4px;
     flex-shrink: 0;
-}
-.e2e-lock {
-    color: var(--warn);
-}
-.e2e-lock.unlocked {
-    color: var(--green);
 }
 
 .conv-body {
@@ -859,7 +867,7 @@ body.density-compact .msg.cont {
     padding-top: 1px;
     padding-bottom: 1px;
 }
-body.density-compact .msg.cont .msg-gutter .avatar {
+body.density-compact .msg.cont .msg-gutter .user-link {
     display: none;
 }
 body.density-compact .msg.cont:hover .msg-gutter .msg-hover-time {
@@ -936,6 +944,43 @@ body.density-cards .msg-body pre {
     padding: 0;
     line-height: 1.5;
 }
+
+/* Syntax highlighting (highlight.js token classes) */
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-doctag,
+.hljs-tag,
+.hljs-name { color: var(--hl-keyword); }
+.hljs-keyword { font-weight: 600; }
+.hljs-string,
+.hljs-regexp,
+.hljs-addition,
+.hljs-char.escape_ { color: var(--hl-string); }
+.hljs-number,
+.hljs-literal,
+.hljs-symbol,
+.hljs-bullet { color: var(--hl-number); }
+.hljs-comment,
+.hljs-quote { color: var(--hl-comment); font-style: italic; }
+.hljs-title,
+.hljs-section,
+.hljs-built_in { color: var(--hl-title); }
+.hljs-type,
+.hljs-title.class_,
+.hljs-selector-class,
+.hljs-selector-id { color: var(--hl-type); }
+.hljs-attr,
+.hljs-attribute,
+.hljs-property,
+.hljs-variable,
+.hljs-template-variable { color: var(--hl-attr); }
+.hljs-meta,
+.hljs-subst { color: var(--hl-meta); }
+.hljs-meta .hljs-string { color: var(--hl-string); }
+.hljs-deletion { color: var(--hl-deleted); }
+.hljs-emphasis { font-style: italic; }
+.hljs-strong { font-weight: 700; }
+.hljs-link { text-decoration: underline; }
 .chat-code {
     margin: 0 0 6px;
 }
@@ -1020,6 +1065,12 @@ body.density-cards .chat-code.collapsed pre::after {
     background: var(--accent-dim);
     color: var(--accent);
     font-weight: 600;
+}
+.mention[data-act] {
+    cursor: pointer;
+}
+.mention[data-act]:hover {
+    text-decoration: underline;
 }
 .mention.me {
     background: color-mix(in srgb, var(--glow) 22%, transparent);
@@ -1562,11 +1613,6 @@ body.density-cards .thread-root {
     align-items: center;
     gap: 8px;
 }
-.lock-icon {
-    display: inline-flex;
-    align-items: center;
-    color: var(--warn);
-}
 .auth-form,
 .modal {
     display: flex;
@@ -1682,20 +1728,6 @@ body.density-cards .thread-root {
     margin-top: 4px;
 }
 
-.keep {
-    border: 1px solid var(--border);
-    border-radius: var(--r);
-    padding: 10px 12px;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-}
-.keep legend {
-    font-size: 12px;
-    color: var(--text2);
-    padding: 0 4px;
-}
-
 .mode-dm .create-channel-only {
     display: none;
 }
@@ -1705,31 +1737,113 @@ body.density-cards .thread-root {
 .show-people .people-field {
     display: flex;
 }
-.enc-box {
+/* ── Encryption: safety numbers, recovery key, files ─────────────────────── */
+
+.safety-number {
+    display: grid;
+    grid-template-columns: repeat(4, auto);
+    justify-content: center;
+    gap: 6px 16px;
+    padding: 12px;
     border: 1px solid var(--border);
     border-radius: var(--r);
-    padding: 10px 12px;
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
     background: var(--bg0);
+    font-family: var(--mono, "Fira Code", monospace);
+    font-size: 16px;
+    letter-spacing: 0.04em;
+    color: var(--text0);
 }
-.enc-fields {
-    display: none;
-    flex-direction: column;
-    gap: 10px;
-}
-.encrypted .enc-fields {
-    display: flex;
-}
-.insecure-note {
-    font-size: 12px;
-    color: var(--danger);
-    background: var(--danger-dim);
-    border: 1px solid color-mix(in srgb, var(--danger) 40%, transparent);
+.recovery-key {
+    display: block;
+    padding: 12px;
+    border: 1px solid var(--border);
     border-radius: var(--r);
-    padding: 8px 10px;
+    background: var(--bg0);
+    font-family: var(--mono, "Fira Code", monospace);
+    font-size: 14px;
+    line-height: 1.6;
+    word-break: break-all;
+    color: var(--text0);
+    user-select: all;
+}
+.recovery-actions {
+    display: flex;
+    gap: 8px;
+}
+.modal-note.warn {
+    color: var(--warn);
+}
+.modal-note svg,
+.msg-warn svg {
+    vertical-align: -2px;
+}
+.msg-warn {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    margin-left: 6px;
+    font-size: 11px;
+    color: var(--warn);
+}
+.msg-files {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 4px;
+}
+.chat-file {
+    border: 1px solid var(--border);
+    border-radius: var(--r);
+    background: var(--bg1);
+    color: var(--text1);
+    padding: 6px 10px;
+    font: inherit;
+    font-size: 13px;
+    cursor: pointer;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.chat-file:hover {
+    border-color: var(--accent);
+}
+.chat-attachment.uploading {
+    opacity: 0.55;
+}
+.chat-attachment-name {
+    display: inline-flex;
+    align-items: center;
+    padding: 0 10px;
+    height: 100%;
+    max-width: 180px;
+    font-size: 12px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.user-chip-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--warn);
+    margin-left: -10px;
+    margin-top: -14px;
+    flex-shrink: 0;
+}
+.menu-warn {
+    color: var(--warn);
+}
+.auth-hint {
+    font-size: 12px;
+    color: var(--text2);
     line-height: 1.45;
+}
+.auth-mono {
+    font-family: var(--mono, "Fira Code", monospace);
+}
+.people-row .btn {
+    flex-shrink: 0;
 }
 
 .people-pick,
@@ -1825,4 +1939,60 @@ label.people-row:hover {
     .modal {
         padding: 18px 16px;
     }
+}
+
+/* ── Clickable users + user card ───────────────────────────────────────── */
+
+.user-link {
+    background: none;
+    border: 0;
+    padding: 0;
+    margin: 0;
+    font: inherit;
+    color: inherit;
+    cursor: pointer;
+    text-align: left;
+}
+.msg-gutter .user-link {
+    display: inline-flex;
+    align-self: flex-start;
+    border-radius: var(--r);
+}
+.msg-gutter .user-link:hover .avatar,
+.msg-gutter .user-link:focus-visible .avatar {
+    box-shadow: 0 0 0 2px var(--accent);
+}
+.msg-author.user-link:hover,
+.people-row .user-link:hover {
+    text-decoration: underline;
+}
+.user-card {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+}
+.avatar-lg {
+    width: 56px;
+    height: 56px;
+    font-size: 22px;
+}
+.user-card-name {
+    font-size: 17px;
+    font-weight: 700;
+    color: var(--text0);
+}
+.user-card-status {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--text2);
+}
+.user-card-ok {
+    color: var(--green);
+}
+.user-card-actions {
+    display: flex;
+    gap: 8px;
+    justify-content: flex-end;
 }

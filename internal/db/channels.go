@@ -1,9 +1,7 @@
 package db
 
 import (
-	"crypto/rand"
 	"database/sql"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"regexp"
@@ -27,14 +25,10 @@ const GeneralID int64 = 1
 // MaxGroup is the largest group DM; bigger groups use a private channel.
 const MaxGroup = 9
 
-// e2eCheckPrefix marks ciphertext; the check value must look like a message.
-const e2eCheckPrefix = "ENC:"
-
 var (
 	ErrInvalidChannelName = errors.New("channel names are 1-32 characters: a-z, 0-9, '-' or '_'")
 	ErrChannelExists      = errors.New("a channel with that name already exists")
 	ErrGroupSize          = fmt.Errorf("a group conversation has 2 to %d people", MaxGroup)
-	ErrBadE2E             = errors.New("an encrypted channel needs a salt and a check value")
 )
 
 var channelNameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
@@ -48,12 +42,10 @@ type Channel struct {
 	Name  string `json:"name,omitempty"`
 	Kind  string `json:"kind"`
 	Topic string `json:"topic,omitempty"`
-	E2E   bool   `json:"e2e"`
-	// Salt is the base64 PBKDF2 salt; empty means the legacy fixed salt.
-	Salt string `json:"salt,omitempty"`
-	// Check is a known string encrypted with the channel key, so a browser
-	// can reject a wrong passphrase. Empty until the first unlock sets it.
-	Check string `json:"check,omitempty"`
+	// Epoch is the current channel key epoch; messages must use it. 0: no
+	// key yet. Rotate: a member left, the next sender makes a new epoch.
+	Epoch  int  `json:"epoch"`
+	Rotate bool `json:"rotate,omitempty"`
 	// Members (usernames) for private channels, DMs and groups.
 	Members []string `json:"members,omitempty"`
 	// Per-user state, filled by ChannelsFor.
@@ -76,11 +68,11 @@ func (c Channel) HasMember(userID int64) bool {
 	return c.Public() || slices.Contains(c.memberIDs, userID)
 }
 
-const channelSelect = `SELECT id, name, kind, topic, e2e, e2e_salt, e2e_check FROM channels`
+const channelSelect = `SELECT id, name, kind, topic, key_epoch, rotate_pending FROM channels`
 
 func scanChannel(sc interface{ Scan(...any) error }) (Channel, error) {
 	var c Channel
-	err := sc.Scan(&c.ID, &c.Name, &c.Kind, &c.Topic, &c.E2E, &c.Salt, &c.Check)
+	err := sc.Scan(&c.ID, &c.Name, &c.Kind, &c.Topic, &c.Epoch, &c.Rotate)
 	return c, err
 }
 
@@ -228,23 +220,7 @@ type NewChannel struct {
 	Name    string
 	Kind    string // KindChannel or KindPrivate
 	Topic   string
-	E2E     bool
-	Salt    string
-	Check   string
 	Members []int64 // private: initial members besides the creator
-}
-
-func validE2E(e2e bool, salt, check string) error {
-	if !e2e {
-		return nil
-	}
-	if b, err := base64.StdEncoding.DecodeString(salt); err != nil || len(b) < 16 || len(b) > 64 {
-		return ErrBadE2E
-	}
-	if !strings.HasPrefix(check, e2eCheckPrefix) || len(check) > 512 {
-		return ErrBadE2E
-	}
-	return nil
 }
 
 // CreateChannel creates a public or private channel by creator.
@@ -256,21 +232,15 @@ func (d *DB) CreateChannel(nc NewChannel, creator int64) (Channel, error) {
 	if nc.Kind != KindChannel && nc.Kind != KindPrivate {
 		return Channel{}, fmt.Errorf("invalid channel kind %q", nc.Kind)
 	}
-	if err := validE2E(nc.E2E, nc.Salt, nc.Check); err != nil {
-		return Channel{}, err
-	}
-	if !nc.E2E {
-		nc.Salt, nc.Check = "", ""
-	}
 	tx, err := d.sql.Begin()
 	if err != nil {
 		return Channel{}, err
 	}
 	defer tx.Rollback()
 	res, err := tx.Exec(`
-		INSERT INTO channels (name, kind, topic, e2e, e2e_salt, e2e_check, created_by, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		nc.Name, nc.Kind, truncate(nc.Topic, 250), nc.E2E, nc.Salt, nc.Check, creator, time.Now().Unix())
+		INSERT INTO channels (name, kind, topic, created_by, created_at)
+		VALUES (?, ?, ?, ?, ?)`,
+		nc.Name, nc.Kind, truncate(nc.Topic, 250), creator, time.Now().Unix())
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
 			return Channel{}, ErrChannelExists
@@ -295,9 +265,9 @@ func (d *DB) CreateChannel(nc NewChannel, creator int64) (Channel, error) {
 }
 
 // OpenDM returns the DM (2 people) or group DM (3..MaxGroup) between users,
-// creating it with the given encryption settings if it doesn't exist yet.
-// created reports whether it was new.
-func (d *DB) OpenDM(users []int64, e2e bool, salt, check string) (c Channel, created bool, err error) {
+// creating it (without a key yet) if it doesn't exist. created reports
+// whether it was new.
+func (d *DB) OpenDM(users []int64) (c Channel, created bool, err error) {
 	users = uniqueIDs(users)
 	if len(users) < 2 || len(users) > MaxGroup {
 		return Channel{}, false, ErrGroupSize
@@ -318,12 +288,6 @@ func (d *DB) OpenDM(users []int64, e2e bool, salt, check string) (c Channel, cre
 	if !errors.Is(err, sql.ErrNoRows) {
 		return Channel{}, false, err
 	}
-	if err := validE2E(e2e, salt, check); err != nil {
-		return Channel{}, false, err
-	}
-	if !e2e {
-		salt, check = "", ""
-	}
 	kind := KindDM
 	if len(users) > 2 {
 		kind = KindGroup
@@ -334,8 +298,8 @@ func (d *DB) OpenDM(users []int64, e2e bool, salt, check string) (c Channel, cre
 	}
 	defer tx.Rollback()
 	res, err := tx.Exec(`
-		INSERT INTO channels (kind, dm_key, e2e, e2e_salt, e2e_check, created_by, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?)`, kind, key, e2e, salt, check, users[0], time.Now().Unix())
+		INSERT INTO channels (kind, dm_key, created_by, created_at)
+		VALUES (?, ?, ?, ?)`, kind, key, users[0], time.Now().Unix())
 	if err != nil {
 		return Channel{}, false, err
 	}
@@ -354,7 +318,8 @@ func (d *DB) OpenDM(users []int64, e2e bool, salt, check string) (c Channel, cre
 	return c, true, err
 }
 
-// AddMembers adds users to a private channel.
+// AddMembers adds users to a private channel; members' browsers then
+// share the channel keys with them.
 func (d *DB) AddMembers(channelID int64, users []int64) error {
 	for _, uid := range uniqueIDs(users) {
 		if _, err := d.sql.Exec(
@@ -363,63 +328,24 @@ func (d *DB) AddMembers(channelID int64, users []int64) error {
 			return err
 		}
 	}
-	return nil
+	return d.SyncKeyRequests(channelID)
 }
 
-// RemoveMember takes userID out of a private channel.
+// RemoveMember takes userID out of a private channel or group and marks the
+// channel key for rotation, so the leaver can't read what comes next.
 func (d *DB) RemoveMember(channelID, userID int64) error {
-	_, err := d.sql.Exec(`DELETE FROM channel_members WHERE channel_id = ? AND user_id = ?`, channelID, userID)
-	return err
+	if _, err := d.sql.Exec(`DELETE FROM channel_members WHERE channel_id = ? AND user_id = ?`, channelID, userID); err != nil {
+		return err
+	}
+	if _, err := d.sql.Exec(`UPDATE channels SET rotate_pending = 1 WHERE id = ? AND key_epoch > 0`, channelID); err != nil {
+		return err
+	}
+	return d.SyncKeyRequests(channelID)
 }
 
 // SetTopic changes a channel's topic.
 func (d *DB) SetTopic(channelID int64, topic string) error {
 	_, err := d.sql.Exec(`UPDATE channels SET topic = ? WHERE id = ?`, truncate(strings.TrimSpace(topic), 250), channelID)
-	return err
-}
-
-// SetCheck stores the E2E check value of an encrypted channel that has none
-// yet (legacy #general, or #general switched to E2E while empty). Once set
-// it can't be replaced, so nobody can silently "re-key" a channel.
-func (d *DB) SetCheck(channelID int64, check string) error {
-	if !strings.HasPrefix(check, e2eCheckPrefix) || len(check) > 512 {
-		return ErrBadE2E
-	}
-	res, err := d.sql.Exec(
-		`UPDATE channels SET e2e_check = ? WHERE id = ? AND e2e = 1 AND e2e_check = ''`, check, channelID)
-	if err != nil {
-		return err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrNotFound
-	}
-	return nil
-}
-
-// EnsureGeneral makes #general match the server's E2E default while it has
-// no messages yet, so a fresh `hytte --e2e` (or --tunnel) starts encrypted.
-// A channel with history is never switched.
-func (d *DB) EnsureGeneral(e2e bool) error {
-	var count int
-	var cur bool
-	if err := d.sql.QueryRow(`SELECT e2e FROM channels WHERE id = ?`, GeneralID).Scan(&cur); err != nil {
-		return err
-	}
-	if err := d.sql.QueryRow(`SELECT COUNT(*) FROM messages WHERE channel_id = ?`, GeneralID).Scan(&count); err != nil {
-		return err
-	}
-	if count > 0 || cur == e2e {
-		return nil
-	}
-	salt := ""
-	if e2e {
-		b := make([]byte, 16)
-		if _, err := rand.Read(b); err != nil {
-			return err
-		}
-		salt = base64.StdEncoding.EncodeToString(b)
-	}
-	_, err := d.sql.Exec(`UPDATE channels SET e2e = ?, e2e_salt = ?, e2e_check = '' WHERE id = ?`, e2e, salt, GeneralID)
 	return err
 }
 

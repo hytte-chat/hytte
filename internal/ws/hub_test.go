@@ -1,9 +1,12 @@
 package ws
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -105,10 +108,7 @@ func TestDisconnectUserClosesOnlyThatUsersSockets(t *testing.T) {
 // gone; the packet must now be ignored like any unknown type.
 func TestClearChatPacketIsIgnored(t *testing.T) {
 	database := openDB(t)
-	u, err := database.CreateUser("alice", "password123")
-	if err != nil {
-		t.Fatal(err)
-	}
+	u := mkUser(t, database, "alice")
 	if _, err := database.AddMessage(db.GeneralID, 0, u.ID, "keep me"); err != nil {
 		t.Fatal(err)
 	}
@@ -125,6 +125,44 @@ func TestClearChatPacketIsIgnored(t *testing.T) {
 	if len(msgs) != 1 {
 		t.Fatalf("messages after clearChat = %d, want 1", len(msgs))
 	}
+}
+
+var seed byte
+
+// mkUser creates a set-up user with made-up (but well-formed) keys.
+func mkUser(t *testing.T, d *db.DB, name string) db.User {
+	t.Helper()
+	seed += 10
+	fill := func(n int, b byte) string { return base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{b}, n)) }
+	u, err := d.CreateUser(name, db.Account{
+		Salt: fill(16, seed), KDF: db.DefaultKDF, Auth: fill(32, seed+1), Bundle: "bundle",
+		PubDH: fill(32, seed+2), PubSign: fill(32, seed+3),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return u
+}
+
+func keyID(t *testing.T, d *db.DB, userID int64) int64 {
+	t.Helper()
+	k, err := d.CurrentKeyID(userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k
+}
+
+// wrappedKey is a well-formed wrapped channel key for recipient.
+func wrappedKey(epoch int, recipient int64) map[string]any {
+	return map[string]any{"epoch": epoch, "recipient": recipient,
+		"wrapped": base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{7}, 60))}
+}
+
+// envelope is a message envelope as the browser makes it (contents opaque).
+func envelope(epoch int, key int64) string {
+	j := fmt.Sprintf(`{"v":2,"e":%d,"k":%d,"iv":"aXY=","ct":"Y3Q=","sig":"c2ln"}`, epoch, key)
+	return "E2:" + base64.StdEncoding.EncodeToString([]byte(j))
 }
 
 func openDB(t *testing.T) *db.DB {
@@ -168,12 +206,13 @@ func send(c *Client, typ string, v any) {
 	c.dispatchReadPump(Packet{Type: typ, Content: data})
 }
 
-// Private channel and DM events reach their members only.
+// Private channel and DM events, keys included, reach their members only.
 func TestPrivateEventsReachMembersOnly(t *testing.T) {
 	database := openDB(t)
-	a, _ := database.CreateUser("alice", "password123")
-	b, _ := database.CreateUser("bob", "password123")
-	e, _ := database.CreateUser("eve", "password123")
+	a := mkUser(t, database, "alice")
+	b := mkUser(t, database, "bob")
+	e := mkUser(t, database, "eve")
+	ka, kb := keyID(t, database, a.ID), keyID(t, database, b.ID)
 	h := NewHub(chat.New(database), "")
 	go h.Run()
 	alice := listener(t, h, a.ID, "alice")
@@ -194,7 +233,18 @@ func TestPrivateEventsReachMembersOnly(t *testing.T) {
 	id := int64(evs["channel"][0]["channel"].(map[string]any)["id"].(float64))
 	events(alice)
 
-	send(alice, "newMessage", map[string]any{"channel": id, "content": "psst"})
+	// Alice's browser makes the first key, for both members.
+	send(alice, "rotateKey", map[string]any{"channel": id, "from": 0, "keys": []any{wrappedKey(1, ka), wrappedKey(1, kb)}})
+	if got := events(eve); len(got["channel"])+len(got["channelKeys"]) != 0 {
+		t.Fatalf("eve got key events: %v", got)
+	}
+	evs = events(bob)
+	if len(evs["channelKeys"]) != 1 || len(evs["channelKeys"][0]["keys"].([]any)) != 1 {
+		t.Fatalf("bob's keys: %v", evs)
+	}
+	events(alice)
+
+	send(alice, "newMessage", map[string]any{"channel": id, "content": envelope(1, ka)})
 	if got := events(eve); len(got["chatMessage"]) != 0 {
 		t.Fatalf("eve got a private message: %v", got)
 	}
@@ -202,38 +252,123 @@ func TestPrivateEventsReachMembersOnly(t *testing.T) {
 		t.Fatalf("bob missed the message: %v", got)
 	}
 
-	// eve can't post, read history or react there either.
-	send(eve, "newMessage", map[string]any{"channel": id, "content": "let me in"})
+	// eve can't post, read history or rotate there either.
+	ke := keyID(t, database, e.ID)
+	send(eve, "newMessage", map[string]any{"channel": id, "content": envelope(1, ke)})
 	send(eve, "history", map[string]any{"channel": id})
-	if got := events(eve); len(got["chatError"]) != 2 || len(got["history"]) != 0 {
+	send(eve, "rotateKey", map[string]any{"channel": id, "from": 1, "keys": []any{wrappedKey(2, ke)}})
+	if got := events(eve); len(got["chatError"]) != 3 || len(got["history"]) != 0 {
 		t.Fatalf("eve's attempts: %v", got)
 	}
-	if got := events(bob); len(got["chatMessage"]) != 0 {
-		t.Fatalf("eve's message got through: %v", got)
+	if got := events(bob); len(got["chatMessage"])+len(got["channel"]) != 0 {
+		t.Fatalf("eve's attempts got through: %v", got)
 	}
 }
 
-// An E2E channel refuses plaintext, so a stale client can't leak a message.
-func TestE2EChannelRejectsPlaintext(t *testing.T) {
+// The server takes only envelopes, for the channel's current key epoch,
+// from the sender's own current identity: a stale or buggy client can't
+// leak plaintext, and nobody can post under someone else's key.
+func TestMessagesMustBeEnvelopes(t *testing.T) {
 	database := openDB(t)
-	a, _ := database.CreateUser("alice", "password123")
+	a := mkUser(t, database, "alice")
+	b := mkUser(t, database, "bob")
+	ka, kb := keyID(t, database, a.ID), keyID(t, database, b.ID)
 	h := NewHub(chat.New(database), "")
 	go h.Run()
 	alice := listener(t, h, a.ID, "alice")
-	send(alice, "createChannel", map[string]any{
-		"name": "sec", "e2e": true, "salt": "AAAAAAAAAAAAAAAAAAAAAA==", "check": "ENC:check",
-	})
-	evs := events(alice)
-	if len(evs["channel"]) != 1 {
-		t.Fatalf("create: %v", evs)
-	}
-	id := evs["channel"][0]["channel"].(map[string]any)["id"]
+	events(alice)
 
-	send(alice, "newMessage", map[string]any{"channel": id, "content": "oops, plaintext"})
-	send(alice, "newMessage", map[string]any{"channel": id, "content": "ENC:ciphertext"})
+	// #general has no key yet: nothing can be sent.
+	send(alice, "newMessage", map[string]any{"channel": db.GeneralID, "content": envelope(1, ka)})
+	if evs := events(alice); len(evs["chatError"]) != 1 || len(evs["channel"]) != 1 {
+		t.Fatalf("before the first key: %v", evs)
+	}
+
+	send(alice, "rotateKey", map[string]any{"channel": db.GeneralID, "from": 0, "keys": []any{wrappedKey(1, ka), wrappedKey(1, kb)}})
+	// A second rotation from the same epoch (another member racing) loses
+	// and gets the current channel state back.
+	send(alice, "rotateKey", map[string]any{"channel": db.GeneralID, "from": 0, "keys": []any{wrappedKey(1, ka)}})
+	evs := events(alice)
+	if len(evs["chatError"]) != 1 || len(evs["channel"]) != 2 || len(evs["channelKeys"]) != 1 {
+		t.Fatalf("rotations: %v", evs)
+	}
+
+	for _, content := range []string{
+		"oops, plaintext",
+		"ENC:old-passphrase-format",
+		envelope(1, kb), // bob's key
+		envelope(2, ka), // an epoch that doesn't exist
+	} {
+		send(alice, "newMessage", map[string]any{"channel": db.GeneralID, "content": content})
+	}
+	send(alice, "newMessage", map[string]any{"channel": db.GeneralID, "content": envelope(1, ka)})
 	evs = events(alice)
-	if len(evs["chatError"]) != 1 || len(evs["chatMessage"]) != 1 {
+	if len(evs["chatError"]) != 4 || len(evs["chatMessage"]) != 1 {
 		t.Fatalf("got %v", evs)
+	}
+	id := int(evs["chatMessage"][0]["id"].(float64))
+
+	// Edits follow the same rules.
+	send(alice, "editMessage", map[string]any{"id": id, "content": "plain edit"})
+	send(alice, "editMessage", map[string]any{"id": id, "content": envelope(1, ka)})
+	if evs = events(alice); len(evs["chatError"]) != 1 || len(evs["chatEdit"]) != 1 {
+		t.Fatalf("edits: %v", evs)
+	}
+
+	// Reactions are a tag and an encrypted emoji, never the emoji itself.
+	tag := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{1}, 16))
+	enc := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{2}, 32))
+	send(alice, "react", map[string]any{"id": id, "tag": "👍", "enc": enc})
+	send(alice, "react", map[string]any{"id": id, "tag": tag, "enc": "👍"})
+	send(alice, "react", map[string]any{"id": id, "tag": tag, "enc": enc})
+	evs = events(alice)
+	if len(evs["chatError"]) != 2 || len(evs["chatReaction"]) != 1 {
+		t.Fatalf("reactions: %v", evs)
+	}
+}
+
+// A member who lacks a channel key is asked for; another member's browser
+// shares it, and the requester gets it pushed.
+func TestKeyRequestsAreFulfilled(t *testing.T) {
+	database := openDB(t)
+	a := mkUser(t, database, "alice")
+	b := mkUser(t, database, "bob")
+	ka, kb := keyID(t, database, a.ID), keyID(t, database, b.ID)
+	h := NewHub(chat.New(database), "")
+	go h.Run()
+	alice := listener(t, h, a.ID, "alice")
+	bob := listener(t, h, b.ID, "bob")
+	events(alice)
+	events(bob)
+
+	// Alice makes #general's key only for herself (bob joined meanwhile).
+	send(alice, "rotateKey", map[string]any{"channel": db.GeneralID, "from": 0, "keys": []any{wrappedKey(1, ka)}})
+	evs := events(alice)
+	reqs := evs["keyRequests"]
+	if len(reqs) == 0 {
+		t.Fatalf("alice got no key requests: %v", evs)
+	}
+	last := reqs[len(reqs)-1]["requests"].([]any)
+	if len(last) != 1 || int64(last[0].(map[string]any)["key"].(float64)) != kb {
+		t.Fatalf("requests = %v", last)
+	}
+	if evs := events(bob); len(evs["channelKeys"]) != 1 || len(evs["channelKeys"][0]["keys"].([]any)) != 0 {
+		t.Fatalf("bob before sharing: %v", evs)
+	}
+
+	send(alice, "shareKeys", map[string]any{"channel": db.GeneralID, "keys": []any{wrappedKey(1, kb)}})
+	evs = events(bob)
+	if len(evs["channelKeys"]) != 1 || len(evs["channelKeys"][0]["keys"].([]any)) != 1 {
+		t.Fatalf("bob after sharing: %v", evs)
+	}
+	reqs = events(alice)["keyRequests"]
+	if len(reqs) == 0 || len(reqs[len(reqs)-1]["requests"].([]any)) != 0 {
+		t.Fatalf("request not cleared: %v", reqs)
+	}
+	// Bob can send now.
+	send(bob, "newMessage", map[string]any{"channel": db.GeneralID, "content": envelope(1, kb)})
+	if evs := events(alice); len(evs["chatMessage"]) != 1 {
+		t.Fatalf("bob's message: %v", evs)
 	}
 }
 
@@ -270,10 +405,13 @@ func TestPresence(t *testing.T) {
 	}
 }
 
-func TestBroadcastMentionFollowsAndThreadReads(t *testing.T) {
+// The server can't read mentions: a mentioned user's browser follows the
+// thread itself. Loading a thread's history marks its replies read.
+func TestFollowAndThreadReads(t *testing.T) {
 	database := openDB(t)
-	a, _ := database.CreateUser("alice", "password123")
-	b, _ := database.CreateUser("bob", "password123")
+	a := mkUser(t, database, "alice")
+	b := mkUser(t, database, "bob")
+	ka, kb := keyID(t, database, a.ID), keyID(t, database, b.ID)
 	ch := chat.New(database)
 	h := NewHub(ch, "")
 	go h.Run()
@@ -281,20 +419,27 @@ func TestBroadcastMentionFollowsAndThreadReads(t *testing.T) {
 	bob := listener(t, h, b.ID, "bob")
 	events(alice)
 	events(bob)
+	send(alice, "rotateKey", map[string]any{"channel": db.GeneralID, "from": 0, "keys": []any{wrappedKey(1, ka), wrappedKey(1, kb)}})
+	events(alice)
+	events(bob)
 
-	send(alice, "newMessage", map[string]any{"channel": db.GeneralID, "content": "thread root"})
+	send(alice, "newMessage", map[string]any{"channel": db.GeneralID, "content": envelope(1, ka)})
 	evs := events(bob)
 	rootID := int(evs["chatMessage"][0]["id"].(float64))
 
-	// Bob explicitly unfollows, then Alice sends @channel in a reply.
+	// Bob unfollows; a reply mentioning him makes his browser follow again.
 	send(bob, "follow", map[string]any{"id": rootID, "follow": false})
 	events(bob)
-	send(alice, "newMessage", map[string]any{"channel": db.GeneralID, "parent": rootID, "content": "hey @channel"})
-	evs = events(bob)
-	if len(evs["chatMessage"]) != 1 {
+	send(alice, "newMessage", map[string]any{"channel": db.GeneralID, "parent": rootID, "content": envelope(1, ka)})
+	if evs = events(bob); len(evs["chatMessage"]) != 1 {
 		t.Fatalf("bob missed reply: %v", evs)
 	}
-	followers := evs["chatMessage"][0]["followers"].([]any)
+	send(bob, "follow", map[string]any{"id": rootID, "follow": true})
+	evs = events(bob)
+	if len(evs["chatThread"]) == 0 {
+		t.Fatalf("follow: %v", evs)
+	}
+	followers := evs["chatThread"][0]["followers"].([]any)
 	foundBob := false
 	for _, f := range followers {
 		if f == "bob" {
@@ -302,7 +447,7 @@ func TestBroadcastMentionFollowsAndThreadReads(t *testing.T) {
 		}
 	}
 	if !foundBob {
-		t.Fatalf("bob was not re-followed by @channel: %v", followers)
+		t.Fatalf("bob is not following: %v", followers)
 	}
 
 	// Bob has 1 unread thread reply until he loads the thread history.
