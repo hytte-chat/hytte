@@ -3143,6 +3143,192 @@ function downloadText(name, text) {
   setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
 }
 
+// ── Two-factor authentication (Phase 7) ────────────────────────────────────
+//
+// Changes need the password: it proves it's you (the server checks the
+// derived auth key) and, for a passkey with PRF, unlocks the private keys
+// so a copy can be wrapped for that passkey.
+
+function mfaGet() {
+  return fetch("/auth/mfa", { credentials: "same-origin" }).then(function (r) {
+    return r.json().then(function (d) { if (!r.ok) throw new Error(d.error || "HTTP " + r.status); return d; });
+  });
+}
+
+function fmtDay(ts) {
+  return ts ? new Date(ts * 1000).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" }) : "";
+}
+
+// askPassword asks for the password (plus extra fields) and checks it.
+function askPassword(title, intro, ok, extra) {
+  return dialog(title,
+    '<p class="modal-text">' + intro + "</p>" + (extra || "") +
+    '<label class="auth-field"><span>Password</span><input class="auth-input" type="password" name="password" autocomplete="current-password" required></label>',
+    ok).then(function (f) {
+    if (!f) return null;
+    var fields = {};
+    Array.prototype.forEach.call(f.elements, function (el) { if (el.name) fields[el.name] = el.value; });
+    return unlockedPrivate(fields.password).then(function (u) { u.fields = fields; return u; });
+  });
+}
+
+function openMFA() {
+  mfaGet().then(function (st) {
+    var waOK = st.passkeysAvailable && window.WA && WA.supported();
+    var html = '<div class="mfa">';
+    html += '<section class="mfa-section"><div class="mfa-row"><div><b>Authenticator app</b><div class="mfa-sub">' +
+      (st.totp ? "On since " + esc(fmtDay(st.totpCreated)) : "6-digit codes from an app like Aegis, 2FAS, Google Authenticator or 1Password. Works on any address, quick tunnels included.") +
+      "</div></div>" +
+      (st.totp
+        ? '<button type="button" class="btn btn-sm" data-act="mfa-totp-remove">Remove</button>'
+        : '<button type="button" class="btn btn-sm btn-accent" data-act="mfa-totp-add">Set up</button>') +
+      "</div></section>";
+
+    html += '<section class="mfa-section"><div class="mfa-row"><div><b>Security keys &amp; passkeys</b><div class="mfa-sub">' +
+      "A YubiKey, or a passkey in your phone, computer or password manager. Passkeys that support it also unlock your messages without the password." +
+      "</div></div>" +
+      (waOK ? '<button type="button" class="btn btn-sm btn-accent" data-act="mfa-key-add">Add</button>' : "") + "</div>";
+    if (!st.passkeysAvailable) {
+      html += '<p class="modal-note">' + (st.quickTunnel
+        ? "Not available on this quick-tunnel address: it changes on every restart, and a passkey only works on the address it was made for. Start hytte with a stable domain (<code>--domain</code>, e.g. with <code>--tunnel-token</code>)."
+        : st.domain
+          ? "Passkeys work on " + esc(st.domain) + ". Open hytte there to manage them."
+          : "Passkeys need a stable address: start hytte with <code>--domain</code>, or open it on localhost.") + "</p>";
+    } else if (!waOK) {
+      html += '<p class="modal-note">This browser doesn\'t support passkeys.</p>';
+    }
+    (st.keys || []).forEach(function (k) {
+      html += '<div class="mfa-key"><span class="mfa-key-name">🔑 ' + esc(k.name) + "</span>" +
+        (k.hasPRF ? '<span class="mfa-badge" title="Signing in with this passkey also unlocks your messages">unlocks messages</span>' : "") +
+        '<span class="mfa-sub">added ' + esc(fmtDay(k.createdAt)) + (k.lastUsedAt ? " · used " + esc(fmtDay(k.lastUsedAt)) : "") + "</span>" +
+        '<button type="button" class="btn btn-sm btn-ghost" data-act="mfa-key-remove" data-id="' + Number(k.id) + '" data-name="' + esc(k.name) + '">Remove</button></div>';
+    });
+    html += "</section>";
+
+    if (st.totp || (st.keys || []).length) {
+      html += '<section class="mfa-section"><div class="mfa-row"><div><b>Backup codes</b><div class="mfa-sub">' +
+        (st.recoveryLeft ? st.recoveryLeft + " unused. Each one works once if you lose your phone or key." : "None left: make new ones now.") +
+        '</div></div><button type="button" class="btn btn-sm" data-act="mfa-codes">New codes</button></div></section>';
+    }
+    html += '<p class="modal-note">Two-factor authentication protects your account. Your messages are already end-to-end encrypted with keys only you hold.</p></div>';
+    dialog("Two-factor authentication", html, null, "Close", true);
+  }).catch(function (err) { toast(err.message, "error"); });
+}
+
+function showBackupCodes(codes, done) {
+  if (!codes || !codes.length) return done ? done() : null;
+  var text = "hytte backup codes for " + S.me + " on " + location.host + "\n\n" + codes.join("\n") +
+    "\n\nEach code works once, instead of your authenticator app or security key.\n";
+  dialog("Save your backup codes",
+    '<p class="modal-text">If you lose your phone or security key, each of these codes lets you in once. They are shown only now: store them somewhere safe.</p>' +
+    '<div class="backup-codes">' + codes.map(function (c) { return "<code>" + esc(c) + "</code>"; }).join("") + "</div>",
+    "Download", "Done").then(function (f) {
+    if (f) downloadText("hytte-backup-codes-" + S.me + ".txt", text);
+    if (done) done();
+  });
+}
+
+function totpAdd() {
+  askPassword("Set up an authenticator app", "Enter your password to continue.", "Continue").then(function (u) {
+    if (!u) return;
+    return apiPost("/auth/mfa/totp/begin", { auth: u.auth }).then(function (d) {
+      var step = function () {
+        dialog("Scan this QR code",
+          '<div class="totp-setup"><div class="totp-qr">' + d.qr + "</div>" +
+          '<div><p class="modal-text">Scan it with your authenticator app, or enter this key:</p>' +
+          '<code class="totp-secret">' + esc(d.secret.replace(/(.{4})/g, "$1 ").trim()) + "</code></div></div>" +
+          '<label class="auth-field"><span>6-digit code from the app</span><input class="auth-input auth-mono" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9 ]{6,7}" required></label>',
+          "Turn on").then(function (f) {
+          if (!f) return openMFA();
+          apiPost("/auth/mfa/totp/finish", { code: f.code.value.replace(/\s/g, "") }).then(function (res) {
+            toast("Authenticator app is on", "success");
+            showBackupCodes(res.recoveryCodes, openMFA);
+            if (!res.recoveryCodes || !res.recoveryCodes.length) openMFA();
+          }, function (err) { toast(err.message, "error"); step(); });
+        });
+      };
+      step();
+    });
+  }).catch(function (err) { toast(err.message, "error"); });
+}
+
+function totpRemove() {
+  askPassword("Remove the authenticator app?", "You'll no longer be asked for its codes.", "Remove").then(function (u) {
+    if (!u) return;
+    return apiPost("/auth/mfa/totp/delete", { auth: u.auth }).then(function () {
+      toast("Authenticator app removed", "success");
+      openMFA();
+    });
+  }).catch(function (err) { toast(err.message, "error"); });
+}
+
+function guessKeyName() {
+  var ua = navigator.userAgent;
+  var os = /iPhone|iPad/.test(ua) ? "iPhone" : /Android/.test(ua) ? "Android" : /Mac/.test(ua) ? "Mac" : /Windows/.test(ua) ? "Windows" : /Linux/.test(ua) ? "Linux" : "";
+  return os ? "Passkey on " + os : "Security key";
+}
+
+function keyAdd() {
+  askPassword("Add a security key or passkey", "Give it a name, then confirm with your password.", "Continue",
+    '<label class="auth-field"><span>Name</span><input class="auth-input" name="name" maxlength="60" required value="' + esc(guessKeyName()) + '"></label>')
+    .then(function (u) {
+      if (!u) return;
+      return apiPost("/auth/mfa/webauthn/begin", { auth: u.auth, name: (u.fields.name || "").trim() || "Security key" }).then(function (b) {
+        var pk = b.options.publicKey || b.options;
+        var salt = pk.extensions && pk.extensions.prf && pk.extensions.prf.eval && pk.extensions.prf.eval.first;
+        toast("Follow your browser's prompt…", "info");
+        return WA.create(b.options).catch(function (err) { throw WA.friendly(err); }).then(function (r) {
+          var bundleFor = function (prf) {
+            return E2E.prfWrapKey(prf).then(function (wk) { return E2E.wrapBundle(wk, u.priv, S.me); });
+          };
+          return (r.prf ? bundleFor(r.prf) : Promise.resolve("")).then(function (bundle) {
+            var headers = { "Content-Type": "application/json", "X-CSRF-Token": csrf() };
+            if (bundle) headers["X-PRF-Bundle"] = bundle;
+            return fetch("/auth/mfa/webauthn/finish?cid=" + encodeURIComponent(b.challengeId), {
+              method: "POST", headers: headers, body: JSON.stringify(r.json), credentials: "same-origin",
+            }).then(function (resp) {
+              return resp.json().catch(function () { return {}; }).then(function (d) {
+                if (!resp.ok) throw new Error(d.error || "HTTP " + resp.status);
+                return d;
+              });
+            }).then(function (res) {
+              // Some security keys give the PRF output only when used: ask once more.
+              if (bundle || !r.prfEnabled || !salt) return res;
+              toast("Touch your key once more to let it unlock your messages", "info");
+              return WA.prfFor(r.json.rawId, salt).then(function (prf) {
+                if (!prf) return res;
+                return bundleFor(prf).then(function (b2) {
+                  return apiPost("/auth/mfa/webauthn/prf", { credentialId: r.json.rawId, prfBundle: b2 });
+                }).then(function () { res.key.hasPRF = true; return res; });
+              }).catch(function () { return res; });
+            });
+          });
+        });
+      }).then(function (res) {
+        toast("“" + res.key.name + "” added" + (res.key.hasPRF || res.key.hasPrf ? ": it can also unlock your messages" : ""), "success");
+        showBackupCodes(res.recoveryCodes, openMFA);
+        if (!res.recoveryCodes || !res.recoveryCodes.length) openMFA();
+      });
+    }).catch(function (err) { toast(err.message, "error"); });
+}
+
+function keyRemove(id, name) {
+  askPassword("Remove “" + name + "”?", "It can no longer be used to sign in.", "Remove").then(function (u) {
+    if (!u) return;
+    return apiPost("/auth/mfa/webauthn/delete", { auth: u.auth, id: Number(id) }).then(function () {
+      toast("Key removed", "success");
+      openMFA();
+    });
+  }).catch(function (err) { toast(err.message, "error"); });
+}
+
+function newBackupCodes() {
+  askPassword("New backup codes", "Your old backup codes stop working.", "Make new codes").then(function (u) {
+    if (!u) return;
+    return apiPost("/auth/mfa/recovery", { auth: u.auth }).then(function (res) { showBackupCodes(res.recoveryCodes, openMFA); });
+  }).catch(function (err) { toast(err.message, "error"); });
+}
+
 function newRecoveryKey() {
   var intro = S.hasRecovery
     ? "A new recovery key replaces the old one, which stops working."
@@ -3198,8 +3384,9 @@ var dialogResolve = null;
 
 // dialog opens the generic modal. body is HTML; ok: button label or null
 // (information only). Resolves with the form on submit, null on cancel.
-function dialog(title, body, ok, cancel) {
+function dialog(title, body, ok, cancel, wide) {
   closeModals();
+  $("dialog-form").classList.toggle("modal-wide", !!wide);
   $("dialog-title").textContent = title;
   $("dialog-body").innerHTML = body;
   $("dialog-ok").hidden = !ok;
@@ -3730,6 +3917,12 @@ var ACTIONS = {
   density: toggleDensity,
   theme: toggleTheme,
   "change-password": function () { $("pw-form").reset(); showModal("pw-modal"); },
+  mfa: openMFA,
+  "mfa-totp-add": totpAdd,
+  "mfa-totp-remove": totpRemove,
+  "mfa-key-add": keyAdd,
+  "mfa-key-remove": function (el) { keyRemove(el.dataset.id, el.dataset.name); },
+  "mfa-codes": newBackupCodes,
   "close-modal": closeModals,
   "new-channel": function () { openCreate("channel"); },
   "new-dm": function () { openCreate("dm"); },

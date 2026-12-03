@@ -315,6 +315,23 @@ func (d *DB) Keys(userID int64) (AccountKeys, error) {
 	return k, nil
 }
 
+// VerifyAuth checks userID's auth key for step-up confirmation (e.g. changing
+// MFA settings).
+func (d *DB) VerifyAuth(userID int64, auth string) error {
+	var hash string
+	err := d.sql.QueryRow(`SELECT auth_hash FROM users WHERE id = ?`, userID).Scan(&hash)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if hash == "" || bcrypt.CompareHashAndPassword([]byte(hash), []byte(auth)) != nil {
+		return ErrBadCredentials
+	}
+	return nil
+}
+
 // ChangePassword verifies the old auth key and stores the new password's
 // salt, auth key and re-wrapped bundle. The identity keys stay the same.
 func (d *DB) ChangePassword(userID int64, oldAuth string, a Account) error {
@@ -446,8 +463,12 @@ func (d *DB) CompleteSetup(token string, a Account) (User, error) {
 		return User{}, err
 	}
 	if !same {
-		// A new identity can't use the old one's sessions' cached keys.
+		// A new identity can't use the old one's sessions' cached keys or
+		// passkey PRF-wrapped bundles.
 		if _, err := tx.Exec(`DELETE FROM sessions WHERE user_id = ?`, uid); err != nil {
+			return User{}, err
+		}
+		if _, err := tx.Exec(`UPDATE webauthn_credentials SET prf_bundle = '' WHERE user_id = ?`, uid); err != nil {
 			return User{}, err
 		}
 	}

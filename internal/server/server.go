@@ -84,7 +84,9 @@ type Config struct {
 	PersistImages    bool
 	GiphyKey         string
 	MaxUpload        int64
+	Domain           string
 	Tunnel           bool
+	TunnelToken      string
 
 	TLS         bool
 	CertFile    string
@@ -112,6 +114,25 @@ func CreateUser(cfg Config, username string) error {
 	}
 	defer database.Close()
 	return createUser(cfg, database, username)
+}
+
+// ResetMFA removes all second factors (TOTP, passkeys/security keys, backup
+// codes) and active sessions of username.
+func ResetMFA(cfg Config, username string) error {
+	database, err := openDB(cfg)
+	if err != nil {
+		return err
+	}
+	defer database.Close()
+	u, err := database.UserByName(username)
+	if err != nil {
+		return fmt.Errorf("user %q: %w", username, err)
+	}
+	if err := database.ResetMFA(u.ID); err != nil {
+		return err
+	}
+	fmt.Printf("Removed all MFA factors and active sessions for %q.\n", u.Username)
+	return nil
 }
 
 // openDB opens the database. One from before E2E v2 (plaintext or
@@ -181,6 +202,9 @@ func Run(cfg Config) error {
 		tmpl:             mustTemplate("login", "static/templates/login.html"),
 		openRegistration: cfg.OpenRegistration,
 		secureCookies:    cfg.TLS,
+		domain:           cfg.Domain,
+		quickTunnel:      cfg.Tunnel && cfg.TunnelToken == "" && cfg.Domain == "",
+		mfa:              newMFAStore(),
 		disconnectUser:   hub.DisconnectUser,
 		userChanged:      hub.UserChanged,
 	}
@@ -188,9 +212,12 @@ func Run(cfg Config) error {
 	// Current public tunnel hostname (free tunnel domains rotate).
 	var tunnelHost atomic.Value
 	tunnelHost.Store("")
+	if cfg.Tunnel && cfg.Domain != "" {
+		tunnelHost.Store(cfg.Domain)
+	}
 	auth.httpsHost = func(host string) bool {
 		h, _ := tunnelHost.Load().(string)
-		return h != "" && strings.EqualFold(host, h)
+		return h != "" && strings.EqualFold(hostOnly(host), h)
 	}
 
 	mux := http.NewServeMux()
@@ -207,6 +234,11 @@ func Run(cfg Config) error {
 	mux.HandleFunc("GET /auth/setup", auth.setupPage)
 	mux.HandleFunc("POST /auth/prelogin", auth.prelogin)
 	mux.HandleFunc("POST /auth/login", auth.login)
+	mux.HandleFunc("POST /auth/login/totp", auth.loginTOTP)
+	mux.HandleFunc("POST /auth/login/webauthn/begin", auth.loginWebAuthnBegin)
+	mux.HandleFunc("POST /auth/login/webauthn/finish", auth.loginWebAuthnFinish)
+	mux.HandleFunc("POST /auth/passkey/begin", auth.passkeyBegin)
+	mux.HandleFunc("POST /auth/passkey/finish", auth.passkeyFinish)
 	if cfg.OpenRegistration {
 		mux.HandleFunc("POST /auth/register", auth.register)
 	}
@@ -216,6 +248,15 @@ func Run(cfg Config) error {
 	mux.HandleFunc("POST /auth/recovery", auth.setRecovery)
 	mux.HandleFunc("POST /auth/logout", auth.logout)
 	mux.HandleFunc("POST /auth/change-password", auth.changePassword)
+	mux.HandleFunc("GET /auth/mfa", auth.requireAuth(auth.mfaStatus, false))
+	mux.HandleFunc("POST /auth/mfa/totp/begin", auth.totpBegin)
+	mux.HandleFunc("POST /auth/mfa/totp/finish", auth.totpFinish)
+	mux.HandleFunc("POST /auth/mfa/totp/delete", auth.totpDelete)
+	mux.HandleFunc("POST /auth/mfa/recovery", auth.regenBackupCodes)
+	mux.HandleFunc("POST /auth/mfa/webauthn/begin", auth.webAuthnRegBegin)
+	mux.HandleFunc("POST /auth/mfa/webauthn/finish", auth.webAuthnRegFinish)
+	mux.HandleFunc("POST /auth/mfa/webauthn/prf", auth.webAuthnSetPRF)
+	mux.HandleFunc("POST /auth/mfa/webauthn/delete", auth.webAuthnDelete)
 
 	// WebSocket
 	mux.HandleFunc("GET /ws", auth.requireAuth(func(w http.ResponseWriter, r *http.Request) {
@@ -389,10 +430,18 @@ func Run(cfg Config) error {
 	if cfg.Tunnel {
 		knownHosts := filepath.Join(cfg.DataDir, "known_hosts")
 		go func() {
-			err := tunnel.Run(cfg.Bind, cfg.Port, cfg.TLS, knownHosts, func(u string) {
-				tunnelHost.Store(strings.TrimPrefix(u, "https://"))
-				log.Printf("Public tunnel URL: %s", u)
-			})
+			var err error
+			if cfg.TunnelToken != "" {
+				err = tunnel.RunNamed(cfg.TunnelToken, cfg.Domain, func(u string) {
+					tunnelHost.Store(strings.TrimPrefix(u, "https://"))
+					log.Printf("Public tunnel URL: %s", u)
+				})
+			} else {
+				err = tunnel.Run(cfg.Bind, cfg.Port, cfg.TLS, knownHosts, func(u string) {
+					tunnelHost.Store(strings.TrimPrefix(u, "https://"))
+					log.Printf("Public tunnel URL: %s", u)
+				})
+			}
 			log.Fatalf("tunnel: %v", err)
 		}()
 	}

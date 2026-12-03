@@ -88,15 +88,24 @@ func Print(w io.Writer, version string, cfg server.Config) {
 		registration = "invite-only (add users with -u NAME, open sign-up with -r)"
 	}
 
+	tunnelMode := onOff(cfg.Tunnel)
+	if cfg.TunnelToken != "" {
+		tunnelMode = "named Cloudflare tunnel (" + cfg.Domain + ")"
+	}
 	rows := [][2]string{
 		{"Listen", fmt.Sprintf("%s:%d", cfg.Bind, cfg.Port)},
-		{"TLS", tlsMode},
-		{"Tunnel", onOff(cfg.Tunnel)},
-		{"Database", db},
-		{"Registration", registration},
-		{"E2E", "always on (open via https:// or localhost)"},
-		{"Giphy", onOff(cfg.GiphyKey != "")},
 	}
+	if cfg.Domain != "" {
+		rows = append(rows, [2]string{"Domain", cfg.Domain})
+	}
+	rows = append(rows,
+		[2]string{"TLS", tlsMode},
+		[2]string{"Tunnel", tunnelMode},
+		[2]string{"Database", db},
+		[2]string{"Registration", registration},
+		[2]string{"E2E", "always on (open via https:// or localhost)"},
+		[2]string{"Giphy", onOff(cfg.GiphyKey != "")},
+	)
 	for _, r := range rows {
 		label := fmt.Sprintf("%-13s", r[0])
 		if color {

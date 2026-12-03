@@ -68,12 +68,91 @@ function login(form) {
       acc = a;
       return post("/auth/login", { username: username, auth: a.auth });
     })
-    .then(function (keys) {
-      return E2E.unwrapBundle(acc.wrapKey, keys.bundle, username).then(function (priv) {
-        return keep(username, keys, priv, form);
+    .then(function (res) {
+      // With two-factor authentication on, the wrapped keys come only after
+      // the second step; the password-derived key stays in this page.
+      if (res && res.mfaRequired) return secondFactor(res).then(function (keys) { return finish(keys); });
+      return finish(res);
+    });
+
+  function finish(keys) {
+    return E2E.unwrapBundle(acc.wrapKey, keys.bundle, username).then(function (priv) {
+      return keep(username, keys, priv, form);
+    }).then(enter);
+  }
+}
+
+// secondFactor shows the code / security key step and resolves with the
+// login answer (wrapped keys) once one of them succeeds.
+function secondFactor(ticket) {
+  var step = $("mfa-step");
+  document.querySelectorAll(".auth-form").forEach(function (f) { f.hidden = true; });
+  step.hidden = false;
+  showError("");
+  var useKey = $("mfa-webauthn");
+  useKey.hidden = !(ticket.webauthn && window.WA && WA.supported());
+  if (!ticket.totp) {
+    $("mfa-hint").textContent = ticket.webauthn
+      ? "Use your security key or passkey. Lost it? Enter one of your backup codes instead."
+      : "Enter one of your backup codes.";
+    $("mfa-code-label").textContent = "Backup code";
+  } else if (ticket.recovery) {
+    $("mfa-hint").textContent = "Enter the 6-digit code from your authenticator app, or one of your backup codes.";
+  }
+  if (!ticket.totp && !ticket.recovery) $("mfa-code-field").hidden = $("mfa-submit").hidden = true;
+  step.code.focus();
+
+  return new Promise(function (resolve) {
+    var running = false;
+    var attempt = function (p, btn, label) {
+      if (running) return;
+      running = true;
+      showError("");
+      busy(step, true, label);
+      p.then(resolve, function (err) {
+        showError(err.message || "Verification failed");
+        busy(step, false);
+        if (btn) btn.disabled = false;
+        running = false;
+        step.code.value = "";
+        if (/expired|enter your password again/.test(err.message || "")) setTimeout(function () { location.reload(); }, 1500);
       });
-    })
-    .then(enter);
+    };
+    step.onsubmit = function (e) {
+      e.preventDefault();
+      var code = step.code.value.trim();
+      if (!code) return;
+      attempt(post("/auth/login/totp", { mfaToken: ticket.mfaToken, code: code }), null, "Verifying…");
+    };
+    useKey.onclick = function () {
+      attempt(post("/auth/login/webauthn/begin", { mfaToken: ticket.mfaToken }).then(function (b) {
+        return WA.get(b.options).catch(function (err) { throw WA.friendly(err); }).then(function (r) {
+          return post("/auth/login/webauthn/finish?cid=" + encodeURIComponent(b.challengeId), r.json);
+        });
+      }), useKey, "Waiting for your key…");
+    };
+    if (!ticket.totp && !ticket.recovery && !useKey.hidden) useKey.click();
+  });
+}
+
+// ── Passkey sign-in (no password) ──────────────────────────────────────────
+
+// passkeyLogin signs in with a discoverable passkey. Its PRF output unlocks
+// the copy of the private keys wrapped for it; without PRF the keys must
+// already be on this device, or the app asks for the password once.
+function passkeyLogin(form) {
+  return post("/auth/passkey/begin", {}).then(function (b) {
+    return WA.get(b.options).catch(function (err) { throw WA.friendly(err); }).then(function (r) {
+      return post("/auth/passkey/finish?cid=" + encodeURIComponent(b.challengeId), r.json).then(function (res) {
+        if (!r.prf || !res.prfBundle) return enter();
+        return E2E.prfWrapKey(r.prf)
+          .then(function (wk) { return E2E.unwrapBundle(wk, res.prfBundle, res.username); })
+          .then(function (priv) { return keep(res.username, res, priv, form); })
+          .catch(function () { /* the app asks for the password */ })
+          .then(enter);
+      });
+    });
+  });
 }
 
 // ── Registration ────────────────────────────────────────────────────────────
@@ -216,7 +295,24 @@ if (!E2E.supported || !window.isSecureContext) {
   return;
 }
 
-bind("login-form", login, "Unlocking…");
+var loginForm = bind("login-form", login, "Unlocking…");
+var pk = $("passkey-login");
+if (pk && loginForm) {
+  if (!window.WA || !WA.supported()) {
+    pk.hidden = true;
+  } else {
+    pk.addEventListener("click", function () {
+      showError("");
+      busy(loginForm, true, "Unlocking…");
+      pk.disabled = true;
+      passkeyLogin(loginForm).catch(function (err) {
+        showError(err.message || "Passkey sign-in failed");
+        busy(loginForm, false);
+        pk.disabled = false;
+      });
+    });
+  }
+}
 bind("register-form", register, "Creating your keys…");
 var setupForm = bind("setup-form", setup, "Setting up…");
 if (setupForm) initSetup(setupForm);

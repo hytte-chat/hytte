@@ -2276,3 +2276,93 @@ body.density-cards .preview {
     border-radius: 4px;
     background: #000;
 }
+
+/* ── Two-factor authentication (Phase 7) ───────────────────────────────── */
+
+.auth-or {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 12px;
+    color: var(--text2);
+}
+.auth-or::before,
+.auth-or::after {
+    content: "";
+    flex: 1;
+    border-top: 1px solid var(--border);
+}
+.mfa {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+}
+.mfa-section {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding-bottom: 12px;
+    border-bottom: 1px solid var(--border);
+}
+.mfa-row {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+}
+.mfa-row .btn { flex-shrink: 0; }
+.mfa-row > div { min-width: 0; }
+.mfa-sub {
+    font-size: 12px;
+    color: var(--text2);
+    line-height: 1.4;
+}
+.mfa-key {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 10px;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--r);
+    background: var(--bg0);
+}
+.mfa-key-name { font-weight: 600; }
+.mfa-key .btn { margin-left: auto; }
+.mfa-badge {
+    font-size: 11px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--accent) 18%, transparent);
+    color: var(--accent);
+}
+.totp-setup {
+    display: flex;
+    gap: 16px;
+    align-items: center;
+    flex-wrap: wrap;
+    margin-bottom: 12px;
+}
+.totp-qr svg {
+    display: block;
+    width: 176px;
+    height: 176px;
+    border-radius: var(--r);
+}
+.totp-secret,
+.backup-codes code {
+    font-family: var(--mono, "Fira Code", monospace);
+    font-size: 13px;
+    color: var(--text0);
+    word-break: break-all;
+}
+.backup-codes {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 6px 16px;
+    padding: 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--r);
+    background: var(--bg0);
+    text-align: center;
+}

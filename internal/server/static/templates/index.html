@@ -40,6 +40,7 @@
                     <button role="menuitem" data-act="theme"><span>Theme</span><b id="theme-label"></b></button>
                     <hr>
                     <button role="menuitem" data-act="change-password"><span>Change password</span></button>
+                    <button role="menuitem" data-act="mfa"><span>Two-factor authentication</span></button>
                     <button role="menuitem" data-act="recovery-key" id="recovery-item"><span>Recovery key</span><b class="menu-warn"></b></button>
                     <form method="post" action="/auth/logout" id="logout-form">
                         <input type="hidden" name="csrf" value="{{.CSRFToken}}">
@@ -234,6 +235,7 @@
     <script src="/static/js/argon2.min.js?v={{.V}}"></script>
     <script src="/static/js/e2e.js?v={{.V}}"></script>
     <script src="/static/js/keystore.js?v={{.V}}"></script>
+    <script src="/static/js/webauthn.js?v={{.V}}"></script>
     <script src="/static/js/media.js?v={{.V}}"></script>
     <script src="/static/js/app.js?v={{.V}}"></script>
 </body>

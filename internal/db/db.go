@@ -193,6 +193,35 @@ var migrations = []string{
 	 ALTER TABLE users ADD COLUMN nickname      TEXT    NOT NULL DEFAULT '';
 	 ALTER TABLE users ADD COLUMN avatar        TEXT    NOT NULL DEFAULT '';
 	 ALTER TABLE users ADD COLUMN link_previews INTEGER NOT NULL DEFAULT 1;`,
+	// 7: multi-factor authentication (TOTP, WebAuthn security keys & passkeys
+	// with optional PRF-wrapped E2E key bundles, and one-time backup codes).
+	`ALTER TABLE users ADD COLUMN webauthn_handle BLOB;
+
+	 CREATE TABLE totp (
+		user_id    INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+		secret     TEXT    NOT NULL,
+		last_step  INTEGER NOT NULL DEFAULT 0,
+		created_at INTEGER NOT NULL
+	 );
+
+	 CREATE TABLE recovery_codes (
+		user_id   INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		code_hash TEXT    NOT NULL,
+		used_at   INTEGER,
+		PRIMARY KEY (user_id, code_hash)
+	 );
+
+	 CREATE TABLE webauthn_credentials (
+		id            INTEGER PRIMARY KEY AUTOINCREMENT,
+		user_id       INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		credential_id BLOB    NOT NULL UNIQUE,
+		name          TEXT    NOT NULL,
+		data          TEXT    NOT NULL,
+		prf_bundle    TEXT    NOT NULL DEFAULT '',
+		created_at    INTEGER NOT NULL,
+		last_used_at  INTEGER
+	 );
+	 CREATE INDEX webauthn_user ON webauthn_credentials(user_id);`,
 }
 
 // LegacySuffix is appended to a pre-E2E-v2 database (and its uploads
