@@ -97,7 +97,7 @@ func TestPushSubscriptionsAndTargets(t *testing.T) {
 
 	// Moving a subscription to another user/session, and the session's end.
 	tb2, _ := d.CreateSession(b.ID)
-	d.SavePushSubscription(b.ID, tb2, "https://push.example/c", "pc2", "ac2") // carol's browser, now bob
+	d.SavePushSubscription(b.ID, tb2, "https://push.example/c", "pc2", "ac2")          // carol's browser, now bob
 	if got, _ = d.PushTargets(general, a.ID); names(got) != "b:mentions c:mentions " { // endpoint /c now delivers to bob, at bob's level
 		t.Fatalf("moved = %q", names(got))
 	}

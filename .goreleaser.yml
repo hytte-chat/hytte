@@ -1,0 +1,119 @@
+version: 2
+
+project_name: hytte
+
+before:
+  hooks:
+    - go mod download
+
+builds:
+  - env:
+      - CGO_ENABLED=0 # SQLite is pure Go (modernc.org/sqlite)
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.version={{ .Tag }}
+    mod_timestamp: "{{ .CommitTimestamp }}"
+    goos:
+      - linux
+      - darwin
+      - windows
+      - freebsd
+    goarch:
+      - amd64
+      - arm64
+      - arm
+    goarm:
+      - "7"
+    ignore:
+      - goos: darwin
+        goarch: arm
+      - goos: windows
+        goarch: arm
+      - goos: freebsd
+        goarch: arm
+
+archives:
+  - id: default
+    formats:
+      - tar.gz
+    format_overrides:
+      - goos: windows
+        formats:
+          - zip
+    name_template: >-
+      {{ .ProjectName }}_
+      {{- .Version }}_
+      {{- .Os }}_
+      {{- .Arch }}
+      {{- if .Arm }}v{{ .Arm }}{{ end }}
+    files:
+      - LICENSE.md
+      - README.md
+      - CHANGELOG.md
+
+checksum:
+  name_template: checksums.txt
+
+# Keyless signing in GitHub Actions (Sigstore). Verify with:
+#   cosign verify-blob --bundle checksums.txt.sigstore.json \
+#     --certificate-identity-regexp '^https://github.com/hytte-chat/hytte/' \
+#     --certificate-oidc-issuer https://token.actions.githubusercontent.com checksums.txt
+signs:
+  - cmd: cosign
+    signature: "${artifact}.sigstore.json"
+    args:
+      - sign-blob
+      - "--bundle=${signature}"
+      - "${artifact}"
+      - "--yes"
+    artifacts: checksum
+    output: true
+
+nfpms:
+  - package_name: hytte
+    vendor: hytte-chat
+    homepage: https://hyttechat.com
+    maintainer: hytte-chat <https://github.com/hytte-chat/hytte>
+    description: >-
+      Self-hosted, end-to-end encrypted team chat in a single binary:
+      channels, DMs, threads, files, push notifications, MFA and passkeys.
+    license: MIT
+    formats:
+      - deb
+      - rpm
+    bindir: /usr/bin
+    section: net
+    contents:
+      - src: packaging/hytte.service
+        dst: /usr/lib/systemd/system/hytte.service
+        file_info:
+          mode: 0644
+      - src: packaging/hytte.default
+        dst: /etc/default/hytte
+        type: config|noreplace
+        file_info:
+          mode: 0640
+      - dst: /var/lib/hytte
+        type: dir
+        file_info:
+          mode: 0750
+    scripts:
+      postinstall: packaging/postinstall.sh
+      preremove: packaging/preremove.sh
+      postremove: packaging/postremove.sh
+    rpm:
+      group: Applications/Internet
+      summary: Self-hosted end-to-end encrypted team chat
+
+changelog:
+  # The release notes come from CHANGELOG.md (see release.yml).
+  disable: true
+
+release:
+  github:
+    owner: hytte-chat
+    name: hytte
+  # v0.1.0-rc.1 and the like are published as prereleases.
+  prerelease: auto
+  draft: false

@@ -1,0 +1,18 @@
+# Settings for the hytte systemd service (see `hytte -h` for every option).
+# After a change: sudo systemctl restart hytte
+#
+# Examples:
+#   HYTTE_OPTS="-p 8000"                                    plain, behind a reverse proxy
+#   HYTTE_OPTS="--domain chat.example.com"                  named Cloudflare tunnel (set the token below)
+#   HYTTE_OPTS="-p 443 -l --le-domains chat.example.com"    HTTPS with Let's Encrypt
+HYTTE_OPTS="-p 8000"
+
+# Named Cloudflare tunnel token (needs --domain in HYTTE_OPTS and cloudflared installed).
+#HYTTE_TUNNEL_TOKEN=
+
+# Giphy API key: enables /giphy.
+#GIPHY_API_KEY=
+
+# Manage accounts as the service user, e.g.:
+#   sudo -u hytte hytte -d /var/lib/hytte -u alice          create a user, print the setup link
+#   sudo -u hytte hytte -d /var/lib/hytte --make-admin alice

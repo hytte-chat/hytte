@@ -1,0 +1,50 @@
+name: release
+
+# A pushed tag v* builds and publishes the release: binaries for Linux,
+# macOS, Windows and FreeBSD, deb/rpm packages, checksums signed with cosign
+# (keyless, Sigstore). Tags with a suffix (v0.1.0-rc.1) become prereleases.
+# The release notes are the tag's section of CHANGELOG.md.
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  goreleaser:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the release
+      id-token: write # keyless cosign signing
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Install cosign
+        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+      - name: Release notes from CHANGELOG.md
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          # v0.1.0-rc.1 uses the notes of 0.1.0, else those under Unreleased.
+          version="${TAG#v}"; version="${version%%-*}"
+          section() { awk -v h="## [$1]" 'index($0, h) == 1 { on = 1; next } on && /^## \[/ { exit } on { print }' CHANGELOG.md; }
+          section "$version" > notes.md
+          if ! grep -q '[^[:space:]]' notes.md; then section Unreleased > notes.md; fi
+          cat notes.md
+      - name: Run GoReleaser
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          distribution: goreleaser
+          version: "~> v2"
+          args: release --clean --release-notes notes.md
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
