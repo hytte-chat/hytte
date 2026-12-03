@@ -326,7 +326,7 @@ func (d *DB) UserByWebAuthnHandle(handle []byte) (User, error) {
 		return User{}, ErrNotFound
 	}
 	var u User
-	err := d.sql.QueryRow(`SELECT id, username FROM users WHERE webauthn_handle = ? AND auth_hash != ''`, handle).
+	err := d.sql.QueryRow(`SELECT id, username FROM users WHERE webauthn_handle = ? AND auth_hash != '' AND disabled = 0`, handle).
 		Scan(&u.ID, &u.Username)
 	if errors.Is(err, sql.ErrNoRows) {
 		return User{}, ErrNotFound

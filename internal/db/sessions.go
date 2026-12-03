@@ -68,7 +68,7 @@ func (d *DB) ValidateSession(token string) (Session, error) {
 	err := d.sql.QueryRow(`
 		SELECT u.id, u.username, s.csrf_token
 		FROM sessions s JOIN users u ON u.id = s.user_id
-		WHERE s.token_hash = ? AND s.expires_at > ?`,
+		WHERE s.token_hash = ? AND s.expires_at > ? AND u.disabled = 0`,
 		hashToken(token), time.Now().Unix(),
 	).Scan(&s.ID, &s.Username, &s.CSRFToken)
 	if errors.Is(err, sql.ErrNoRows) {

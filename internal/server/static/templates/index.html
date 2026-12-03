@@ -9,6 +9,7 @@
     <meta name="persist-chat-images" content="{{if .PersistChatImages}}true{{end}}">
     <meta name="chat-username" content="{{.Username}}">
     <meta name="giphy-enabled" content="{{if .Giphy}}true{{end}}">
+    <meta name="mfa-required" content="{{if .MFARequired}}true{{end}}">
     <meta name="theme-color" content="#2e3440">
     <link rel="stylesheet" href="/static/css/style.css?v={{.V}}">
     <link rel="icon" href="/static/images/favicon.svg?v={{.V}}" type="image/svg+xml">
@@ -39,6 +40,7 @@
                 </button>
                 <div class="menu" id="user-menu" role="menu" hidden>
                     <button role="menuitem" data-act="profile"><span>Profile</span></button>
+                    <button role="menuitem" data-act="admin" id="admin-item" hidden><span>Admin</span><b class="menu-badge" id="admin-badge"></b></button>
                     <hr>
                     <button role="menuitem" data-act="notify-level"><span>Notifications</span><b id="notify-level"></b></button>
                     <button role="menuitem" data-act="density"><span>Layout</span><b id="density-label"></b></button>
@@ -62,7 +64,7 @@
     <div class="app" id="app">
         <aside class="sidebar" id="sidebar" aria-label="Conversations">
             <section class="side-section">
-                <div class="side-head"><span>Channels</span><button class="btn btn-sm btn-ghost" data-act="new-channel" title="New channel" aria-label="New channel">+</button></div>
+                <div class="side-head"><span>Channels</span><button class="btn btn-sm btn-ghost" data-act="new-channel" id="new-channel-btn" title="New channel" aria-label="New channel">+</button></div>
                 <nav id="side-channels"></nav>
             </section>
             <section class="side-section">
@@ -190,6 +192,18 @@
                 <button class="btn btn-accent" type="submit">Unlock</button>
             </div>
         </form>
+    </div>
+
+    <!-- The server requires MFA and this account has none yet (Phase 10) -->
+    <div class="modal-backdrop modal-blocking" id="mfa-required-modal" hidden>
+        <div class="modal">
+            <h2 class="modal-title">Set up two-factor authentication</h2>
+            <p class="modal-text">This server requires two-factor authentication for every account. Set up an authenticator app or a security key to continue.</p>
+            <div class="modal-actions">
+                <button class="btn" type="submit" form="logout-form">Log out</button>
+                <button class="btn btn-accent" type="button" data-act="mfa">Set up</button>
+            </div>
+        </div>
     </div>
 
     <!-- Not a secure origin: WebCrypto is unavailable -->

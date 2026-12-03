@@ -29,7 +29,7 @@ const (
 
 func main() {
 	var cfg server.Config
-	var leDomains, newUser, resetMFA string
+	var leDomains, newUser, resetMFA, makeAdmin string
 	var showVersion bool
 
 	flag.IntVar(&cfg.Port, "p", defaultPort, "")
@@ -55,6 +55,8 @@ func main() {
 	flag.StringVar(&newUser, "u", "", "")
 	flag.StringVar(&newUser, "create-user", "", "")
 	flag.StringVar(&resetMFA, "reset-mfa", "", "")
+	flag.StringVar(&makeAdmin, "make-admin", "", "")
+	flag.BoolVar(&cfg.RequireMFA, "require-mfa", false, "")
 
 	flag.BoolVar(&cfg.TLS, "s", false, "")
 	flag.BoolVar(&cfg.TLS, "tls", false, "")
@@ -73,6 +75,17 @@ func main() {
 
 	flag.Usage = usage
 	flag.Parse()
+
+	// A flag that was given sets its server setting and locks it in the
+	// admin panel; otherwise the panel decides (D10.3).
+	flag.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "r", "open-registration":
+			cfg.RegistrationFlag = true
+		case "require-mfa":
+			cfg.RequireMFAFlag = true
+		}
+	})
 
 	if flag.NArg() > 0 {
 		fmt.Fprintf(os.Stderr, "unexpected argument %q (see %s -h)\n", flag.Arg(0), progName())
@@ -114,8 +127,14 @@ func main() {
 		}
 	}
 
-	if newUser != "" && resetMFA != "" {
-		log.Fatal("--create-user and --reset-mfa cannot be used together")
+	if n := countSet(newUser, resetMFA, makeAdmin); n > 1 {
+		log.Fatal("--create-user, --reset-mfa and --make-admin cannot be used together")
+	}
+	if makeAdmin != "" {
+		if err := server.MakeAdmin(cfg, makeAdmin); err != nil {
+			log.Fatalf("Failed to make admin: %v", err)
+		}
+		return
 	}
 	if newUser != "" {
 		if err := server.CreateUser(cfg, newUser); err != nil {
@@ -157,9 +176,12 @@ Chat options:
   -g, --giphy-key          Giphy API key, enables /giphy             (env: GIPHY_API_KEY)
 
 Account options:
-  -r, --open-registration  Let anyone sign up on the login page      (default: off,
-                           invite-only: accounts come from --create-user)
+  -r, --open-registration  Let anyone sign up on the login page      (default: admin panel,
+                           invite-only until changed there; the flag locks it)
+      --require-mfa        Every account must set up two-factor authentication
+                           (default: admin panel; the flag locks it)
   -u, --create-user NAME   Create a user, print a one-time setup link and exit
+      --make-admin NAME    Make a user an admin and exit (the first account is one)
       --reset-mfa NAME     Remove a user's MFA (TOTP, passkeys, backup codes) and exit
 
 TLS options:
@@ -184,6 +206,7 @@ http://localhost. A plain http:// LAN address can't run the encryption.
 Usage examples:
   Start (invite-only):           %[1]s
   Add a user:                    %[1]s -u alice
+  Make them an admin:            %[1]s --make-admin alice
   Open sign-up:                  %[1]s -r
   Public URL:                    %[1]s -t
   Self-signed HTTPS:             %[1]s -s
@@ -257,4 +280,14 @@ func splitList(s string) []string {
 		}
 	}
 	return out
+}
+
+func countSet(vals ...string) int {
+	n := 0
+	for _, v := range vals {
+		if v != "" {
+			n++
+		}
+	}
+	return n
 }

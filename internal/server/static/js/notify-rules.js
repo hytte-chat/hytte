@@ -21,15 +21,19 @@
   }
 
   // mentions reports whether text addresses me: @me, @channel, @all, or
-  // @here when here is true (the user is active right now).
-  function mentions(text, me, here) {
+  // @here when here is true (the user is active right now). broadcast
+  // false: @channel/@all/@here don't count (the server lets only admins'
+  // notify, and the author isn't one).
+  function mentions(text, me, here, broadcast) {
     if (!text || !me) return false;
     me = String(me).toLowerCase();
     var re = new RegExp(MENTION_RE.source, "g");
     var m;
     while ((m = re.exec(text))) {
       var n = m[2].toLowerCase();
-      if (n === me || n === "channel" || n === "all") return true;
+      if (n === me) return true;
+      if (broadcast === false) continue;
+      if (n === "channel" || n === "all") return true;
       if (n === "here" && here) return true;
     }
     return false;

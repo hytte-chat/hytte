@@ -257,6 +257,8 @@ type userState struct {
 	Avatar   string           `json:"avatar,omitempty"`
 	Status   string           `json:"status"`
 	Keys     []db.IdentityKey `json:"keys"`
+	Admin    bool             `json:"admin,omitempty"`
+	Deleted  bool             `json:"deleted,omitempty"`
 }
 
 func toUserState(u db.UserInfo, status string) userState {
@@ -274,6 +276,8 @@ func toUserState(u db.UserInfo, status string) userState {
 		Avatar:   av,
 		Status:   status,
 		Keys:     u.Keys,
+		Admin:    u.Admin,
+		Deleted:  u.Deleted,
 	}
 }
 

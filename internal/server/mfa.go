@@ -510,7 +510,10 @@ func (a *authHandlers) mfaStatus(w http.ResponseWriter, r *http.Request) {
 		PasskeysAvailable bool   `json:"passkeysAvailable"`
 		QuickTunnel       bool   `json:"quickTunnel"`
 		Domain            string `json:"domain,omitempty"`
+		// Required: the server requires MFA and this account has none.
+		Required bool `json:"required,omitempty"`
 	}{
+		Required:          !st.Enabled() && a.mfaMissing(s.ID),
 		MFAStatus:         st,
 		PasskeysAvailable: a.passkeysAvailable(r),
 		QuickTunnel:       a.quickTunnel && !a.passkeysAvailable(r),

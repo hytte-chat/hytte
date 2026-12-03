@@ -165,7 +165,7 @@ function handle(wake) {
         level: level,
         direct: ch.kind === "dm" || ch.kind === "group",
         follows: !!msg.parent && (msg.followers || []).some(function (n) { return n.toLowerCase() === d.me.toLowerCase(); }),
-        mentioned: text !== null && NotifyRules.mentions(text, d.me, false),
+        mentioned: text !== null && NotifyRules.mentions(text, d.me, false, d.broadcastOK !== false),
         keyword: !!kw,
       });
       if (verdict === "none") return quiet(ch, d.me, url); // muted meanwhile: still must show something

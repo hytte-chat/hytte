@@ -147,11 +147,11 @@ func (n *notifier) sendAll(subs []db.PushTarget, wake push.WakeUp) {
 // ── HTTP: settings, subscriptions, and the service worker's message fetch ──
 
 type notifyHandlers struct {
-	auth     *authHandlers
-	db       *db.DB
-	chat     *chat.Chat
-	vapid    *push.Keys
-	changed  func(userID int64, v any) // tells the user's other tabs
+	auth    *authHandlers
+	db      *db.DB
+	chat    *chat.Chat
+	vapid   *push.Keys
+	changed func(userID int64, v any) // tells the user's other tabs
 }
 
 func notifyRoutes(mux *http.ServeMux, h *notifyHandlers) {
@@ -357,8 +357,15 @@ func (h *notifyHandlers) message(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	authorName := m.Author
+	// D10.3: with the broadcast setting on "admins", only admins'
+	// @channel/@all/@here notify.
+	broadcastOK := true
+	if set, err := h.chat.Settings(); err == nil && set.Broadcast == "admins" {
+		broadcastOK = false
+	}
 	if au, err := h.db.UserByName(m.Author); err == nil {
 		if info, err := h.chat.User(au.ID); err == nil {
+			broadcastOK = broadcastOK || info.Admin
 			for _, k := range info.Keys {
 				owners[k.ID] = keyOwner{k, info.Name}
 			}
@@ -377,9 +384,10 @@ func (h *notifyHandlers) message(w http.ResponseWriter, r *http.Request) {
 	m.Reactions = nil
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, map[string]any{
-		"me":         s.Username,
-		"message":    m,
-		"authorName": authorName,
+		"me":          s.Username,
+		"message":     m,
+		"authorName":  authorName,
+		"broadcastOK": broadcastOK,
 		"channel": map[string]any{
 			"id": ch.ID, "name": ch.Name, "kind": ch.Kind, "members": ch.Members,
 		},

@@ -32,6 +32,8 @@ var (
 	ErrNotPrivate  = errors.New("only private channels have invitations")
 	ErrCantLeave   = errors.New("you can't leave this conversation")
 	ErrBadReaction = errors.New("invalid reaction")
+	// ErrAdminsOnly: a server setting reserves this to admins (Phase 10).
+	ErrAdminsOnly = errors.New("only admins can do that on this server")
 )
 
 // EnvelopePrefix marks a message envelope (see static/js/e2e.js).
@@ -281,6 +283,9 @@ func (c *Chat) Follow(userID int64, id int, on bool) (Message, Channel, error) {
 // without a key: the creator's browser makes epoch 1 right away (the key
 // wrapping is bound to the channel ID, which exists only now).
 func (c *Chat) CreateChannel(userID int64, nc db.NewChannel, memberNames []string) (Channel, error) {
+	if err := c.adminsOnly(userID, func(s db.ServerSettings) bool { return s.ChannelCreation == "admins" }); err != nil {
+		return Channel{}, err
+	}
 	if nc.Kind == db.KindPrivate {
 		ids, err := c.db.UserIDs(memberNames)
 		if err != nil {
@@ -416,4 +421,70 @@ func (c *Chat) Download(userID, channelID int64) ([]byte, string, error) {
 		name = "dm"
 	}
 	return data, name, err
+}
+
+// adminsOnly fails with ErrAdminsOnly if restricted(settings) and userID
+// isn't an admin.
+func (c *Chat) adminsOnly(userID int64, restricted func(db.ServerSettings) bool) error {
+	s, err := c.db.Settings()
+	if err != nil {
+		return err
+	}
+	if !restricted(s) {
+		return nil
+	}
+	admin, err := c.db.IsAdmin(userID)
+	if err != nil {
+		return err
+	}
+	if !admin {
+		return ErrAdminsOnly
+	}
+	return nil
+}
+
+// Flags returns userID's role and account state.
+func (c *Chat) Flags(userID int64) (db.UserFlags, error) { return c.db.Flags(userID) }
+
+// Settings returns the server settings.
+func (c *Chat) Settings() (db.ServerSettings, error) { return c.db.Settings() }
+
+// AdminIDs lists the active admins.
+func (c *Chat) AdminIDs() ([]int64, error) { return c.db.AdminIDs() }
+
+// OpenReports counts unresolved reports.
+func (c *Chat) OpenReports() (int, error) { return c.db.OpenReportCount() }
+
+// AnyChannel returns a channel whoever asks (admin actions, events).
+func (c *Chat) AnyChannel(id int64) (Channel, error) { return c.db.GetChannel(id) }
+
+// Report files userID's report of message id (D10.4). content is the text
+// their browser decrypted; it's what admins get to see.
+func (c *Chat) Report(userID int64, reporter string, id int, reason, content string) (db.Report, error) {
+	m, ch, err := c.message(id, userID)
+	if err != nil {
+		return db.Report{}, err
+	}
+	return c.db.AddReport(reporter, m, ch, reason, content)
+}
+
+// RemoveMessage deletes any message (an admin acting on a report) and
+// returns it with its channel and, for a reply, the updated thread root.
+func (c *Chat) RemoveMessage(id int) (m Message, root *Message, ch Channel, err error) {
+	if m, err = c.db.RemoveMessage(id); err != nil {
+		return
+	}
+	if ch, err = c.db.GetChannel(m.Channel); errors.Is(err, db.ErrNotFound) {
+		// An archived channel: nobody has it open.
+		err = nil
+	}
+	if err != nil {
+		return
+	}
+	if m.Parent > 0 {
+		if r, err2 := c.Root(m.Parent); err2 == nil {
+			root = &r
+		}
+	}
+	return m, root, ch, nil
 }

@@ -108,6 +108,10 @@ type UserInfo struct {
 	Nickname string        `json:"nickname,omitempty"`
 	Avatar   string        `json:"avatar,omitempty"`
 	Keys     []IdentityKey `json:"keys"`
+	Admin    bool          `json:"admin,omitempty"`
+	// Deleted accounts stay listed (as "~deleted-<id>") so their old
+	// messages keep an author and verifiable signatures.
+	Deleted bool `json:"deleted,omitempty"`
 }
 
 // CurrentKey is the user's current identity key ID, 0 if none.
@@ -183,6 +187,10 @@ func insertUser(tx *sql.Tx, username string) (User, error) {
 	}
 	id, err := res.LastInsertId()
 	if err != nil {
+		return User{}, err
+	}
+	// The server's first account is its admin (D10.1).
+	if _, err := tx.Exec(`UPDATE users SET is_admin = 1 WHERE id = ? AND NOT EXISTS (SELECT 1 FROM users WHERE is_admin = 1)`, id); err != nil {
 		return User{}, err
 	}
 	// A new user starts with every public channel read, not with "99+".
@@ -268,8 +276,9 @@ func (d *DB) Prelogin(username string) (salt string, kdf KDF, err error) {
 func (d *DB) AuthenticateUser(username, auth string) (User, error) {
 	var u User
 	var hash string
-	err := d.sql.QueryRow(`SELECT id, username, auth_hash FROM users WHERE username = ?`,
-		strings.TrimSpace(username)).Scan(&u.ID, &u.Username, &hash)
+	var disabled bool
+	err := d.sql.QueryRow(`SELECT id, username, auth_hash, disabled FROM users WHERE username = ?`,
+		strings.TrimSpace(username)).Scan(&u.ID, &u.Username, &hash, &disabled)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && hash == "") {
 		_ = bcrypt.CompareHashAndPassword(dummyHash, []byte(auth))
 		return User{}, ErrBadCredentials
@@ -279,6 +288,9 @@ func (d *DB) AuthenticateUser(username, auth string) (User, error) {
 	}
 	if bcrypt.CompareHashAndPassword([]byte(hash), []byte(auth)) != nil {
 		return User{}, ErrBadCredentials
+	}
+	if disabled {
+		return User{}, ErrDisabled
 	}
 	return u, nil
 }
@@ -412,7 +424,8 @@ type SetupInfo struct {
 
 func (d *DB) setupUser(token string) (int64, error) {
 	var uid int64
-	err := d.sql.QueryRow(`SELECT user_id FROM setup_tokens WHERE token_hash = ? AND expires_at > ?`,
+	err := d.sql.QueryRow(`SELECT t.user_id FROM setup_tokens t JOIN users u ON u.id = t.user_id
+		WHERE t.token_hash = ? AND t.expires_at > ? AND u.disabled = 0`,
 		hashToken(token), time.Now().Unix()).Scan(&uid)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, ErrBadSetupToken
@@ -495,7 +508,7 @@ func (d *DB) UserByName(name string) (User, error) {
 // Users lists every user with their profile and identity keys, sorted by name.
 func (d *DB) Users() ([]UserInfo, error) {
 	rows, err := d.sql.Query(`
-		SELECT u.id, u.username, u.full_name, u.nickname, u.avatar, k.id, k.dh, k.sign
+		SELECT u.id, u.username, u.full_name, u.nickname, u.avatar, u.is_admin, u.deleted, k.id, k.dh, k.sign
 		FROM users u LEFT JOIN identity_keys k ON k.user_id = u.id
 		ORDER BY u.username COLLATE NOCASE, k.id`)
 	if err != nil {
@@ -506,15 +519,16 @@ func (d *DB) Users() ([]UserInfo, error) {
 	for rows.Next() {
 		var id int64
 		var name, fullName, nickname, avatar string
+		var admin, deleted bool
 		var kid sql.NullInt64
 		var dh, sign sql.NullString
-		if err := rows.Scan(&id, &name, &fullName, &nickname, &avatar, &kid, &dh, &sign); err != nil {
+		if err := rows.Scan(&id, &name, &fullName, &nickname, &avatar, &admin, &deleted, &kid, &dh, &sign); err != nil {
 			return nil, err
 		}
 		if len(out) == 0 || out[len(out)-1].ID != id {
 			out = append(out, UserInfo{
 				ID: id, Name: name, FullName: fullName, Nickname: nickname, Avatar: avatar,
-				Keys: []IdentityKey{},
+				Keys: []IdentityKey{}, Admin: admin, Deleted: deleted,
 			})
 		}
 		if kid.Valid {
