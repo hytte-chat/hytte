@@ -159,3 +159,35 @@ func TestReportFlow(t *testing.T) {
 		t.Errorf("open reports = %d", n)
 	}
 }
+
+// The search indexer reads threads in the background: that must not mark
+// them read (Phase 11), while opening a thread does.
+func TestIndexHistoryIsQuiet(t *testing.T) {
+	e, _ := newAdminEnv(t, nil)
+	alice, bob := e.users["alice"], e.users["bob"]
+	root, _ := e.db.AddMessage(db.GeneralID, 0, bob.ID, "E2:root")
+	e.db.SetFollow(root.ID, alice.ID, true)
+	e.db.AddMessage(db.GeneralID, root.ID, bob.ID, "E2:reply")
+	unread := func() int {
+		r, _ := e.db.GetMessage(root.ID)
+		r.Replies = 1
+		msgs := []db.Message{r}
+		if err := e.db.FillThreadUnread(alice.ID, db.KindChannel, msgs); err != nil {
+			t.Fatal(err)
+		}
+		return msgs[0].UnreadReplies
+	}
+	if n := unread(); n != 1 {
+		t.Fatalf("unread before = %d", n)
+	}
+	if _, _, _, err := e.chat.IndexHistory(alice.ID, db.GeneralID, root.ID, 0, 100); err != nil {
+		t.Fatal(err)
+	}
+	if n := unread(); n != 1 {
+		t.Errorf("indexing marked the thread read: unread = %d", n)
+	}
+	e.chat.History(alice.ID, db.GeneralID, root.ID, 0, 100)
+	if n := unread(); n != 0 {
+		t.Errorf("opening the thread: unread = %d", n)
+	}
+}

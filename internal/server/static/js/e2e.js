@@ -446,6 +446,11 @@ var api = {
   prfWrapKey: prfWrapKey,
   sealForSelf: sealForSelf,
   openForSelf: openForSelf,
+  // selfKey + sealBytes/openBytes: data only this identity can open (the
+  // on-device search index, Phase 11).
+  selfKey: selfKey,
+  sealBytes: seal,
+  openBytes: open,
   newChannelKey: newChannelKey,
   channelKey: channelKey,
   wrapChannelKey: wrapChannelKey,

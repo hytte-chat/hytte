@@ -29,6 +29,11 @@
             <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true"><path class="brand-outline" d="M12 3 L21 10 V17.5 A1.5 1.5 0 0 1 19.5 19 H10.5 L6.5 22 V19 H4.5 A1.5 1.5 0 0 1 3 17.5 V10 Z M16.5 6.5 V4 H19 V8.4"/><rect class="brand-window" x="9.25" y="11" width="5.5" height="4.5" rx="1"/></svg>
             <span class="topbar-title">hytte</span>
         </div>
+        <div class="search-box" role="search">
+            <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+            <input class="search-input" id="search-input" type="search" placeholder="Search messages" aria-label="Search messages (Ctrl+K)" title="Search messages (Ctrl+K). Filters: from: in: has:file|link|image before: after: during: is:thread mentions:me" autocomplete="off" spellcheck="false" enterkeyhint="search">
+            <div class="menu search-suggest" id="search-suggest" role="listbox" hidden></div>
+        </div>
         <div class="topbar-right">
             <span class="topbar-status" id="ws-status" title="Connecting…">&#x25CF;</span>
             <div class="menu-wrap">
@@ -106,6 +111,16 @@
             <div class="composer-slot" id="composer-main"></div>
         </main>
 
+        <aside class="thread search-panel" id="search-panel" hidden aria-label="Search results">
+            <div class="thread-header">
+                <div class="conv-heading"><span class="conv-title">Search</span><span class="conv-topic">on this device</span></div>
+                <div class="conv-actions">
+                    <button class="btn btn-sm btn-ghost" data-act="close-search" title="Close search" aria-label="Close search">&#x2715;</button>
+                </div>
+            </div>
+            <p class="search-status" id="search-status"></p>
+            <div class="search-results" id="search-results"></div>
+        </aside>
         <aside class="thread" id="thread" hidden aria-label="Thread">
             <div class="thread-header">
                 <div class="conv-heading"><span class="conv-title">Thread</span><span class="conv-topic" id="thread-where"></span></div>
@@ -257,6 +272,8 @@
     <script src="/static/js/argon2.min.js?v={{.V}}"></script>
     <script src="/static/js/e2e.js?v={{.V}}"></script>
     <script src="/static/js/keystore.js?v={{.V}}"></script>
+    <script src="/static/js/search.js?v={{.V}}"></script>
+    <script src="/static/js/searchstore.js?v={{.V}}"></script>
     <script src="/static/js/webauthn.js?v={{.V}}"></script>
     <script src="/static/js/notify-rules.js?v={{.V}}"></script>
     <script src="/static/js/sounds.js?v={{.V}}"></script>
