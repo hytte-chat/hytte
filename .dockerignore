@@ -1,0 +1,10 @@
+.git
+.github
+.hytte
+dist
+docs
+examples
+hytte
+PLAN.md
+*.md
+!README.md

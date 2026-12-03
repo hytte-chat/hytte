@@ -1,0 +1,39 @@
+# hytte with Docker Compose.
+#
+#   docker compose up -d
+#   docker compose exec hytte hytte -d /data -u alice     # first account = admin, prints a setup link
+#
+# Open http://localhost:8000 on this machine. The browser does the encryption
+# and needs a secure origin: use localhost, HTTPS (-s, --cert/--key, -l) or
+# the Cloudflare tunnel below for anything else.
+services:
+  hytte:
+    image: ghcr.io/hytte-chat/hytte:latest
+    restart: unless-stopped
+    # Any `hytte -h` option, e.g. "-r" for open sign-up or
+    # "--domain chat.example.com" with the tunnel below.
+    command: ["-p", "8000"]
+    environment:
+      - GIPHY_API_KEY=${GIPHY_API_KEY:-}
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - hytte-data:/data
+
+  # Optional: publish hytte on your own domain through a named Cloudflare
+  # tunnel. In the Cloudflare dashboard, give the tunnel a public hostname
+  # (e.g. chat.example.com) pointing to http://hytte:8000, start hytte with
+  # "--domain chat.example.com", then:
+  #   TUNNEL_TOKEN=... docker compose --profile tunnel up -d
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    profiles: ["tunnel"]
+    restart: unless-stopped
+    command: ["tunnel", "--no-autoupdate", "run"]
+    environment:
+      - TUNNEL_TOKEN=${TUNNEL_TOKEN:-}
+    depends_on:
+      - hytte
+
+volumes:
+  hytte-data:
