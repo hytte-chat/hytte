@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"hyttechat.com/hytte/internal/chat"
+	"hyttechat.com/hytte/internal/db"
 )
 
 // Presence states, per user across all their open tabs.
@@ -229,4 +230,106 @@ func (h *Hub) updatePresence(uid int64, name string) {
 		Status string `json:"status"`
 	}{"presence", name, status})
 	h.deliver(outbound{data: data})
+}
+
+// userState is a user as the browser sees it: name, presence and public
+// identity keys (oldest first, the last one current).
+type userState struct {
+	Name   string           `json:"name"`
+	Status string           `json:"status"`
+	Keys   []db.IdentityKey `json:"keys"`
+}
+
+// users lists every user with presence; self counts as active (it is
+// registered right after its hello is built).
+func (h *Hub) users(self string) ([]userState, error) {
+	all, err := h.chat.Users()
+	if err != nil {
+		return nil, err
+	}
+	presence := h.Presence()
+	if self != "" {
+		presence[self] = StatusActive
+	}
+	out := make([]userState, len(all))
+	for i, u := range all {
+		st := presence[u.Name]
+		if st == "" {
+			st = StatusOffline
+		}
+		out[i] = userState{u.Name, st, u.Keys}
+	}
+	return out, nil
+}
+
+// online returns the IDs of users with at least one open socket.
+func (h *Hub) online() []int64 {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	seen := map[int64]bool{}
+	var out []int64
+	for c := range h.clients {
+		if !seen[c.UserID] {
+			seen[c.UserID] = true
+			out = append(out, c.UserID)
+		}
+	}
+	return out
+}
+
+// KeysChanged tells the online members of ch about its keys after they
+// changed (new channel, rotation, shared keys, membership): each gets the
+// channel keys wrapped for them and the key requests they could fulfil.
+func (h *Hub) KeysChanged(ch chat.Channel) {
+	for _, uid := range h.online() {
+		if !ch.HasMember(uid) {
+			continue
+		}
+		keys, err := h.chat.Keys(uid, ch.ID)
+		if err != nil {
+			log.Printf("Loading channel keys: %v", err)
+			continue
+		}
+		h.send(struct {
+			Type    string          `json:"type"`
+			Channel int64           `json:"channel"`
+			Keys    []db.WrappedKey `json:"keys"`
+		}{"channelKeys", ch.ID, keys}, map[int64]bool{uid: true})
+	}
+	h.pushKeyRequests()
+}
+
+// pushKeyRequests sends every online user the key requests they can fulfil.
+func (h *Hub) pushKeyRequests() {
+	for _, uid := range h.online() {
+		reqs, err := h.chat.KeyRequests(uid)
+		if err != nil {
+			log.Printf("Loading key requests: %v", err)
+			continue
+		}
+		h.send(struct {
+			Type     string          `json:"type"`
+			Requests []db.KeyRequest `json:"requests"`
+		}{"keyRequests", reqs}, map[int64]bool{uid: true})
+	}
+}
+
+// UserChanged announces a new user or a user's new identity to everyone and
+// refreshes key requests (members' browsers then share channel keys with
+// the new identity). Safe to call from any goroutine.
+func (h *Hub) UserChanged(userID int64) {
+	u, err := h.chat.User(userID)
+	if err != nil {
+		log.Printf("Announcing user %d: %v", userID, err)
+		return
+	}
+	st := h.Presence()[u.Name]
+	if st == "" {
+		st = StatusOffline
+	}
+	h.send(struct {
+		Type string    `json:"type"`
+		User userState `json:"user"`
+	}{"user", userState{u.Name, st, u.Keys}}, nil)
+	h.pushKeyRequests()
 }

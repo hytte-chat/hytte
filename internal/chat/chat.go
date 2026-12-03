@@ -1,11 +1,14 @@
 // Package chat holds hytte's conversation rules on top of the SQLite layer:
-// who may read and write which channel, thread and DM, and what an encrypted
-// channel accepts. The websocket hub calls it for every client action.
+// who may read and write which channel, thread and DM, and what the server
+// accepts as a message. Every message is end-to-end encrypted in the
+// browser; the server checks only the envelope (current key epoch, the
+// sender's own identity). The websocket hub calls it for every client action.
 package chat
 
 import (
+	"encoding/base64"
+	"encoding/json"
 	"errors"
-	"regexp"
 	"strings"
 
 	"hyttechat.com/hytte/internal/db"
@@ -20,15 +23,46 @@ type (
 var (
 	// ErrForbidden hides whether a channel exists from non-members.
 	ErrForbidden = errors.New("you don't have access to this conversation")
-	// ErrNeedsEncryption rejects plaintext posted into an E2E channel, so a
-	// stale or buggy client can't leak a message.
-	ErrNeedsEncryption = errors.New("this conversation is end-to-end encrypted: unlock it before posting")
-	ErrNotPrivate      = errors.New("only private channels have invitations")
-	ErrCantLeave       = errors.New("you can't leave this conversation")
+	// ErrNotEncrypted rejects anything that isn't an envelope for the
+	// channel's current key from the sender's own identity, so a stale or
+	// buggy client can never store plaintext.
+	ErrNotEncrypted = errors.New("messages must be end-to-end encrypted with the conversation's current key")
+	// ErrKeyChanged: the channel key rotated; the client re-encrypts and retries.
+	ErrKeyChanged  = errors.New("the conversation key changed: try again")
+	ErrNotPrivate  = errors.New("only private channels have invitations")
+	ErrCantLeave   = errors.New("you can't leave this conversation")
+	ErrBadReaction = errors.New("invalid reaction")
 )
 
-// encPrefix marks ciphertext (see static/js/e2e.js).
-const encPrefix = "ENC:"
+// EnvelopePrefix marks a message envelope (see static/js/e2e.js).
+const EnvelopePrefix = "E2:"
+
+// Envelope is the part of a message the server can see.
+type Envelope struct {
+	V     int    `json:"v"`
+	Epoch int    `json:"e"`
+	Key   int64  `json:"k"` // sender identity key ID
+	IV    string `json:"iv"`
+	CT    string `json:"ct"`
+	Sig   string `json:"sig"`
+}
+
+// ParseEnvelope decodes content; ok is false for anything else.
+func ParseEnvelope(content string) (Envelope, bool) {
+	if !strings.HasPrefix(content, EnvelopePrefix) {
+		return Envelope{}, false
+	}
+	raw, err := base64.StdEncoding.DecodeString(content[len(EnvelopePrefix):])
+	if err != nil {
+		return Envelope{}, false
+	}
+	var e Envelope
+	if json.Unmarshal(raw, &e) != nil || e.V != 2 || e.Epoch < 1 || e.Key < 1 ||
+		e.IV == "" || e.CT == "" || e.Sig == "" {
+		return Envelope{}, false
+	}
+	return e, true
+}
 
 // Chat applies the rules; storage is in db.
 type Chat struct {
@@ -52,8 +86,22 @@ func (c *Chat) Channel(id, userID int64) (Channel, error) {
 // Channels lists the conversations userID can see, with unread counts.
 func (c *Chat) Channels(userID int64) ([]Channel, error) { return c.db.ChannelsFor(userID) }
 
-// Usernames lists every user.
-func (c *Chat) Usernames() ([]string, error) { return c.db.Usernames() }
+// Users lists every user with their public identity keys.
+func (c *Chat) Users() ([]db.UserInfo, error) { return c.db.Users() }
+
+// User returns one user with their public identity keys.
+func (c *Chat) User(id int64) (db.UserInfo, error) { return c.db.User(id) }
+
+// Keys lists the channel keys wrapped for userID (channelID 0: all).
+func (c *Chat) Keys(userID, channelID int64) ([]db.WrappedKey, error) {
+	return c.db.KeysFor(userID, channelID)
+}
+
+// Account returns userID's key state (current identity, recovery saved).
+func (c *Chat) Account(userID int64) (db.AccountKeys, error) { return c.db.Keys(userID) }
+
+// KeyRequests lists the key requests userID's browser may fulfil.
+func (c *Chat) KeyRequests(userID int64) ([]db.KeyRequest, error) { return c.db.KeyRequestsFor(userID) }
 
 // message returns message id and its channel if userID may use them.
 func (c *Chat) message(id int, userID int64) (Message, Channel, error) {
@@ -68,9 +116,22 @@ func (c *Chat) message(id int, userID int64) (Message, Channel, error) {
 	return m, ch, err
 }
 
-func checkContent(ch Channel, content string) error {
-	if ch.E2E && !strings.HasPrefix(content, encPrefix) {
-		return ErrNeedsEncryption
+// checkContent accepts only an envelope for the channel's current epoch,
+// signed by userID's current identity.
+func (c *Chat) checkContent(userID int64, ch Channel, content string) error {
+	e, ok := ParseEnvelope(content)
+	if !ok {
+		return ErrNotEncrypted
+	}
+	kid, err := c.db.CurrentKeyID(userID)
+	if err != nil {
+		return err
+	}
+	if kid == 0 || e.Key != kid {
+		return ErrNotEncrypted
+	}
+	if ch.Epoch == 0 || ch.Rotate || e.Epoch != ch.Epoch {
+		return ErrKeyChanged
 	}
 	return nil
 }
@@ -81,31 +142,16 @@ func (c *Chat) Post(userID, channelID int64, parent int, content string) (m Mess
 	if ch, err = c.Channel(channelID, userID); err != nil {
 		return
 	}
-	if err = checkContent(ch, content); err != nil {
+	if err = c.checkContent(userID, ch, content); err != nil {
 		return
 	}
+	// Mentions are inside the ciphertext: a mentioned user's own browser
+	// sends "follow" after decrypting.
 	if m, err = c.db.AddMessage(channelID, parent, userID, content); err != nil {
 		if errors.Is(err, db.ErrNotFound) {
 			err = ErrForbidden
 		}
 		return
-	}
-	threadID := m.ID
-	if parent > 0 {
-		threadID = parent
-	}
-	// Plaintext mentions follow the thread on the server. In E2E channels
-	// the mentioned user's device sends "follow" after decrypting.
-	if !ch.E2E {
-		if HasBroadcastAll(content) {
-			_ = c.db.FollowChannel(threadID, channelID, userID)
-		} else if names := Mentions(content); len(names) > 0 {
-			for _, n := range names {
-				if ids, err := c.db.UserIDs([]string{n}); err == nil && ch.HasMember(ids[0]) {
-					c.db.SetFollow(threadID, ids[0], true)
-				}
-			}
-		}
 	}
 	if err = c.db.MarkRead(userID, channelID, m.ID); err != nil {
 		return
@@ -138,7 +184,7 @@ func (c *Chat) Edit(userID int64, id int, content string) (Message, Channel, err
 	if err != nil {
 		return Message{}, Channel{}, err
 	}
-	if err := checkContent(ch, content); err != nil {
+	if err := c.checkContent(userID, ch, content); err != nil {
 		return Message{}, Channel{}, err
 	}
 	m, err := c.db.EditMessage(id, userID, content)
@@ -163,14 +209,26 @@ func (c *Chat) Delete(userID int64, id int) (m Message, root *Message, ch Channe
 	return m, root, ch, nil
 }
 
-// React toggles userID's emoji on a message.
-func (c *Chat) React(userID int64, id int, emoji string) (Message, Channel, error) {
+// React toggles userID's reaction on a message. tag is a keyed hash of the
+// emoji (equal emoji, equal tag), enc the emoji encrypted with the channel key.
+func (c *Chat) React(userID int64, id int, tag, enc string) (Message, Channel, error) {
+	if !validB64(tag, 16, 16) || !validB64(enc, 12+16+1, 12+16+64) {
+		return Message{}, Channel{}, ErrBadReaction
+	}
 	_, ch, err := c.message(id, userID)
 	if err != nil {
 		return Message{}, Channel{}, err
 	}
-	m, err := c.db.ToggleReaction(id, emoji, userID)
+	m, err := c.db.ToggleReaction(id, tag, enc, userID)
 	return m, ch, err
+}
+
+func validB64(s string, min, max int) bool {
+	if len(s) > base64.StdEncoding.EncodedLen(max) {
+		return false
+	}
+	b, err := base64.StdEncoding.DecodeString(s)
+	return err == nil && len(b) >= min && len(b) <= max
 }
 
 // History returns a page of a channel (parent 0) or a thread. For a thread,
@@ -219,7 +277,9 @@ func (c *Chat) Follow(userID int64, id int, on bool) (Message, Channel, error) {
 }
 
 // CreateChannel creates a public or private channel; memberNames are the
-// initial members of a private channel besides the creator.
+// initial members of a private channel besides the creator. It starts
+// without a key: the creator's browser makes epoch 1 right away (the key
+// wrapping is bound to the channel ID, which exists only now).
 func (c *Chat) CreateChannel(userID int64, nc db.NewChannel, memberNames []string) (Channel, error) {
 	if nc.Kind == db.KindPrivate {
 		ids, err := c.db.UserIDs(memberNames)
@@ -232,12 +292,49 @@ func (c *Chat) CreateChannel(userID int64, nc db.NewChannel, memberNames []strin
 }
 
 // OpenDM finds or creates the DM/group between userID and the named users.
-func (c *Chat) OpenDM(userID int64, names []string, e2e bool, salt, check string) (Channel, bool, error) {
+// Like a new channel, a new conversation gets its first key from the
+// creator's browser.
+func (c *Chat) OpenDM(userID int64, names []string) (Channel, bool, error) {
 	ids, err := c.db.UserIDs(names)
 	if err != nil {
 		return Channel{}, false, err
 	}
-	return c.db.OpenDM(append(ids, userID), e2e, salt, check)
+	return c.db.OpenDM(append(ids, userID))
+}
+
+// Rotate starts a new key epoch (from+1) in a channel userID is a member of:
+// the first key of a channel, or a new one after someone left.
+func (c *Chat) Rotate(userID, channelID int64, from int, keys []db.WrappedKey) (Channel, error) {
+	ch, err := c.Channel(channelID, userID)
+	if err != nil {
+		return Channel{}, err
+	}
+	kid, err := c.db.CurrentKeyID(userID)
+	if err != nil {
+		return Channel{}, err
+	}
+	if _, err := c.db.Rotate(ch, kid, from, keys); err != nil {
+		if errors.Is(err, db.ErrStaleEpoch) {
+			err = ErrKeyChanged
+		}
+		return Channel{}, err
+	}
+	return c.db.GetChannel(channelID)
+}
+
+// ShareKeys stores channel keys userID wrapped for other members (fulfilling
+// key requests) and returns the ones that were new, for their recipients.
+func (c *Chat) ShareKeys(userID, channelID int64, keys []db.WrappedKey) (Channel, []db.WrappedKey, error) {
+	ch, err := c.Channel(channelID, userID)
+	if err != nil {
+		return Channel{}, nil, err
+	}
+	kid, err := c.db.CurrentKeyID(userID)
+	if err != nil {
+		return Channel{}, nil, err
+	}
+	added, err := c.db.ShareKeys(ch, kid, keys)
+	return ch, added, err
 }
 
 // Invite adds users to a private channel userID is a member of. It returns
@@ -291,17 +388,6 @@ func (c *Chat) SetTopic(userID, channelID int64, topic string) (Channel, error) 
 	return c.db.GetChannel(channelID)
 }
 
-// SetCheck stores the first E2E check value of a channel.
-func (c *Chat) SetCheck(userID, channelID int64, check string) (Channel, error) {
-	if _, err := c.Channel(channelID, userID); err != nil {
-		return Channel{}, err
-	}
-	if err := c.db.SetCheck(channelID, check); err != nil {
-		return Channel{}, err
-	}
-	return c.db.GetChannel(channelID)
-}
-
 // MarkRead records how far userID has read a channel.
 func (c *Chat) MarkRead(userID, channelID int64, id int) error {
 	if _, err := c.Channel(channelID, userID); err != nil {
@@ -330,33 +416,4 @@ func (c *Chat) Download(userID, channelID int64) ([]byte, string, error) {
 		name = "dm"
 	}
 	return data, name, err
-}
-
-var mentionRE = regexp.MustCompile(`(?:^|[^\w@])@([A-Za-z0-9_-]{1,32})\b`)
-
-// HasBroadcastAll reports whether content mentions @channel or @all.
-func HasBroadcastAll(content string) bool {
-	for _, m := range mentionRE.FindAllStringSubmatch(content, -1) {
-		n := strings.ToLower(m[1])
-		if n == "channel" || n == "all" {
-			return true
-		}
-	}
-	return false
-}
-
-// Mentions returns the distinct usernames @-mentioned in a plaintext message
-// (not the broadcast mentions @channel, @all, @here).
-func Mentions(content string) []string {
-	seen := map[string]bool{}
-	var out []string
-	for _, m := range mentionRE.FindAllStringSubmatch(content, -1) {
-		n := strings.ToLower(m[1])
-		if n == "channel" || n == "all" || n == "here" || seen[n] {
-			continue
-		}
-		seen[n] = true
-		out = append(out, m[1])
-	}
-	return out
 }

@@ -1,5 +1,6 @@
-// Package db is the SQLite persistence layer for hytte: users, login
-// sessions, chat messages and reactions. It uses modernc.org/sqlite, a pure-Go
+// Package db is the SQLite persistence layer for hytte: accounts and their
+// public/wrapped keys, login sessions, channels, channel keys, and encrypted
+// messages and reactions. It uses modernc.org/sqlite, a pure-Go
 // driver, so the binary stays CGo-free.
 package db
 
@@ -24,188 +25,241 @@ type DB struct {
 	sql *sql.DB
 }
 
-// migrations are applied in order; the index+1 is stored in PRAGMA user_version.
-// Never edit an existing entry — append a new one.
-var migrations = []string{
-	// v1: initial schema
-	`
-	CREATE TABLE users (
-		id            INTEGER PRIMARY KEY AUTOINCREMENT,
-		username      TEXT    NOT NULL UNIQUE COLLATE NOCASE,
-		password_hash TEXT    NOT NULL,
-		created_at    INTEGER NOT NULL
-	);
-	CREATE TABLE sessions (
-		token_hash TEXT    PRIMARY KEY,
-		user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-		csrf_token TEXT    NOT NULL,
-		expires_at INTEGER NOT NULL
-	);
-	CREATE INDEX sessions_user ON sessions(user_id);
-	CREATE TABLE messages (
-		id      INTEGER PRIMARY KEY AUTOINCREMENT,
-		user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-		content TEXT    NOT NULL,
-		time    TEXT    NOT NULL,
-		edited  INTEGER NOT NULL DEFAULT 0
-	);
-	CREATE TABLE reactions (
-		message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
-		emoji      TEXT    NOT NULL,
-		user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-		PRIMARY KEY (message_id, emoji, user_id)
-	);
-	`,
+// SchemaVersion is the PRAGMA user_version of a database with the current
+// schema. Versions 1-3 were the pre-E2E-v2 schemas (plaintext or passphrase
+// channels); they can't be converted, so such a database is set aside and
+// replaced (see Open).
+const SchemaVersion = 4
 
-	// v2: channels (public, private, DMs, group DMs), threads, read state.
-	// Existing history becomes #general. ALTER TABLE ... REFERENCES needs a
-	// NULL default while foreign keys are on, hence the nullable columns.
-	`
-	CREATE TABLE channels (
-		id         INTEGER PRIMARY KEY AUTOINCREMENT,
-		name       TEXT    NOT NULL DEFAULT '',
-		kind       TEXT    NOT NULL DEFAULT 'channel'
-		           CHECK (kind IN ('channel', 'private', 'dm', 'group')),
-		topic      TEXT    NOT NULL DEFAULT '',
-		dm_key     TEXT    UNIQUE,
-		e2e        INTEGER NOT NULL DEFAULT 0,
-		e2e_salt   TEXT    NOT NULL DEFAULT '',
-		e2e_check  TEXT    NOT NULL DEFAULT '',
-		created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
-		created_at INTEGER NOT NULL,
-		archived   INTEGER NOT NULL DEFAULT 0
-	);
-	CREATE UNIQUE INDEX channels_name ON channels(name) WHERE kind IN ('channel', 'private');
+// schema creates a fresh database. Everything a user writes is end-to-end
+// encrypted in the browser: the server stores ciphertext, wrapped keys and
+// public keys only. Later changes go into migrations, never in here.
+const schema = `
+CREATE TABLE users (
+	id              INTEGER PRIMARY KEY AUTOINCREMENT,
+	username        TEXT    NOT NULL UNIQUE COLLATE NOCASE,
+	-- bcrypt of the auth key the browser derives from the password; empty
+	-- until the account is set up (accounts made with --create-user).
+	auth_hash       TEXT    NOT NULL DEFAULT '',
+	salt            TEXT    NOT NULL DEFAULT '', -- base64 KDF salt
+	kdf             TEXT    NOT NULL DEFAULT '', -- JSON KDF parameters
+	key_bundle      TEXT    NOT NULL DEFAULT '', -- private keys, wrapped by the password
+	recovery_bundle TEXT    NOT NULL DEFAULT '', -- private keys, wrapped by the recovery key
+	identity_key_id INTEGER REFERENCES identity_keys(id),
+	created_at      INTEGER NOT NULL
+);
 
-	CREATE TABLE channel_members (
-		channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
-		user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-		PRIMARY KEY (channel_id, user_id)
-	);
-	CREATE INDEX channel_members_user ON channel_members(user_id);
+-- Every public identity a user has had. A new one appears only when keys
+-- are lost (password reset without a recovery key); old ones stay so old
+-- signatures and wrapped keys still verify.
+CREATE TABLE identity_keys (
+	id         INTEGER PRIMARY KEY AUTOINCREMENT,
+	user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	dh         TEXT    NOT NULL, -- base64 X25519 public key
+	sign       TEXT    NOT NULL, -- base64 Ed25519 public key
+	created_at INTEGER NOT NULL
+);
+CREATE INDEX identity_keys_user ON identity_keys(user_id);
 
-	CREATE TABLE channel_reads (
-		user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-		channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
-		last_read  INTEGER NOT NULL DEFAULT 0,
-		PRIMARY KEY (user_id, channel_id)
-	);
+CREATE TABLE sessions (
+	token_hash TEXT    PRIMARY KEY,
+	user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	csrf_token TEXT    NOT NULL,
+	expires_at INTEGER NOT NULL
+);
+CREATE INDEX sessions_user ON sessions(user_id);
 
-	INSERT INTO channels (id, name, kind, e2e, created_at)
-	VALUES (1, 'general', 'channel',
-	        EXISTS (SELECT 1 FROM messages WHERE content LIKE 'ENC:%'),
-	        CAST(strftime('%s', 'now') AS INTEGER));
+-- One-time links to set (or reset) an account's password in the browser.
+CREATE TABLE setup_tokens (
+	token_hash TEXT    PRIMARY KEY,
+	user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	expires_at INTEGER NOT NULL
+);
 
-	ALTER TABLE messages ADD COLUMN channel_id INTEGER REFERENCES channels(id) ON DELETE CASCADE;
-	ALTER TABLE messages ADD COLUMN parent_id  INTEGER REFERENCES messages(id) ON DELETE CASCADE;
-	ALTER TABLE messages ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0;
-	UPDATE messages SET channel_id = 1;
-	CREATE INDEX messages_channel ON messages(channel_id, parent_id, id);
-	CREATE INDEX messages_parent ON messages(parent_id, id);
+CREATE TABLE server_secrets (
+	name  TEXT PRIMARY KEY,
+	value BLOB NOT NULL
+);
 
-	-- Explicit follow state; the root's author follows unless a row says 0.
-	CREATE TABLE thread_follows (
-		message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
-		user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-		following  INTEGER NOT NULL,
-		PRIMARY KEY (message_id, user_id)
-	);
+CREATE TABLE channels (
+	id             INTEGER PRIMARY KEY AUTOINCREMENT,
+	name           TEXT    NOT NULL DEFAULT '',
+	kind           TEXT    NOT NULL DEFAULT 'channel'
+	               CHECK (kind IN ('channel', 'private', 'dm', 'group')),
+	topic          TEXT    NOT NULL DEFAULT '',
+	dm_key         TEXT    UNIQUE,
+	-- Current key epoch; 0 = no key yet (the first member's browser makes one).
+	key_epoch      INTEGER NOT NULL DEFAULT 0,
+	-- Set when a member left: the next member online makes a new epoch.
+	rotate_pending INTEGER NOT NULL DEFAULT 0,
+	created_by     INTEGER REFERENCES users(id) ON DELETE SET NULL,
+	created_at     INTEGER NOT NULL,
+	archived       INTEGER NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX channels_name ON channels(name) WHERE kind IN ('channel', 'private');
 
-	-- Existing users have read everything so far.
-	INSERT INTO channel_reads (user_id, channel_id, last_read)
-	SELECT id, 1, COALESCE((SELECT MAX(id) FROM messages), 0) FROM users;
-	`,
+CREATE TABLE channel_members (
+	channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+	user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	PRIMARY KEY (channel_id, user_id)
+);
+CREATE INDEX channel_members_user ON channel_members(user_id);
 
-	// v3: per-thread read state for followed-thread unread tracking.
-	`
-	CREATE TABLE thread_reads (
-		user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-		message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
-		last_read  INTEGER NOT NULL DEFAULT 0,
-		PRIMARY KEY (user_id, message_id)
-	);
-	INSERT OR IGNORE INTO thread_reads (user_id, message_id, last_read)
-	SELECT u.id, m.parent_id, MAX(m.id)
-	FROM users u
-	CROSS JOIN messages m
-	WHERE m.parent_id IS NOT NULL
-	GROUP BY u.id, m.parent_id;
-	`,
+-- A channel key of one epoch, wrapped for one recipient identity by a sender
+-- identity (X25519 + HKDF + AES-GCM in the browser).
+CREATE TABLE channel_keys (
+	channel_id       INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+	epoch            INTEGER NOT NULL,
+	recipient_key_id INTEGER NOT NULL REFERENCES identity_keys(id) ON DELETE CASCADE,
+	sender_key_id    INTEGER NOT NULL REFERENCES identity_keys(id) ON DELETE CASCADE,
+	wrapped          TEXT    NOT NULL,
+	created_at       INTEGER NOT NULL,
+	PRIMARY KEY (channel_id, epoch, recipient_key_id)
+);
+CREATE INDEX channel_keys_recipient ON channel_keys(recipient_key_id);
+
+-- Identities that still need a channel's keys; any member's browser that
+-- is online fulfils them.
+CREATE TABLE key_requests (
+	channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+	key_id     INTEGER NOT NULL REFERENCES identity_keys(id) ON DELETE CASCADE,
+	created_at INTEGER NOT NULL,
+	PRIMARY KEY (channel_id, key_id)
+);
+
+CREATE TABLE channel_reads (
+	user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+	last_read  INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY (user_id, channel_id)
+);
+
+CREATE TABLE messages (
+	id         INTEGER PRIMARY KEY AUTOINCREMENT,
+	channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+	parent_id  INTEGER REFERENCES messages(id) ON DELETE CASCADE,
+	user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	content    TEXT    NOT NULL, -- "E2:" envelope, see static/js/e2e.js
+	created_at INTEGER NOT NULL, -- unix ms
+	edited     INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX messages_channel ON messages(channel_id, parent_id, id);
+CREATE INDEX messages_parent ON messages(parent_id, id);
+
+-- tag = HMAC(channel key, message, emoji) groups equal reactions without
+-- telling the server which emoji it is; enc is the encrypted emoji.
+CREATE TABLE reactions (
+	message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+	tag        TEXT    NOT NULL,
+	enc        TEXT    NOT NULL,
+	user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	PRIMARY KEY (message_id, tag, user_id)
+);
+
+-- Explicit follow state; the root's author follows unless a row says 0.
+CREATE TABLE thread_follows (
+	message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+	user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	following  INTEGER NOT NULL,
+	PRIMARY KEY (message_id, user_id)
+);
+
+CREATE TABLE thread_reads (
+	user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+	last_read  INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY (user_id, message_id)
+);
+
+INSERT INTO channels (id, name, kind, created_at)
+VALUES (1, 'general', 'channel', CAST(strftime('%s', 'now') AS INTEGER));
+`
+
+// migrations upgrade a database from SchemaVersion onwards; entry i takes
+// it to SchemaVersion+i+1. Never edit an existing entry, append a new one.
+var migrations = []string{}
+
+// LegacySuffix is appended to a pre-E2E-v2 database (and its uploads
+// directory) when Open sets it aside.
+const LegacySuffix = ".pre-e2e-v2"
+
+// Open opens (creating if needed) the database at path and migrates it to
+// the latest schema. A database from before E2E v2 is renamed to
+// path+LegacySuffix and a fresh one takes its place; replaced reports that.
+func Open(path string) (*DB, error) {
+	d, _, err := OpenReport(path)
+	return d, err
 }
 
-// Open opens (creating if needed) the database at path and migrates it to the
-// latest schema.
-func Open(path string) (*DB, error) {
+// OpenReport is Open that also tells whether an old database was set aside.
+func OpenReport(path string) (d *DB, replaced bool, err error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return nil, fmt.Errorf("creating db dir: %w", err)
+		return nil, false, fmt.Errorf("creating db dir: %w", err)
 	}
+	sqlDB, err := openSQL(path)
+	if err != nil {
+		return nil, false, err
+	}
+	var version int
+	if err := sqlDB.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		sqlDB.Close()
+		return nil, false, fmt.Errorf("reading schema version: %w", err)
+	}
+	if version > 0 && version < SchemaVersion {
+		if err := setAside(sqlDB, path); err != nil {
+			return nil, false, err
+		}
+		replaced = true
+		if sqlDB, err = openSQL(path); err != nil {
+			return nil, false, err
+		}
+	}
+	// The DB holds password hashes, wrapped keys and session hashes.
+	_ = os.Chmod(path, 0o600)
+
+	d = &DB{sql: sqlDB}
+	if err := d.migrate(); err != nil {
+		sqlDB.Close()
+		return nil, false, err
+	}
+	return d, replaced, nil
+}
+
+func openSQL(path string) (*sql.DB, error) {
 	q := url.Values{}
 	q.Add("_pragma", "foreign_keys(1)")
 	q.Add("_pragma", "busy_timeout(5000)")
 	q.Add("_pragma", "journal_mode(WAL)")
-	dsn := "file:" + path + "?" + q.Encode()
-
-	sqlDB, err := sql.Open("sqlite", dsn)
+	sqlDB, err := sql.Open("sqlite", "file:"+path+"?"+q.Encode())
 	if err != nil {
 		return nil, err
 	}
 	// SQLite allows a single writer; one connection keeps things simple and
 	// avoids SQLITE_BUSY under concurrent websocket writes.
 	sqlDB.SetMaxOpenConns(1)
-
 	if err := sqlDB.Ping(); err != nil {
 		sqlDB.Close()
 		return nil, fmt.Errorf("opening %s: %w", path, err)
 	}
-	// The DB holds password hashes and session hashes — keep it private.
-	_ = os.Chmod(path, 0o600)
-
-	d := &DB{sql: sqlDB}
-	if err := d.migrate(); err != nil {
-		sqlDB.Close()
-		return nil, err
-	}
-	if err := d.backfillTimestamps(); err != nil {
-		sqlDB.Close()
-		return nil, fmt.Errorf("backfilling message timestamps: %w", err)
-	}
-	return d, nil
+	return sqlDB, nil
 }
 
-// backfillTimestamps gives messages from before schema v2 a created_at,
-// parsed from their display time (which was written in the server's local
-// time zone). Idempotent: only rows still at 0 are touched.
-func (d *DB) backfillTimestamps() error {
-	rows, err := d.sql.Query(`SELECT id, time FROM messages WHERE created_at = 0`)
-	if err != nil {
+// setAside folds the WAL into the old database file, closes it and renames
+// it out of the way (keeping any earlier backup).
+func setAside(sqlDB *sql.DB, path string) error {
+	_, _ = sqlDB.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+	if err := sqlDB.Close(); err != nil {
 		return err
 	}
-	type fix struct {
-		id int
-		ts int64
+	backup := path + LegacySuffix
+	if _, err := os.Stat(backup); err == nil {
+		backup = fmt.Sprintf("%s.%d", backup, time.Now().Unix())
 	}
-	var fixes []fix
-	for rows.Next() {
-		var id int
-		var s string
-		if err := rows.Scan(&id, &s); err != nil {
-			rows.Close()
-			return err
-		}
-		t, err := time.ParseInLocation(TimeFormat, s, time.Local)
-		if err != nil {
-			t = time.Unix(0, 0)
-		}
-		fixes = append(fixes, fix{id, t.UnixMilli()})
+	if err := os.Rename(path, backup); err != nil {
+		return fmt.Errorf("setting the old database aside: %w", err)
 	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	for _, f := range fixes {
-		if _, err := d.sql.Exec(`UPDATE messages SET created_at = ? WHERE id = ?`, f.ts, f.id); err != nil {
-			return err
-		}
+	for _, ext := range []string{"-wal", "-shm"} {
+		_ = os.Remove(path + ext)
 	}
 	return nil
 }
@@ -218,23 +272,32 @@ func (d *DB) migrate() error {
 	if err := d.sql.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		return fmt.Errorf("reading schema version: %w", err)
 	}
-	for i := version; i < len(migrations); i++ {
-		tx, err := d.sql.Begin()
-		if err != nil {
-			return err
+	if version == 0 {
+		if err := d.inTx(schema, SchemaVersion); err != nil {
+			return fmt.Errorf("creating schema: %w", err)
 		}
-		if _, err := tx.Exec(migrations[i]); err != nil {
-			tx.Rollback()
-			return fmt.Errorf("migration %d: %w", i+1, err)
-		}
-		// PRAGMA doesn't accept bind parameters.
-		if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, i+1)); err != nil {
-			tx.Rollback()
-			return fmt.Errorf("migration %d: %w", i+1, err)
-		}
-		if err := tx.Commit(); err != nil {
-			return fmt.Errorf("migration %d: %w", i+1, err)
+		version = SchemaVersion
+	}
+	for i := version - SchemaVersion; i < len(migrations); i++ {
+		if err := d.inTx(migrations[i], SchemaVersion+i+1); err != nil {
+			return fmt.Errorf("migration %d: %w", SchemaVersion+i+1, err)
 		}
 	}
 	return nil
+}
+
+func (d *DB) inTx(stmts string, version int) error {
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(stmts); err != nil {
+		return err
+	}
+	// PRAGMA doesn't accept bind parameters.
+	if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, version)); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

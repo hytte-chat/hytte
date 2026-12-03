@@ -28,6 +28,7 @@
             <div class="menu-wrap">
                 <button class="user-chip" data-act="user-menu" aria-haspopup="menu" title="Logged in as {{.Username}}">
                     <span class="avatar avatar-sm" data-avatar="{{.Username}}"></span>
+                    <span class="user-chip-dot" id="user-chip-dot" title="Recovery key not saved" hidden></span>
                     <span class="user-chip-name">{{.Username}}</span>
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="12" height="12"><polyline points="6 9 12 15 18 9"/></svg>
                 </button>
@@ -37,6 +38,7 @@
                     <button role="menuitem" data-act="theme"><span>Theme</span><b id="theme-label"></b></button>
                     <hr>
                     <button role="menuitem" data-act="change-password"><span>Change password</span></button>
+                    <button role="menuitem" data-act="recovery-key" id="recovery-item"><span>Recovery key</span><b class="menu-warn"></b></button>
                     <form method="post" action="/auth/logout" id="logout-form">
                         <input type="hidden" name="csrf" value="{{.CSRFToken}}">
                         <button role="menuitem" type="submit"><span>Log out</span></button>
@@ -71,7 +73,6 @@
                     <span class="conv-topic" id="conv-topic"></span>
                 </div>
                 <div class="conv-actions">
-                    <button class="btn btn-sm btn-ghost e2e-lock" id="conv-lock" data-act="lock" hidden></button>
                     <button class="btn btn-sm btn-ghost" id="conv-members" data-act="members" title="Members"></button>
                     <div class="menu-wrap">
                         <button class="btn btn-sm btn-ghost" data-act="conv-menu" title="More" aria-label="More">
@@ -115,10 +116,10 @@
             <label class="auth-field"><span>Current password</span>
                 <input class="auth-input" type="password" name="old" autocomplete="current-password" required></label>
             <label class="auth-field"><span>New password</span>
-                <input class="auth-input" type="password" name="new" autocomplete="new-password" required minlength="8" maxlength="72"></label>
+                <input class="auth-input" type="password" name="new" autocomplete="new-password" required minlength="10" maxlength="1024"></label>
             <label class="auth-field"><span>Repeat new password</span>
-                <input class="auth-input" type="password" name="new2" autocomplete="new-password" required minlength="8" maxlength="72"></label>
-            <p class="modal-note">Other devices logged into this account will be signed out.</p>
+                <input class="auth-input" type="password" name="new2" autocomplete="new-password" required minlength="10" maxlength="1024"></label>
+            <p class="modal-note">Your password never leaves this browser: it re-encrypts your keys here. Other devices logged into this account will be signed out.</p>
             <div class="modal-actions">
                 <button class="btn" type="button" data-act="close-modal">Cancel</button>
                 <button class="btn btn-accent" type="submit">Change password</button>
@@ -126,24 +127,27 @@
         </form>
     </div>
 
-    <!-- Unlock an encrypted conversation -->
-    <div class="modal-backdrop" id="unlock-modal" hidden>
+    <!-- Unlock this device's keys (after a "public computer" reload, or when they were cleared) -->
+    <div class="modal-backdrop modal-blocking" id="unlock-modal" hidden>
         <form class="modal" id="unlock-form">
-            <h2 class="modal-title"><span class="lock-icon"></span> <span id="unlock-title">Unlock</span></h2>
-            <p class="modal-note">This conversation is end-to-end encrypted. Enter the passphrase you got from its members. It never leaves this browser.</p>
-            <label class="auth-field"><span>Passphrase</span>
-                <input class="auth-input" type="password" name="passphrase" autocomplete="off" required></label>
-            <fieldset class="keep">
-                <legend>Keep the key</legend>
-                <label class="modal-check"><input type="radio" name="keep" value="memory"><span>Only while this page is open</span></label>
-                <label class="modal-check"><input type="radio" name="keep" value="session" checked><span>Until this tab is closed</span></label>
-                <label class="modal-check"><input type="radio" name="keep" value="device"><span>On this device <small>(for notifications and search; anyone using this browser profile can read the conversation)</small></span></label>
-            </fieldset>
+            <h2 class="modal-title">Unlock your messages</h2>
+            <p class="modal-note">Everything in hytte is end-to-end encrypted. Enter your password to unlock your keys in this browser. It never leaves this device.</p>
+            <label class="auth-field"><span>Password</span>
+                <input class="auth-input" type="password" name="password" autocomplete="current-password" required></label>
+            <label class="modal-check"><input type="checkbox" name="public"><span>Public computer: don't keep my keys after I close this tab</span></label>
             <div class="modal-actions">
-                <button class="btn" type="button" data-act="close-modal">Later</button>
+                <button class="btn" type="submit" form="logout-form">Log out</button>
                 <button class="btn btn-accent" type="submit">Unlock</button>
             </div>
         </form>
+    </div>
+
+    <!-- Not a secure origin: WebCrypto is unavailable -->
+    <div class="modal-backdrop modal-blocking" id="insecure-modal" hidden>
+        <div class="modal">
+            <h2 class="modal-title">A secure connection is needed</h2>
+            <p class="modal-text">hytte encrypts everything in your browser, and browsers allow that only on a secure origin. Open hytte via <b>https://</b> or on <b>localhost</b>.</p>
+        </div>
     </div>
 
     <!-- New channel / new direct message (shared form) -->
@@ -161,23 +165,6 @@
                 <span id="create-people-label">Members</span>
                 <input class="auth-input" name="filter" placeholder="Filter people…" autocomplete="off">
                 <div id="create-people"></div>
-            </div>
-            <div class="enc-box">
-                <label class="modal-check"><input type="checkbox" name="e2e"><span><b>End-to-end encrypted</b> with a passphrase you share with the members</span></label>
-                <div class="enc-fields">
-                    <label class="auth-field"><span>Passphrase</span>
-                        <input class="auth-input" type="password" name="pass" autocomplete="new-password" minlength="8"></label>
-                    <label class="auth-field"><span>Repeat passphrase</span>
-                        <input class="auth-input" type="password" name="pass2" autocomplete="new-password" minlength="8"></label>
-                    <label class="auth-field"><span>Keep the key</span>
-                        <select class="auth-input" name="keep">
-                            <option value="session" selected>Until this tab is closed</option>
-                            <option value="device">On this device (notifications, search)</option>
-                            <option value="memory">Only while this page is open</option>
-                        </select></label>
-                    <p class="modal-note">The passphrase can't be changed or recovered later. Share it with the members over another channel.</p>
-                </div>
-                <p class="insecure-note" id="create-insecure">Unencrypted: the server, its admins and a tunnel provider can read everything here. It will be marked red.</p>
             </div>
             <div class="modal-actions">
                 <button class="btn" type="button" data-act="close-modal">Cancel</button>
@@ -203,7 +190,9 @@
     <script src="/static/js/marked.min.js?v={{.V}}"></script>
     <script src="/static/js/purify.min.js?v={{.V}}"></script>
     <script src="/static/js/highlight.min.js?v={{.V}}"></script>
+    <script src="/static/js/argon2.min.js?v={{.V}}"></script>
     <script src="/static/js/e2e.js?v={{.V}}"></script>
+    <script src="/static/js/keystore.js?v={{.V}}"></script>
     <script src="/static/js/app.js?v={{.V}}"></script>
 </body>
 </html>

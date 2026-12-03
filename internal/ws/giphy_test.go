@@ -57,23 +57,7 @@ func TestFetchGiphyRejectsForeignURLs(t *testing.T) {
 	}
 }
 
-func TestParseGiphyCommand(t *testing.T) {
-	cases := map[string]struct {
-		q  string
-		ok bool
-	}{
-		"/giphy cat":           {"cat", true},
-		"  /giphy  funny dog ": {"funny dog", true},
-		"/giphycat":            {"", false},
-		"hello /giphy cat":     {"", false},
-		"ENC:abc":              {"", false},
-	}
-	for in, want := range cases {
-		q, ok := parseGiphyCommand(in)
-		if q != want.q || ok != want.ok {
-			t.Errorf("parseGiphyCommand(%q) = %q, %v", in, q, ok)
-		}
-	}
+func TestGiphyMarkdown(t *testing.T) {
 	if md := giphyMarkdown("a]b[c", "https://media.giphy.com/x.gif"); md != "![giphy: abc](https://media.giphy.com/x.gif)" {
 		t.Errorf("giphyMarkdown = %q", md)
 	}

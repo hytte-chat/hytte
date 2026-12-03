@@ -8,10 +8,6 @@ import (
 	"time"
 )
 
-// TimeFormat is the legacy display format stored with each message. Clients
-// format TS themselves; Time remains for exports and old clients.
-const TimeFormat = "Mon Jan _2 15:04:05 2006"
-
 // MaxPage caps one history request.
 const MaxPage = 100
 
@@ -21,12 +17,13 @@ type Message struct {
 	Channel int64  `json:"channel"`
 	Parent  int    `json:"parent,omitempty"` // thread root, 0 for a root message
 	Author  string `json:"author"`
+	// Content is the "E2:" envelope; only members' browsers can open it.
 	Content string `json:"content"`
-	Time    string `json:"time"`
 	TS      int64  `json:"ts"` // unix milliseconds
 	Edited  bool   `json:"edited"`
-	// Reactions maps an emoji to the usernames who reacted with it.
-	Reactions map[string][]string `json:"reactions,omitempty"`
+	// Reactions maps a reaction tag (a keyed hash of the emoji) to the
+	// encrypted emoji and who reacted with it.
+	Reactions map[string]*Reaction `json:"reactions,omitempty"`
 	// Thread summary, roots only.
 	Replies   int   `json:"replies,omitempty"`
 	LastReply int64 `json:"lastReply,omitempty"` // unix ms
@@ -38,12 +35,19 @@ type Message struct {
 	authorID int64
 }
 
+// Reaction is one emoji on a message. Enc is the emoji encrypted by the
+// first reactor; equal emoji share the tag.
+type Reaction struct {
+	Enc   string   `json:"enc"`
+	Users []string `json:"users"`
+}
+
 // AuthorID is the author's user ID (not sent to clients).
 func (m Message) AuthorID() int64 { return m.authorID }
 
 const messageSelect = `
 	SELECT m.id, m.channel_id, COALESCE(m.parent_id, 0), m.user_id, u.username,
-	       m.content, m.time, m.created_at, m.edited,
+	       m.content, m.created_at, m.edited,
 	       (SELECT COUNT(*) FROM messages r WHERE r.parent_id = m.id),
 	       COALESCE((SELECT MAX(r.created_at) FROM messages r WHERE r.parent_id = m.id), 0)
 	FROM messages m JOIN users u ON u.id = m.user_id`
@@ -51,7 +55,7 @@ const messageSelect = `
 func scanMessage(sc interface{ Scan(...any) error }) (Message, error) {
 	var m Message
 	err := sc.Scan(&m.ID, &m.Channel, &m.Parent, &m.authorID, &m.Author,
-		&m.Content, &m.Time, &m.TS, &m.Edited, &m.Replies, &m.LastReply)
+		&m.Content, &m.TS, &m.Edited, &m.Replies, &m.LastReply)
 	return m, err
 }
 
@@ -73,8 +77,8 @@ func (d *DB) AddMessage(channelID int64, parentID int, userID int64, content str
 		parent = parentID
 	}
 	res, err := d.sql.Exec(
-		`INSERT INTO messages (channel_id, parent_id, user_id, content, time, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
-		channelID, parent, userID, content, now.Format(TimeFormat), now.UnixMilli(),
+		`INSERT INTO messages (channel_id, parent_id, user_id, content, created_at) VALUES (?, ?, ?, ?, ?)`,
+		channelID, parent, userID, content, now.UnixMilli(),
 	)
 	if err != nil {
 		return Message{}, err
@@ -145,9 +149,10 @@ func (d *DB) DeleteMessage(id int, userID int64) (Message, error) {
 	return m, nil
 }
 
-// ToggleReaction adds userID's emoji reaction to a message, or removes it if
-// already present, and returns the updated message.
-func (d *DB) ToggleReaction(id int, emoji string, userID int64) (Message, error) {
+// ToggleReaction adds userID's reaction (tag, encrypted emoji) to a message,
+// or removes it if they already reacted with that tag, and returns the
+// updated message.
+func (d *DB) ToggleReaction(id int, tag, enc string, userID int64) (Message, error) {
 	tx, err := d.sql.Begin()
 	if err != nil {
 		return Message{}, err
@@ -162,16 +167,16 @@ func (d *DB) ToggleReaction(id int, emoji string, userID int64) (Message, error)
 		return Message{}, ErrNotFound
 	}
 	res, err := tx.Exec(
-		`DELETE FROM reactions WHERE message_id = ? AND emoji = ? AND user_id = ?`,
-		id, emoji, userID,
+		`DELETE FROM reactions WHERE message_id = ? AND tag = ? AND user_id = ?`,
+		id, tag, userID,
 	)
 	if err != nil {
 		return Message{}, err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		if _, err := tx.Exec(
-			`INSERT INTO reactions (message_id, emoji, user_id) VALUES (?, ?, ?)`,
-			id, emoji, userID,
+			`INSERT INTO reactions (message_id, tag, enc, user_id) VALUES (?, ?, ?, ?)`,
+			id, tag, enc, userID,
 		); err != nil {
 			return Message{}, err
 		}
@@ -298,9 +303,9 @@ func (d *DB) DownloadMessages(channelID int64) ([]byte, error) {
 }
 
 // reactions loads reactions grouped by message ID, in the order they were added.
-func (d *DB) reactions(where string, args ...any) (map[int]map[string][]string, error) {
+func (d *DB) reactions(where string, args ...any) (map[int]map[string]*Reaction, error) {
 	rows, err := d.sql.Query(`
-		SELECT r.message_id, r.emoji, u.username
+		SELECT r.message_id, r.tag, r.enc, u.username
 		FROM reactions r JOIN users u ON u.id = r.user_id `+where+`
 		ORDER BY r.rowid`, args...)
 	if err != nil {
@@ -308,17 +313,22 @@ func (d *DB) reactions(where string, args ...any) (map[int]map[string][]string, 
 	}
 	defer rows.Close()
 
-	out := map[int]map[string][]string{}
+	out := map[int]map[string]*Reaction{}
 	for rows.Next() {
 		var id int
-		var emoji, user string
-		if err := rows.Scan(&id, &emoji, &user); err != nil {
+		var tag, enc, user string
+		if err := rows.Scan(&id, &tag, &enc, &user); err != nil {
 			return nil, err
 		}
 		if out[id] == nil {
-			out[id] = map[string][]string{}
+			out[id] = map[string]*Reaction{}
 		}
-		out[id][emoji] = append(out[id][emoji], user)
+		r := out[id][tag]
+		if r == nil {
+			r = &Reaction{Enc: enc}
+			out[id][tag] = r
+		}
+		r.Users = append(r.Users, user)
 	}
 	return out, rows.Err()
 }
@@ -329,29 +339,6 @@ func (d *DB) SetFollow(id int, userID int64, on bool) error {
 		INSERT INTO thread_follows (message_id, user_id, following) VALUES (?, ?, ?)
 		ON CONFLICT (message_id, user_id) DO UPDATE SET following = excluded.following`,
 		id, userID, on)
-	return err
-}
-
-// FollowChannel follows thread id for every member of channelID (or every user
-// in a public channel) except excludeUserID.
-func (d *DB) FollowChannel(id int, channelID, excludeUserID int64) error {
-	var kind string
-	if err := d.sql.QueryRow(`SELECT kind FROM channels WHERE id = ?`, channelID).Scan(&kind); err != nil {
-		return err
-	}
-	if kind == KindChannel {
-		_, err := d.sql.Exec(`
-			INSERT INTO thread_follows (message_id, user_id, following)
-			SELECT ?, id, 1 FROM users WHERE id != ?
-			ON CONFLICT (message_id, user_id) DO UPDATE SET following = 1`,
-			id, excludeUserID)
-		return err
-	}
-	_, err := d.sql.Exec(`
-		INSERT INTO thread_follows (message_id, user_id, following)
-		SELECT ?, user_id, 1 FROM channel_members WHERE channel_id = ? AND user_id != ?
-		ON CONFLICT (message_id, user_id) DO UPDATE SET following = 1`,
-		id, channelID, excludeUserID)
 	return err
 }
 

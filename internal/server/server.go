@@ -36,24 +36,13 @@ type PageData struct {
 	Username          string
 	ChatUpload        bool
 	PersistChatImages bool
-	E2E               bool
 	Giphy             bool
 	V                 string // static asset version for cache busting
 	MaxUpload         int64
 }
 
-func isImageFilename(name string) bool {
-	switch strings.ToLower(filepath.Ext(name)) {
-	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".avif":
-		return true
-	default:
-		return false
-	}
-}
-
-// legacyUploadRE matches files uploaded before uploads moved into their own
-// subdirectory ("<unixnano>-<name>" directly in the data dir).
-var legacyUploadRE = regexp.MustCompile(`^\d{16,}-`)
+// uploadNameRE matches stored upload names (db.RandomToken).
+var uploadNameRE = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
 func mustTemplate(name, path string) *template.Template {
 	data, err := fs.ReadFile(staticFS, path)
@@ -67,16 +56,20 @@ func mustTemplate(name, path string) *template.Template {
 	return t
 }
 
-func createUser(database *db.DB, username string) error {
-	password, err := db.RandomPassword()
+// createUser adds an account without a password and prints its setup link:
+// the user sets the password in the browser, which creates their keys.
+func createUser(cfg Config, database *db.DB, username string) error {
+	u, token, err := database.CreatePendingUser(username)
 	if err != nil {
 		return err
 	}
-	u, err := database.CreateUser(username, password)
-	if err != nil {
-		return err
+	scheme := "http"
+	if cfg.TLS {
+		scheme = "https"
 	}
-	fmt.Printf("Created user %q\nInitial password: %s\n(Change it after the first login via the key icon in the top bar.)\n", u.Username, password)
+	fmt.Printf("Created user %q. Send them this setup link (valid for %s, works once):\n\n  %s://%s/auth/setup#%s\n\n"+
+		"Replace the host with the address people use (e.g. the tunnel URL).\n",
+		u.Username, db.SetupTTL, scheme, displayAddr(cfg.Bind, cfg.Port), token)
 	return nil
 }
 
@@ -88,7 +81,6 @@ type Config struct {
 	DBPath           string // default <DataDir>/hytte.db
 	OpenRegistration bool
 	PersistImages    bool
-	E2E              bool
 	GiphyKey         string
 	MaxUpload        int64
 	Tunnel           bool
@@ -111,23 +103,37 @@ func (c *Config) dbPath() string {
 	return filepath.Join(c.DataDir, "hytte.db")
 }
 
-// CreateUser adds an account with a random initial password and prints it.
+// CreateUser adds an account without a password and prints its setup link.
 func CreateUser(cfg Config, username string) error {
 	database, err := openDB(cfg)
 	if err != nil {
 		return err
 	}
 	defer database.Close()
-	return createUser(database, username)
+	return createUser(cfg, database, username)
 }
 
+// openDB opens the database. One from before E2E v2 (plaintext or
+// passphrase channels) can't be converted: db.Open sets it aside, and the
+// uploads next to it (stored unencrypted back then) go with it.
 func openDB(cfg Config) (*db.DB, error) {
 	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
 		return nil, fmt.Errorf("creating data directory: %w", err)
 	}
-	database, err := db.Open(cfg.dbPath())
+	database, replaced, err := db.OpenReport(cfg.dbPath())
 	if err != nil {
 		return nil, fmt.Errorf("opening database: %w", err)
+	}
+	if replaced {
+		uploads := filepath.Join(cfg.DataDir, "uploads")
+		if _, err := os.Stat(uploads); err == nil {
+			if err := os.Rename(uploads, uploads+db.LegacySuffix); err != nil {
+				log.Printf("Moving old uploads aside: %v", err)
+			}
+		}
+		log.Printf("This database was made by an older hytte without always-on end-to-end encryption. "+
+			"It was moved to %s (and old uploads to uploads%s); hytte starts with a fresh one: everyone registers again.",
+			cfg.dbPath()+db.LegacySuffix, db.LegacySuffix)
 	}
 	return database, nil
 }
@@ -144,10 +150,10 @@ func Run(cfg Config) error {
 		return err
 	}
 	defer database.Close()
-
-	// A fresh #general follows the server's E2E default.
-	if err := database.EnsureGeneral(cfg.E2E); err != nil {
-		return fmt.Errorf("preparing #general: %w", err)
+	if !cfg.OpenRegistration {
+		if users, err := database.Users(); err == nil && len(users) == 0 {
+			log.Printf("No accounts yet and sign-up is off: create the first one with `hytte -u NAME` (same -d/--db), or start with -r")
+		}
 	}
 
 	ch := chat.New(database)
@@ -171,6 +177,7 @@ func Run(cfg Config) error {
 		openRegistration: cfg.OpenRegistration,
 		secureCookies:    cfg.TLS,
 		disconnectUser:   hub.DisconnectUser,
+		userChanged:      hub.UserChanged,
 	}
 
 	// Current public tunnel hostname (free tunnel domains rotate).
@@ -183,23 +190,29 @@ func Run(cfg Config) error {
 
 	mux := http.NewServeMux()
 
-	// Auth
+	// Auth (JSON; the browser derives keys from the password, see e2e.js)
 	mux.HandleFunc("GET /auth/login", auth.loginPage)
+	mux.HandleFunc("GET /auth/setup", auth.setupPage)
+	mux.HandleFunc("POST /auth/prelogin", auth.prelogin)
 	mux.HandleFunc("POST /auth/login", auth.login)
 	if cfg.OpenRegistration {
 		mux.HandleFunc("POST /auth/register", auth.register)
 	}
+	mux.HandleFunc("POST /auth/setup/info", auth.setupInfo)
+	mux.HandleFunc("POST /auth/setup", auth.setup)
+	mux.HandleFunc("POST /auth/keys", auth.keys)
+	mux.HandleFunc("POST /auth/recovery", auth.setRecovery)
 	mux.HandleFunc("POST /auth/logout", auth.logout)
 	mux.HandleFunc("POST /auth/change-password", auth.changePassword)
 
 	// WebSocket
 	mux.HandleFunc("GET /ws", auth.requireAuth(func(w http.ResponseWriter, r *http.Request) {
 		s, _ := sessionFrom(r)
-		ws.ServeWS(hub, w, r, s.ID, s.Username, cfg.E2E)
+		ws.ServeWS(hub, w, r, s.ID, s.Username)
 	}, false))
 
-	// Chat download: one channel, access-checked. E2E channels export
-	// ciphertext; the browser offers a decrypted export of its own.
+	// Chat download: one channel, access-checked, as stored (ciphertext).
+	// The browser decrypts it into its "Export" file.
 	mux.HandleFunc("GET /chat/download", auth.requireAuth(func(w http.ResponseWriter, r *http.Request) {
 		s, _ := sessionFrom(r)
 		id, _ := strconv.ParseInt(r.URL.Query().Get("channel"), 10, 64)
@@ -253,20 +266,14 @@ func Run(cfg Config) error {
 				continue
 			}
 
-			slice := strings.Split(part.FileName(), "/")
-			clean := filepath.Base(slice[len(slice)-1])
-			if clean == "" || clean == "." || clean == ".." {
-				http.Error(w, "invalid filename", http.StatusBadRequest)
-				return
-			}
-			// A random prefix makes upload URLs unguessable: files posted in
-			// private channels and DMs are only found through the message.
-			prefix, err := db.RandomToken()
+			// Uploads are encrypted in the browser; the real name, type and
+			// key travel inside the encrypted message. A random name keeps
+			// the URL unguessable on top.
+			stored, err := db.RandomToken()
 			if err != nil {
 				http.Error(w, "internal error", http.StatusInternalServerError)
 				return
 			}
-			stored := prefix + "-" + clean
 			finalPath := filepath.Join(uploadDir, stored)
 
 			dst, err := os.Create(finalPath)
@@ -287,35 +294,28 @@ func Run(cfg Config) error {
 			}
 			dst.Close()
 
-			link := "/uploads/" + url.PathEscape(stored)
 			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(map[string]any{
-				"url":     link,
-				"name":    clean,
-				"isImage": isImageFilename(clean),
-			})
+			json.NewEncoder(w).Encode(map[string]any{"url": "/uploads/" + url.PathEscape(stored)})
 			return
 		}
 
 		http.Error(w, "no file supplied", http.StatusBadRequest)
 	}, false))
 
-	// Serve individual uploaded files. No directory listing — only files that
-	// were uploaded through chat are accessible by their exact name. Uploads
-	// live in their own subdirectory so the database next to them can never
-	// be served.
+	// Serve individual uploaded (encrypted) files. No directory listing:
+	// only files uploaded through chat are reachable, by their exact random
+	// name. Uploads live in their own subdirectory so the database next to
+	// them can never be served.
 	mux.HandleFunc("GET /uploads/{file}", auth.requireAuth(func(w http.ResponseWriter, r *http.Request) {
 		name := r.PathValue("file")
-		if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
+		if !uploadNameRE.MatchString(name) {
 			http.NotFound(w, r)
 			return
 		}
-		path := filepath.Join(uploadDir, name)
-		if _, err := os.Stat(path); err != nil && legacyUploadRE.MatchString(name) {
-			path = filepath.Join(cfg.DataDir, name)
-		}
+		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		http.ServeFile(w, r, path)
+		w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+		http.ServeFile(w, r, filepath.Join(uploadDir, name))
 	}, false))
 
 	// Serve embedded static files (public: the login page needs the CSS)
@@ -329,7 +329,6 @@ func Run(cfg Config) error {
 			Username:          s.Username,
 			ChatUpload:        true,
 			PersistChatImages: cfg.PersistImages,
-			E2E:               cfg.E2E,
 			Giphy:             cfg.GiphyKey != "",
 			V:                 static.version,
 			MaxUpload:         cfg.MaxUpload,

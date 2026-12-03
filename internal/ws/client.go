@@ -7,8 +7,6 @@ import (
 	"log"
 	"net/http"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/coder/websocket"
 	"hyttechat.com/hytte/internal/chat"
@@ -17,27 +15,8 @@ import (
 
 const wsReadLimit = 16 << 20 // 16 MiB
 
-const maxReactionEmojiLen = 32
-
 // typingEvery throttles typing events per client.
 const typingEvery = 2 * time.Second
-
-func validReactionEmoji(s string) bool {
-	if s == "" || len(s) > maxReactionEmojiLen || !utf8.ValidString(s) {
-		return false
-	}
-	for _, r := range s {
-		switch {
-		case r < 0x80:
-			if !(r >= '0' && r <= '9') && r != '#' && r != '*' {
-				return false
-			}
-		case unicode.IsControl(r):
-			return false
-		}
-	}
-	return true
-}
 
 // Packet defines a packet struct
 type Packet struct {
@@ -61,8 +40,6 @@ type Client struct {
 	// cookie at upgrade time. Client-sent author fields are never trusted.
 	UserID   int64
 	Username string
-	// E2EDefault tells the browser to propose encryption for new channels.
-	E2EDefault bool
 
 	// active is false while the user is idle (owned by the hub loop).
 	active     bool
@@ -100,10 +77,11 @@ func (c *Client) readPump() {
 func (c *Client) fail(what string, err error) {
 	var msg string
 	switch {
-	case errors.Is(err, chat.ErrForbidden), errors.Is(err, chat.ErrNeedsEncryption),
+	case errors.Is(err, chat.ErrForbidden), errors.Is(err, chat.ErrNotEncrypted),
+		errors.Is(err, chat.ErrKeyChanged), errors.Is(err, chat.ErrBadReaction),
 		errors.Is(err, chat.ErrNotPrivate), errors.Is(err, chat.ErrCantLeave),
 		errors.Is(err, db.ErrInvalidChannelName), errors.Is(err, db.ErrChannelExists),
-		errors.Is(err, db.ErrGroupSize), errors.Is(err, db.ErrBadE2E):
+		errors.Is(err, db.ErrGroupSize), errors.Is(err, db.ErrBadKeys):
 		msg = err.Error()
 	case errors.Is(err, db.ErrNotFound):
 		msg = what + ": not found"
@@ -112,6 +90,18 @@ func (c *Client) fail(what string, err error) {
 		msg = what + " failed"
 	}
 	c.sendError(msg)
+}
+
+// failKeyed is fail for actions that depend on the channel key: when the key
+// changed meanwhile, the sender gets the channel's current state so the
+// browser can catch up and retry.
+func (c *Client) failKeyed(what string, channelID int64, err error) {
+	if errors.Is(err, chat.ErrKeyChanged) && channelID != 0 {
+		if cha, err2 := c.hub.chat.Channel(channelID, c.UserID); err2 == nil {
+			c.sendDirect(channelEvent(cha))
+		}
+	}
+	c.fail(what, err)
 }
 
 func (c *Client) dispatchReadPump(packet Packet) {
@@ -134,16 +124,9 @@ func (c *Client) dispatchReadPump(packet Packet) {
 		if !decode(&in) || in.Content == "" {
 			return
 		}
-		if query, ok := parseGiphyCommand(in.Content); ok {
-			gif, err := c.giphy(query)
-			if err != nil {
-				return
-			}
-			in.Content = giphyMarkdown(query, gif)
-		}
 		m, root, cha, err := ch.Post(c.UserID, in.Channel, in.Parent, in.Content)
 		if err != nil {
-			c.fail("Sending", err)
+			c.failKeyed("Sending", in.Channel, err)
 			return
 		}
 		c.hub.send(event("chatMessage", m), audience(cha))
@@ -161,24 +144,21 @@ func (c *Client) dispatchReadPump(packet Packet) {
 		}
 		m, cha, err := ch.Edit(c.UserID, in.ID, in.Content)
 		if err != nil {
-			c.fail("Editing", err)
+			c.failKeyed("Editing", 0, err)
 			return
 		}
 		c.hub.send(event("chatEdit", m), audience(cha))
 
 	case "react":
 		var in struct {
-			ID    int    `json:"id"`
-			Emoji string `json:"emoji"`
+			ID  int    `json:"id"`
+			Tag string `json:"tag"`
+			Enc string `json:"enc"`
 		}
 		if !decode(&in) {
 			return
 		}
-		if !validReactionEmoji(in.Emoji) {
-			log.Printf("Ignoring reaction with invalid emoji (len %d)", len(in.Emoji))
-			return
-		}
-		m, cha, err := ch.React(c.UserID, in.ID, in.Emoji)
+		m, cha, err := ch.React(c.UserID, in.ID, in.Tag, in.Enc)
 		if err != nil {
 			c.fail("Reacting", err)
 			return
@@ -304,9 +284,6 @@ func (c *Client) dispatchReadPump(packet Packet) {
 			Name    string   `json:"name"`
 			Private bool     `json:"private"`
 			Topic   string   `json:"topic"`
-			E2E     bool     `json:"e2e"`
-			Salt    string   `json:"salt"`
-			Check   string   `json:"check"`
 			Members []string `json:"members"`
 		}
 		if !decode(&in) {
@@ -317,32 +294,31 @@ func (c *Client) dispatchReadPump(packet Packet) {
 			kind = db.KindPrivate
 		}
 		cha, err := ch.CreateChannel(c.UserID, db.NewChannel{
-			Name: in.Name, Kind: kind, Topic: in.Topic, E2E: in.E2E, Salt: in.Salt, Check: in.Check,
+			Name: in.Name, Kind: kind, Topic: in.Topic,
 		}, in.Members)
 		if err != nil {
 			c.fail("Creating the channel", err)
 			return
 		}
 		c.hub.send(channelEvent(cha), audience(cha))
+		c.hub.KeysChanged(cha)
 		c.sendDirect(openEvent(cha.ID))
 
 	case "openDM":
 		var in struct {
 			Users []string `json:"users"`
-			E2E   bool     `json:"e2e"`
-			Salt  string   `json:"salt"`
-			Check string   `json:"check"`
 		}
 		if !decode(&in) {
 			return
 		}
-		cha, created, err := ch.OpenDM(c.UserID, in.Users, in.E2E, in.Salt, in.Check)
+		cha, created, err := ch.OpenDM(c.UserID, in.Users)
 		if err != nil {
 			c.fail("Opening the conversation", err)
 			return
 		}
 		if created {
 			c.hub.send(channelEvent(cha), audience(cha))
+			c.hub.KeysChanged(cha)
 		}
 		c.sendDirect(openEvent(cha.ID))
 
@@ -360,6 +336,7 @@ func (c *Client) dispatchReadPump(packet Packet) {
 			return
 		}
 		c.hub.send(channelEvent(cha), audience(cha))
+		c.hub.KeysChanged(cha)
 
 	case "leave":
 		var id int64
@@ -376,7 +353,9 @@ func (c *Client) dispatchReadPump(packet Packet) {
 			ID   int64  `json:"id"`
 		}{"channelRemoved", id}, map[int64]bool{c.UserID: true})
 		if len(after.MemberIDs()) > 0 {
+			// after.Rotate is set: the next member online makes a new key.
 			c.hub.send(channelEvent(after), audience(after))
+			c.hub.KeysChanged(after)
 		}
 
 	case "setTopic":
@@ -394,22 +373,42 @@ func (c *Client) dispatchReadPump(packet Packet) {
 		}
 		c.hub.send(channelEvent(cha), audience(cha))
 
-	case "setChannelCheck":
+	case "rotateKey":
+		// A new key epoch: the first key of a channel, or a new one after a
+		// member left. Only the first rotation from an epoch wins.
 		var in struct {
-			Channel int64  `json:"channel"`
-			Check   string `json:"check"`
+			Channel int64           `json:"channel"`
+			From    int             `json:"from"`
+			Keys    []db.WrappedKey `json:"keys"`
 		}
 		if !decode(&in) {
 			return
 		}
-		cha, err := ch.SetCheck(c.UserID, in.Channel, in.Check)
+		cha, err := ch.Rotate(c.UserID, in.Channel, in.From, in.Keys)
 		if err != nil {
-			if !errors.Is(err, db.ErrNotFound) { // someone else was first: harmless
-				c.fail("Saving the channel key check", err)
-			}
+			c.failKeyed("Changing the conversation key", in.Channel, err)
 			return
 		}
 		c.hub.send(channelEvent(cha), audience(cha))
+		c.hub.KeysChanged(cha)
+
+	case "shareKeys":
+		// Channel keys this member wrapped for others who asked for them.
+		var in struct {
+			Channel int64           `json:"channel"`
+			Keys    []db.WrappedKey `json:"keys"`
+		}
+		if !decode(&in) {
+			return
+		}
+		cha, added, err := ch.ShareKeys(c.UserID, in.Channel, in.Keys)
+		if err != nil {
+			c.fail("Sharing keys", err)
+			return
+		}
+		if len(added) > 0 {
+			c.hub.KeysChanged(cha)
+		}
 
 	case "giphySearch":
 		// Used in E2E channels: the client resolves the GIF URL first, then
@@ -517,46 +516,49 @@ func (c *Client) writePump() {
 }
 
 // hello is the first event on every connection: who you are, the
-// conversations you can see (with unread counts) and who is online.
+// conversations you can see (with unread counts), everyone's public keys and
+// presence, the channel keys wrapped for you, and key requests you can fulfil.
 func (c *Client) hello() ([]byte, error) {
-	channels, err := c.hub.chat.Channels(c.UserID)
+	ch := c.hub.chat
+	channels, err := ch.Channels(c.UserID)
 	if err != nil {
 		return nil, err
 	}
-	names, err := c.hub.chat.Usernames()
+	users, err := c.hub.users(c.Username)
 	if err != nil {
 		return nil, err
 	}
-	presence := c.hub.Presence()
-	presence[c.Username] = StatusActive // registered right after this
-	type user struct {
-		Name   string `json:"name"`
-		Status string `json:"status"`
+	keys, err := ch.Keys(c.UserID, 0)
+	if err != nil {
+		return nil, err
 	}
-	users := make([]user, len(names))
-	for i, n := range names {
-		st := presence[n]
-		if st == "" {
-			st = StatusOffline
-		}
-		users[i] = user{n, st}
+	requests, err := ch.KeyRequests(c.UserID)
+	if err != nil {
+		return nil, err
+	}
+	account, err := ch.Account(c.UserID)
+	if err != nil {
+		return nil, err
 	}
 	if channels == nil {
 		channels = []chat.Channel{}
 	}
 	return json.Marshal(struct {
-		Type       string         `json:"type"`
-		Me         string         `json:"me"`
-		E2EDefault bool           `json:"e2eDefault"`
-		PageSize   int            `json:"pageSize"`
-		MaxGroup   int            `json:"maxGroup"`
-		Channels   []chat.Channel `json:"channels"`
-		Users      []user         `json:"users"`
-	}{"hello", c.Username, c.E2EDefault, 50, db.MaxGroup, channels, users})
+		Type     string          `json:"type"`
+		Me       string          `json:"me"`
+		MeKey    int64           `json:"meKey"`
+		Recovery bool            `json:"hasRecovery"`
+		PageSize int             `json:"pageSize"`
+		MaxGroup int             `json:"maxGroup"`
+		Channels []chat.Channel  `json:"channels"`
+		Users    []userState     `json:"users"`
+		Keys     []db.WrappedKey `json:"keys"`
+		Requests []db.KeyRequest `json:"requests"`
+	}{"hello", c.Username, account.KeyID, account.HasRecovery, 50, db.MaxGroup, channels, users, keys, requests})
 }
 
 // ServeWS will handle the socket connections for an authenticated user.
-func ServeWS(hub *Hub, w http.ResponseWriter, r *http.Request, userID int64, username string, e2eDefault bool) bool {
+func ServeWS(hub *Hub, w http.ResponseWriter, r *http.Request, userID int64, username string) bool {
 	// Default AcceptOptions enforce a same-origin check. Since the connection
 	// is authenticated by cookie, allowing any origin would let other sites
 	// open a socket as the logged-in user.
@@ -568,13 +570,12 @@ func ServeWS(hub *Hub, w http.ResponseWriter, r *http.Request, userID int64, use
 	conn.SetReadLimit(wsReadLimit)
 
 	client := &Client{
-		hub:        hub,
-		conn:       conn,
-		send:       make(chan []byte, 1024),
-		UserID:     userID,
-		Username:   username,
-		E2EDefault: e2eDefault,
-		active:     true,
+		hub:      hub,
+		conn:     conn,
+		send:     make(chan []byte, 1024),
+		UserID:   userID,
+		Username: username,
+		active:   true,
 	}
 	// hello goes into the buffer before the client is registered, so it is
 	// always the first event the browser sees.

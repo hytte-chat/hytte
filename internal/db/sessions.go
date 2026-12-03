@@ -100,8 +100,3 @@ func (d *DB) DeleteOtherSessions(userID int64, keepToken string) error {
 func RandomToken() (string, error) {
 	return randomHex(16)
 }
-
-// RandomPassword returns a random password suitable for an initial login.
-func RandomPassword() (string, error) {
-	return randomHex(10)
-}

@@ -271,17 +271,24 @@ function openLightbox(src) {
 
 var S = {
   me: metaContent("chat-username"),
-  e2eDefault: false,
   pageSize: 50,
   maxGroup: 9,
   channels: new Map(), // id -> channel (server fields + pane, loaded, more, loading, mentions)
   users: new Map(),    // username -> "active" | "away" | "offline"
   current: null,       // open channel id
   thread: null,        // { channel, root, more, loading, followers }
-  prompted: new Set(), // channels whose unlock dialog was shown this page
-  pendingKey: null,    // key for a conversation being created
   typing: new Map(),   // "channel:parent" -> Map(user -> expiry)
   helloSeen: false,
+  // Encryption (see e2e.js): this device's unlocked identity, everyone's
+  // public identity keys, the channel keys wrapped for us, open key requests.
+  ident: null,         // { keyId, dh, sign } non-extractable CryptoKeys
+  userKeys: new Map(), // username -> [{ id, dh, sign }], oldest first
+  keyOwner: new Map(), // identity key id -> { name, dh, sign }
+  wrapped: new Map(),  // channel id -> Map(epoch -> wrapped key row)
+  keyCache: new Map(), // "channel:epoch" -> Promise<channel key | null>
+  requests: [],        // [{ channel, key }] we could fulfil
+  pins: {},            // username -> { keys: [ids], verified: id, changed: id }
+  hasRecovery: true,
 };
 
 var BROADCAST = ["channel", "all", "here"];
@@ -365,11 +372,21 @@ var HANDLERS = {
   typing: onTyping,
   chatError: onChatError,
   giphyResult: onGiphyResult,
+  channelKeys: onChannelKeys,
+  keyRequests: onKeyRequests,
+  user: onUser,
 };
 
 function onHello(h) {
   S.me = h.me;
-  S.e2eDefault = !!h.e2eDefault;
+  if (!S.ident || h.meKey !== S.ident.keyId) {
+    // This account got new keys elsewhere (a reset): the ones on this
+    // device are outdated. Unlock again, then reconnect.
+    S.ident = null;
+    Keystore.forget(S.me).then(unlockIdentity).then(function () { if (ws) ws.close(); });
+    return;
+  }
+  S.hasRecovery = !!h.hasRecovery;
   S.pageSize = h.pageSize || 50;
   S.maxGroup = h.maxGroup || 9;
   // A (re)connect starts from a clean slate: anything may have happened
@@ -379,6 +396,11 @@ function onHello(h) {
   (h.channels || []).forEach(function (c) { S.channels.set(c.id, fresh(c)); });
   S.users = new Map();
   (h.users || []).forEach(function (u) { S.users.set(u.name, u.status); });
+  rebuildKeyIndex(h.users || []);
+  S.wrapped = new Map();
+  S.keyCache = new Map();
+  addWrapped(h.keys || []);
+  S.requests = h.requests || [];
   S.helloSeen = true;
   sendPresence(true);
   renderSidebar();
@@ -387,6 +409,10 @@ function onHello(h) {
   if (S.thread) S.thread.loaded = false;
   route(cur);
   updateTitle();
+  updateRecoveryHint();
+  checkPins();
+  scheduleFulfil();
+  S.channels.forEach(autoKeys);
 }
 
 function fresh(c) {
@@ -441,10 +467,10 @@ function route(fallbackId) {
 
 var LOCK_SVG =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0110 0v4"/></svg>';
-var UNLOCK_SVG =
-  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 019.9-1"/></svg>';
-var OPEN_SVG =
+var WARN_SVG =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><path d="M12 9v4"/><path d="M12 17h.01"/><path d="M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z"/></svg>';
+var CHECK_SVG =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" width="14" height="14"><polyline points="20 6 9 17 4 12"/></svg>';
 
 function sortedChannels(filter) {
   var out = [];
@@ -458,7 +484,6 @@ function sideItem(ch) {
   a.className = "side-item";
   a.classList.toggle("active", ch.id === S.current);
   a.classList.toggle("unread", (ch.unread || 0) > 0 || (ch.threadUnread || 0) > 0);
-  a.classList.toggle("insecure", !ch.e2e && S.e2eDefault);
   var icon;
   if (ch.kind === "dm") {
     var other = (ch.members || []).filter(function (m) { return m !== S.me; })[0] || S.me;
@@ -476,9 +501,8 @@ function sideItem(ch) {
   if (!isDM(ch) && (ch.threadUnread || 0) > 0) {
     badge += '<span class="badge badge-thread" title="Unread replies in followed threads">' + Math.min(ch.threadUnread, 99) + "</span>";
   }
-  var sec = ch.e2e
-    ? '<span class="side-e2e" title="End-to-end encrypted">' + LOCK_SVG + "</span>"
-    : S.e2eDefault ? '<span class="side-insecure" title="Not end-to-end encrypted">' + OPEN_SVG + "</span>" : "";
+  var sec = ch.kind === "dm" && keyChanged(dmPeer(ch))
+    ? '<span class="side-warn" title="Security key changed">' + WARN_SVG + "</span>" : "";
   a.innerHTML = icon + '<span class="side-name">' + esc(channelName(ch)) + "</span>" + sec + badge;
   return a;
 }
@@ -562,7 +586,6 @@ function openChannel(ch) {
   }
   renderHeader();
   if (!ch.loaded && !ch.loading) loadHistory(ch, false);
-  ensureKey(ch);
   markSeen(ch);
   renderSidebar();
   renderTyping();
@@ -575,38 +598,34 @@ function renderHeader() {
   $("conv-title").textContent = channelLabel(ch);
   $("conv-topic").textContent = ch.topic || "";
   var badge = $("conv-badge");
-  var conv = $("conv");
-  conv.classList.toggle("insecure", !ch.e2e && S.e2eDefault);
-  if (ch.e2e) {
-    var open = E2E.hasKey(ch.id);
-    badge.hidden = false;
-    badge.className = "conv-badge " + (open ? "secure" : "locked");
-    badge.innerHTML = (open ? UNLOCK_SVG : LOCK_SVG) + (open ? " encrypted" : " locked");
-    badge.title = open
-      ? "End-to-end encrypted. The key is kept " + keepLabel(E2E.modeOf(ch.id)) + "."
-      : "End-to-end encrypted. Unlock with the passphrase to read.";
-  } else if (S.e2eDefault) {
-    badge.hidden = false;
+  var peer = dmPeer(ch);
+  badge.hidden = false;
+  delete badge.dataset.act;
+  if (ch.epoch > 0 && !hasWrapped(ch.id, ch.epoch)) {
+    badge.className = "conv-badge locked";
+    badge.innerHTML = LOCK_SVG + " waiting for keys";
+    badge.title = "A member who is online shares this conversation's key with you automatically.";
+  } else if (peer && keyChanged(peer)) {
     badge.className = "conv-badge insecure";
-    badge.innerHTML = OPEN_SVG + " unencrypted";
-    badge.title = "Not end-to-end encrypted: the server, its admins and a tunnel provider can read it.";
+    badge.innerHTML = WARN_SVG + " security key changed";
+    badge.title = peer + "'s security key changed. Compare safety numbers to be sure it's really them.";
+    badge.dataset.act = "verify-dm";
+  } else if (peer && isVerified(peer)) {
+    badge.className = "conv-badge secure";
+    badge.innerHTML = CHECK_SVG + " verified";
+    badge.title = "You compared safety numbers with " + peer + ".";
+    badge.dataset.act = "verify-dm";
   } else {
     badge.hidden = true;
-  }
-  var lock = $("conv-lock");
-  lock.hidden = !ch.e2e;
-  if (ch.e2e) {
-    var has = E2E.hasKey(ch.id);
-    lock.innerHTML = has ? UNLOCK_SVG : LOCK_SVG;
-    lock.classList.toggle("unlocked", has);
-    lock.title = has ? "Forget the key" : "Unlock with the passphrase";
   }
   var mem = $("conv-members");
   mem.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><path d="M17 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 00-3-3.87"/><path d="M16 3.13a4 4 0 010 7.75"/></svg> ' + memberCount(ch);
 }
 
-function keepLabel(mode) {
-  return mode === "device" ? "on this device" : mode === "session" ? "until this tab closes" : "while this page is open";
+// dmPeer is the other person of a 1:1 DM, null otherwise.
+function dmPeer(ch) {
+  if (!ch || ch.kind !== "dm") return null;
+  return (ch.members || []).filter(function (m) { return m !== S.me; })[0] || null;
 }
 
 // ── History ─────────────────────────────────────────────────────────────────
@@ -650,9 +669,6 @@ function onHistory(h) {
     var settle = function () { pane.scrollTop = pane.scrollHeight; };
     settle();
     Promise.all(cards.map(function (c) { return c._rendered; })).then(settle);
-    // Ask for the passphrase now that the history is here: a channel
-    // without a check value is verified against these messages.
-    if (ch.e2e && !E2E.hasKey(ch.id) && S.current === ch.id) ensureKey(ch);
     return;
   }
   h.messages.forEach(function (m) {
@@ -732,12 +748,13 @@ function buildMessage(msg, ch, ctx) {
   var time = msg.ts ? fmtTime(msg.ts) : esc(msg.time || "");
   var full = msg.ts ? fmtFull(msg.ts) : msg.time || "";
   card.innerHTML =
-    '<div class="msg-gutter">' + avatarHTML(msg.author) +
+    '<div class="msg-gutter"><button type="button" class="user-link" data-act="user-card" data-user="' + esc(msg.author) + '" title="' + esc(msg.author) + '">' + avatarHTML(msg.author) + "</button>" +
     '<span class="msg-hover-time" title="' + esc(full) + '">' + time + "</span></div>" +
     '<div class="msg-main">' +
-    '<div class="msg-head"><span class="msg-author">' + esc(msg.author) + "</span>" +
+    '<div class="msg-head"><button type="button" class="msg-author user-link" data-act="user-card" data-user="' + esc(msg.author) + '">' + esc(msg.author) + "</button>" +
     '<span class="msg-ts" title="' + esc(full) + '">' + time + "</span>" +
-    '<span class="msg-edited"' + (msg.edited ? "" : " hidden") + ">(edited)</span></div>" +
+    '<span class="msg-edited"' + (msg.edited ? "" : " hidden") + ">(edited)</span>" +
+    '<span class="msg-warn" hidden title="The signature doesn\'t match the sender: this message may not be from ' + esc(msg.author) + '">' + WARN_SVG + " unverified</span></div>" +
     '<div class="msg-body"></div>' +
     '<div class="msg-reactions"></div>' +
     '<button type="button" class="msg-thread" data-act="open-thread" hidden></button>' +
@@ -754,7 +771,7 @@ function buildMessage(msg, ch, ctx) {
   card._msg = msg;
   paintAvatars(card);
   var body = card.querySelector(".msg-body");
-  body.dataset.raw = msg.content;
+  body._msg = msg;
   card._rendered = renderBody(body, ch).then(function (plain) {
     card.classList.toggle("mentioned", plain !== null && !isOwn(msg.author) && mentionsMe(plain));
     return plain;
@@ -786,14 +803,28 @@ function renderThreadLink(card, msg) {
     (followers.indexOf(S.me) >= 0 ? '<span class="msg-thread-following">following</span>' : "");
 }
 
-// plaintextOf resolves a stored body to readable text: E2E bodies are
-// decrypted with the channel key; null when there's no (right) key.
-function plaintextOf(raw, ch) {
-  raw = raw || "";
-  if (!E2E.isEncrypted(raw)) return Promise.resolve(raw);
-  var key = E2E.getKey(ch.id);
-  if (!key) return Promise.resolve(null);
-  return E2E.decrypt(key, raw);
+// openMessage decrypts a message: { text, att, verified } or { error:
+// "nokey" (the key hasn't reached this device) | "bad" (can't be opened) }.
+function openMessage(msg, ch) {
+  var env = E2E.parseEnvelope(msg.content);
+  if (!env) return Promise.resolve({ error: "bad" });
+  return keyFor(ch.id, env.e).then(function (key) {
+    if (!key) return { error: "nokey" };
+    // The signature counts only if the signing key belongs to the author
+    // the server names.
+    var owner = S.keyOwner.get(env.k);
+    var signPub = owner && owner.name === msg.author ? owner.sign : null;
+    return E2E.decryptMessage({ content: msg.content, key: key, channel: ch.id, parent: msg.parent || 0, signPub: signPub })
+      .then(function (r) {
+        var p = r.payload || {};
+        return { text: typeof p.t === "string" ? p.t : "", att: Array.isArray(p.a) ? p.a : [], verified: r.verified };
+      }, function () { return { error: "bad" }; });
+  });
+}
+
+// plaintextOf is a message's text, null if it can't be read (yet).
+function plaintextOf(msg, ch) {
+  return openMessage(msg, ch).then(function (r) { return r.error ? null : r.text; });
 }
 
 function renderLocked(bodyEl, text) {
@@ -805,20 +836,28 @@ function renderLocked(bodyEl, text) {
 }
 
 function renderBody(bodyEl, ch) {
-  var raw = bodyEl.dataset.raw || "";
+  var msg = bodyEl._msg || {};
   var seq = (bodyEl._renderSeq || 0) + 1;
   bodyEl._renderSeq = seq;
-  return plaintextOf(raw, ch).then(function (plain) {
+  return openMessage(msg, ch).then(function (r) {
+    var plain = r.error ? null : r.text;
     if (bodyEl._renderSeq !== seq) return plain; // superseded by a newer render
-    if (plain === null) {
+    var card = bodyEl.closest(".msg");
+    var warn = card && card.querySelector(".msg-warn");
+    if (r.error) {
       delete bodyEl.dataset.plain;
-      renderLocked(bodyEl, E2E.hasKey(ch.id)
-        ? "🔒 [encrypted — wrong key?]"
-        : "🔒 encrypted — unlock to read");
+      bodyEl._att = null;
+      if (warn) warn.hidden = true;
+      renderLocked(bodyEl, r.error === "nokey"
+        ? "🔒 Waiting for the key: a member who is online shares it automatically"
+        : "⚠ This message can't be decrypted");
       return null;
     }
-    bodyEl.dataset.plain = plain;
-    renderMarkdown(bodyEl, plain);
+    bodyEl.dataset.plain = r.text;
+    bodyEl._att = r.att;
+    if (warn) warn.hidden = r.verified;
+    renderMarkdown(bodyEl, r.text);
+    renderFiles(bodyEl, r.att);
     return plain;
   });
 }
@@ -932,6 +971,11 @@ function decorateMentions(root) {
       span.className = "mention";
       var me = BROADCAST.indexOf(who) >= 0 || (S.me && who.toLowerCase() === S.me.toLowerCase());
       if (me) span.classList.add("me");
+      if (BROADCAST.indexOf(who) < 0) {
+        span.dataset.act = "user-card";
+        span.dataset.user = who;
+        span.setAttribute("role", "button");
+      }
       span.textContent = "@" + (BROADCAST.indexOf(who) >= 0 ? who : who);
       frag.appendChild(span);
       last = at + 1 + m[2].length;
@@ -978,38 +1022,74 @@ function hideReactionTip() {
   if (tip) tip.hidden = true;
 }
 
+// renderReactions shows a message's reactions. The server knows them only
+// by tag; the emoji is decrypted here with the key of the message's epoch.
 function renderReactions(card, reactions) {
   var bar = card.querySelector(".msg-reactions");
   if (!bar) return;
   var id = Number(card.dataset.id);
-  bar.innerHTML = "";
-  var hasChips = false;
-  Object.keys(reactions || {}).forEach(function (emoji) {
-    var authors = reactions[emoji] || [];
-    if (!authors.length) return;
-    hasChips = true;
-    var chip = document.createElement("button");
-    chip.type = "button";
-    chip.className = "chat-reaction" + (S.me && authors.includes(S.me) ? " active" : "");
-    chip.onclick = function () { reactMessage(id, emoji); };
-    chip.addEventListener("mouseenter", function () { showReactionTip(chip, emoji, authors); });
-    chip.addEventListener("mouseleave", hideReactionTip);
-    chip.addEventListener("blur", hideReactionTip);
-    var em = document.createElement("span");
-    em.className = "chat-reaction-emoji";
-    em.textContent = emoji;
-    var ct = document.createElement("span");
-    ct.className = "chat-reaction-count";
-    ct.textContent = authors.length;
-    chip.appendChild(em);
-    chip.appendChild(ct);
-    bar.appendChild(chip);
+  var ch = S.channels.get(Number(card.dataset.channel));
+  var env = card._msg && E2E.parseEnvelope(card._msg.content);
+  var seq = (bar._seq || 0) + 1;
+  bar._seq = seq;
+  var tags = Object.keys(reactions || {}).filter(function (t) { return reactions[t] && (reactions[t].users || []).length; });
+  if (!tags.length || !ch || !env) {
+    bar.innerHTML = "";
+    bar.classList.remove("has-reactions");
+    return;
+  }
+  Promise.all(tags.map(function (tag) { return reactionEmoji(ch, env.e, id, reactions[tag].enc); })).then(function (emojis) {
+    if (bar._seq !== seq) return;
+    bar.innerHTML = "";
+    tags.forEach(function (tag, i) {
+      var emoji = emojis[i];
+      if (!emoji) return;
+      var authors = reactions[tag].users;
+      var chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "chat-reaction" + (S.me && authors.includes(S.me) ? " active" : "");
+      chip.onclick = function () { reactMessage(id, emoji); };
+      chip.addEventListener("mouseenter", function () { showReactionTip(chip, emoji, authors); });
+      chip.addEventListener("mouseleave", hideReactionTip);
+      chip.addEventListener("blur", hideReactionTip);
+      var em = document.createElement("span");
+      em.className = "chat-reaction-emoji";
+      em.textContent = emoji;
+      var ct = document.createElement("span");
+      ct.className = "chat-reaction-count";
+      ct.textContent = authors.length;
+      chip.appendChild(em);
+      chip.appendChild(ct);
+      bar.appendChild(chip);
+    });
+    bar.classList.toggle("has-reactions", bar.children.length > 0);
   });
-  bar.classList.toggle("has-reactions", hasChips);
+}
+
+// reactionEmoji decrypts a reaction with the message's epoch key (or, after
+// an edit under a newer key, any other epoch this device holds).
+function reactionEmoji(ch, epoch, msgId, enc) {
+  var epochs = [epoch].concat(Array.from((S.wrapped.get(ch.id) || new Map()).keys()).filter(function (e) { return e !== epoch; }));
+  var attempt = function (i) {
+    if (i >= epochs.length) return Promise.resolve(null);
+    return keyFor(ch.id, epochs[i]).then(function (key) {
+      if (!key) return attempt(i + 1);
+      return E2E.decryptReaction(key, msgId, enc).catch(function () { return attempt(i + 1); });
+    });
+  };
+  return attempt(0);
 }
 
 function reactMessage(id, emoji) {
-  wsSend("react", { id: Number(id), emoji: emoji });
+  var card = cardsFor(id)[0];
+  var ch = card && S.channels.get(Number(card.dataset.channel));
+  var env = card && card._msg && E2E.parseEnvelope(card._msg.content);
+  if (!ch || !env) return;
+  keyFor(ch.id, env.e).then(function (key) {
+    if (!key) return toast("This message's key isn't on this device yet", "error");
+    return Promise.all([E2E.reactionTag(key, Number(id), emoji), E2E.encryptReaction(key, Number(id), emoji)])
+      .then(function (r) { wsSend("react", { id: Number(id), tag: r[0], enc: r[1] }); });
+  });
 }
 
 // ── Emoji data, shortcodes, picker ──────────────────────────────────────────
@@ -1184,7 +1264,7 @@ function onChatMessage(msg) {
       return plain;
     });
   } else {
-    plainP = plaintextOf(msg.content, ch);
+    plainP = plaintextOf(msg, ch);
   }
   if (!isOwn(msg.author) && !viewing) {
     ch.unread = (ch.unread || 0) + 1;
@@ -1197,8 +1277,9 @@ function onChatMessage(msg) {
       ch.mentions = (ch.mentions || 0) + 1;
       renderSidebar();
     }
-    // Follow/re-follow when mentioned directly in E2E, or via @here/@channel/@all.
-    if (plain !== null && mentionsMe(plain, true) && (ch.e2e || hasBroadcastMention(plain) === "here")) {
+    // Mentions are only visible here, after decrypting: being mentioned
+    // (directly or via @here/@channel/@all) follows the thread.
+    if (plain !== null && mentionsMe(plain, true)) {
       wsSend("follow", { id: msg.id, follow: true });
     }
     maybeNotify(ch, msg, plain);
@@ -1266,7 +1347,7 @@ function onReply(ch, msg) {
       return plain;
     });
   } else {
-    plainP = plaintextOf(msg.content, ch);
+    plainP = plaintextOf(msg, ch);
   }
   if (viewingThread && !isOwn(msg.author)) {
     wsSend("markThreadRead", { channel: ch.id, id: msg.parent, replyId: msg.id });
@@ -1296,12 +1377,11 @@ function onChatUpdate(msg) {
   var ch = S.channels.get(msg.channel);
   if (!ch) return;
   cardsFor(msg.id).forEach(function (card) {
+    var before = card._msg && card._msg.content;
     card._msg = Object.assign(card._msg || {}, msg);
     var body = card.querySelector(".msg-body");
-    if (body.dataset.raw !== msg.content) {
-      body.dataset.raw = msg.content;
-      renderBody(body, ch);
-    }
+    body._msg = card._msg;
+    if (before !== msg.content) renderBody(body, ch);
     card.querySelector(".msg-edited").hidden = !msg.edited;
     renderReactions(card, msg.reactions || {});
     renderThreadLink(card, card._msg);
@@ -1382,6 +1462,7 @@ function onChannel(ev) {
     var start = c.pane && c.pane.querySelector(".pane-start");
     if (start) start.innerHTML = startText(c);
   }
+  autoKeys(S.channels.get(c.id));
 }
 
 function onChannelRemoved(ev) {
@@ -1389,7 +1470,8 @@ function onChannelRemoved(ev) {
   if (!ch) return;
   if (ch.pane) ch.pane.remove();
   S.channels.delete(ev.id);
-  E2E.forget(ev.id);
+  S.wrapped.delete(ev.id);
+  S.keyCache.forEach(function (_, k) { if (k.indexOf(ev.id + ":") === 0) S.keyCache.delete(k); });
   renderSidebar();
   if (S.current === ev.id) {
     S.current = null;
@@ -1400,17 +1482,9 @@ function onChannelRemoved(ev) {
 function onOpenChannel(ev) {
   var ch = S.channels.get(ev.id);
   if (!ch) return;
-  var pk = S.pendingKey;
-  S.pendingKey = null;
-  var ready = Promise.resolve();
-  if (pk && ch.e2e && !E2E.hasKey(ch.id) && ch.check) {
-    ready = E2E.verify(pk.key, ch.check).then(function (ok) {
-      if (ok) return E2E.adopt(ch.id, pk.key, pk.raw, pk.keep);
-      // An existing conversation with a different passphrase: ask for it.
-      toast("This conversation already exists with another passphrase", "warn");
-    });
-  }
-  ready.then(function () { go(ch); });
+  // We just created it: make its first key now rather than after a delay.
+  if (ch.epoch === 0) rotate(ch).catch(function () {});
+  go(ch);
 }
 
 function onPresence(ev) {
@@ -1883,12 +1957,7 @@ function handleComposerPaste(comp, e) {
 
 function addPastedImage(comp, file) {
   if (metaFlag("persist-chat-images") && metaFlag("chat-upload")) {
-    uploadChatFile(file)
-      .then(function (res) {
-        comp.pending.push({ preview: res.url, markdown: "![" + res.name + "](" + res.url + ")" });
-        renderAttachments(comp);
-      })
-      .catch(function (err) { toast("Upload failed: " + err.message, "error"); });
+    attachFile(comp, file);
     return;
   }
   var reader = new FileReader();
@@ -1898,23 +1967,44 @@ function addPastedImage(comp, file) {
       toast("Image too large to inline — attach it instead", "error");
       return;
     }
-    comp.pending.push({ preview: url, markdown: "![pasted image](" + url + ")" });
+    comp.pending.push({ preview: url, name: "pasted image", markdown: "![pasted image](" + url + ")" });
     renderAttachments(comp);
   };
   reader.readAsDataURL(file);
 }
 
-function uploadChatFile(file) {
-  var fd = new FormData();
-  fd.append("file", file);
-  return fetch("/chat/upload", {
-    method: "POST",
-    headers: { "X-CSRF-Token": csrf() },
-    body: fd,
-  }).then(function (r) {
-    if (!r.ok) return r.text().then(function (t) { throw new Error(t.trim() || "HTTP " + r.status); });
-    return r.json();
+// uploadEncrypted encrypts a file with a fresh key and uploads only the
+// ciphertext. The key, name and type go into the (encrypted) message.
+function uploadEncrypted(file) {
+  return file.arrayBuffer().then(E2E.encryptFile).then(function (enc) {
+    var fd = new FormData();
+    fd.append("file", new Blob([enc.data], { type: "application/octet-stream" }), "blob");
+    return fetch("/chat/upload", {
+      method: "POST",
+      headers: { "X-CSRF-Token": csrf() },
+      body: fd,
+    }).then(function (r) {
+      if (!r.ok) return r.text().then(function (t) { throw new Error(t.trim() || "HTTP " + r.status); });
+      return r.json();
+    }).then(function (res) {
+      return { u: res.url, k: enc.key, n: String(file.name || "pasted image").slice(0, 200), m: file.type || "", s: file.size };
+    });
   });
+}
+
+function attachFile(comp, file) {
+  var item = { name: file.name || "pasted image", uploading: true };
+  if (/^image\//.test(file.type)) item.preview = URL.createObjectURL(file);
+  comp.pending.push(item);
+  renderAttachments(comp);
+  uploadEncrypted(file)
+    .then(function (att) { item.att = att; item.uploading = false; renderAttachments(comp); })
+    .catch(function (err) {
+      var i = comp.pending.indexOf(item);
+      if (i >= 0) comp.pending.splice(i, 1);
+      renderAttachments(comp);
+      toast("Upload failed: " + err.message, "error");
+    });
 }
 
 var attachFor = null;
@@ -1927,19 +2017,7 @@ function handleChatFile(e) {
   var comp = attachFor || COMPOSERS.main;
   var files = Array.from(e.target.files || []);
   e.target.value = "";
-  var t = composerTarget(comp);
-  if (t && t.ch.e2e) {
-    toast("Note: attached files are stored unencrypted on the server; only the link is encrypted", "warn");
-  }
-  files.forEach(function (file) {
-    uploadChatFile(file)
-      .then(function (res) {
-        var md = (res.isImage ? "!" : "") + "[" + res.name + "](" + res.url + ")";
-        insertAtCaret(comp.input, md);
-        toast("Uploaded " + res.name, "success");
-      })
-      .catch(function (err) { toast("Upload failed: " + err.message, "error"); });
-  });
+  files.forEach(function (file) { attachFile(comp, file); });
 }
 
 function insertAtCaret(input, text) {
@@ -1960,27 +2038,100 @@ function renderAttachments(comp) {
   bar.innerHTML = "";
   comp.pending.forEach(function (att, i) {
     var chip = document.createElement("div");
-    chip.className = "chat-attachment";
-    var img = document.createElement("img");
-    img.src = att.preview;
-    img.alt = "pasted image";
+    chip.className = "chat-attachment" + (att.uploading ? " uploading" : "");
+    if (att.preview) {
+      var img = document.createElement("img");
+      img.src = att.preview;
+      img.alt = att.name;
+      chip.appendChild(img);
+    } else {
+      var name = document.createElement("span");
+      name.className = "chat-attachment-name";
+      name.textContent = "📎 " + att.name;
+      chip.appendChild(name);
+    }
+    chip.title = att.uploading ? "Encrypting and uploading…" : att.name;
     var rm = document.createElement("button");
     rm.type = "button";
     rm.className = "chat-attachment-remove";
     rm.title = "Remove";
     rm.textContent = "×";
     rm.onclick = function () { comp.pending.splice(i, 1); renderAttachments(comp); };
-    chip.appendChild(img);
     chip.appendChild(rm);
     bar.appendChild(chip);
   });
   bar.classList.toggle("has-attachments", comp.pending.length > 0);
 }
 
-function composeBody(comp, text) {
-  if (!comp.pending.length) return text;
-  var imgs = comp.pending.map(function (a) { return a.markdown; }).join("\n\n");
-  return text ? text + "\n\n" + imgs : imgs;
+// composePayload is what gets encrypted: the text (with inline pasted
+// images) and the uploaded, encrypted files.
+function composePayload(comp, text) {
+  var inline = comp.pending.filter(function (a) { return a.markdown; }).map(function (a) { return a.markdown; });
+  var t = inline.length ? (text ? text + "\n\n" : "") + inline.join("\n\n") : text;
+  var files = comp.pending.filter(function (a) { return a.att; }).map(function (a) { return a.att; });
+  return { t: t, a: files };
+}
+
+// ── Files in messages ───────────────────────────────────────────────────────
+
+var fileURLs = new Map(); // upload url -> Promise<blob: URL>
+
+// safeMime lets only raster images render inline; anything else (SVG and
+// HTML included) is a download, so a file can never run script here.
+function safeMime(m) {
+  return /^image\/(png|jpeg|gif|webp|avif|bmp)$/.test(m || "") ? m : "application/octet-stream";
+}
+
+function fileURL(a) {
+  if (!fileURLs.has(a.u)) {
+    var p = fetch(a.u, { credentials: "same-origin" })
+      .then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return r.arrayBuffer(); })
+      .then(function (buf) { return E2E.decryptFile(a.k, buf); })
+      .then(function (plain) { return URL.createObjectURL(new Blob([plain], { type: safeMime(a.m) })); });
+    p.catch(function () { fileURLs.delete(a.u); });
+    fileURLs.set(a.u, p);
+  }
+  return fileURLs.get(a.u);
+}
+
+function fmtSize(n) {
+  if (n < 1024) return n + " B";
+  if (n < 1048576) return (n / 1024).toFixed(0) + " KB";
+  return (n / 1048576).toFixed(1) + " MB";
+}
+
+function renderFiles(bodyEl, att) {
+  if (!att || !att.length) return;
+  var box = document.createElement("div");
+  box.className = "msg-files";
+  att.forEach(function (a) {
+    if (!a || typeof a.u !== "string" || !/^\/uploads\/[0-9a-f]{32}$/.test(a.u) || typeof a.k !== "string") return;
+    var name = String(a.n || "file").slice(0, 200);
+    if (safeMime(a.m) !== "application/octet-stream") {
+      var img = document.createElement("img");
+      img.className = "chat-img";
+      img.alt = name;
+      img.title = name;
+      fileURL(a).then(function (u) { img.src = u; }, function () { img.alt = "⚠ " + name + " (can't be decrypted)"; });
+      img.addEventListener("click", function () { if (img.src) openLightbox(img.src); });
+      box.appendChild(img);
+      return;
+    }
+    var b = document.createElement("button");
+    b.type = "button";
+    b.className = "chat-file";
+    b.textContent = "📎 " + name + (a.s ? " · " + fmtSize(a.s) : "");
+    b.addEventListener("click", function () {
+      fileURL(a).then(function (u) {
+        var l = document.createElement("a");
+        l.href = u;
+        l.download = name;
+        l.click();
+      }, function (err) { toast("Download failed: " + err.message, "error"); });
+    });
+    box.appendChild(b);
+  });
+  if (box.children.length) bodyEl.appendChild(box);
 }
 
 // ── Editing ─────────────────────────────────────────────────────────────────
@@ -2074,14 +2225,16 @@ function handleComposerKey(comp, e) {
 
 // ── Sending ─────────────────────────────────────────────────────────────────
 
-// seal encrypts a body for an E2E conversation; plaintext elsewhere.
-function seal(ch, body) {
-  if (!ch.e2e) return Promise.resolve(body);
-  if (!E2E.hasKey(ch.id)) {
-    openUnlock(ch);
-    return Promise.reject(new Error("Unlock this conversation before sending"));
-  }
-  return E2E.encrypt(E2E.getKey(ch.id), body);
+// sealFor encrypts a payload for a channel (parent: thread root or 0) with
+// its current key, making the key first if the channel has none or needs a
+// new one after someone left.
+function sealFor(ch, parent, payload) {
+  return readyKey(ch).then(function (r) {
+    return E2E.encryptMessage({
+      key: r.key, signKey: S.ident.sign, channel: ch.id, epoch: r.epoch,
+      parent: parent || 0, senderKey: S.ident.keyId, payload: payload,
+    });
+  });
 }
 
 function giphyCommand(text) {
@@ -2118,8 +2271,12 @@ function send(comp) {
   if (!t) return;
   var input = comp.input;
   var txt = input.value.trim();
-  var body = composeBody(comp, txt);
-  if (!body) return;
+  if (comp.pending.some(function (a) { return a.uploading; })) {
+    toast("Still encrypting and uploading a file…", "warn");
+    return;
+  }
+  var payload = composePayload(comp, txt);
+  if (!payload.t && !payload.a.length) return;
   if (!ws || ws.readyState !== WebSocket.OPEN) {
     toast("Not connected — try again in a moment", "error");
     return;
@@ -2128,8 +2285,11 @@ function send(comp) {
 
   if (comp.editingId !== null) {
     var id = comp.editingId;
+    var card = cardsFor(id)[0];
+    var orig = card && card._msg;
+    var origBody = card && card.querySelector(".msg-body");
     comp.sending = true;
-    seal(t.ch, body)
+    sealFor(t.ch, orig ? orig.parent || 0 : t.parent, { t: txt, a: (origBody && origBody._att) || [] })
       .then(function (content) {
         wsSend("editMessage", { id: id, content: content });
         exitEdit(comp);
@@ -2149,18 +2309,15 @@ function send(comp) {
 
   confirmed.then(function (ok) {
     if (!ok) return;
-    // In E2E conversations the server can't see "/giphy …": resolve the
-    // GIF first and encrypt the resulting markdown like any other message.
-    var giphyQuery = t.ch.e2e && !comp.pending.length ? giphyCommand(txt) : null;
-    if (t.ch.e2e && !E2E.hasKey(t.ch.id)) {
-      openUnlock(t.ch);
-      toast("Unlock this conversation before sending", "error");
-      return;
-    }
+    // The server can't see "/giphy …" inside an encrypted message: resolve
+    // the GIF first and encrypt the resulting markdown like any message.
+    var giphyQuery = !comp.pending.length ? giphyCommand(txt) : null;
     comp.sending = true;
-    var ready = giphyQuery !== null ? resolveGiphy(giphyQuery) : Promise.resolve(body);
+    var ready = giphyQuery !== null
+      ? resolveGiphy(giphyQuery).then(function (md) { return { t: md, a: [] }; })
+      : Promise.resolve(payload);
     ready
-      .then(function (b) { return seal(t.ch, b); })
+      .then(function (p) { return sealFor(t.ch, t.parent, p); })
       .then(function (content) {
         wsSend("newMessage", { channel: t.ch.id, parent: t.parent, content: content });
         input.value = "";
@@ -2175,87 +2332,374 @@ function send(comp) {
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
-// ENCRYPTION: unlock, forget
+// ENCRYPTION: identity, channel keys, rotation, key sharing, safety numbers
 // ══════════════════════════════════════════════════════════════════════════════
 
-var unlockTarget = null;
-
-// ensureKey makes an E2E conversation readable: a key kept in this tab or
-// on this device is used silently, otherwise we ask (once per page).
-function ensureKey(ch) {
-  if (!ch.e2e || E2E.hasKey(ch.id)) return;
-  if (!E2E.supported) {
-    if (!S.prompted.has(ch.id)) {
-      S.prompted.add(ch.id);
-      toast("End-to-end encryption needs HTTPS or localhost — this conversation can't be read here", "error");
-    }
-    return;
-  }
-  E2E.restore(ch).then(function (ok) {
-    if (ok) {
-      rerenderChannel(ch);
-      if (S.current === ch.id) renderHeader();
-      return;
-    }
-    if (S.current === ch.id && !S.prompted.has(ch.id) && ch.loaded) {
-      S.prompted.add(ch.id);
-      openUnlock(ch);
-    }
+function apiPost(url, body) {
+  return fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf() },
+    body: JSON.stringify(body || {}),
+    credentials: "same-origin",
+  }).then(function (r) {
+    if (r.status === 204) return null;
+    return r.json().catch(function () { return {}; }).then(function (d) {
+      if (!r.ok) throw new Error(d.error || "HTTP " + r.status);
+      return d;
+    });
   });
 }
 
-function openUnlock(ch) {
-  if (!E2E.supported) {
-    toast("End-to-end encryption needs HTTPS or localhost", "error");
-    return;
-  }
-  unlockTarget = ch.id;
-  var f = $("unlock-form");
-  f.reset();
-  $("unlock-title").textContent = "Unlock " + channelLabel(ch);
-  f.querySelector(".lock-icon").innerHTML = LOCK_SVG;
-  showModal("unlock-modal");
+// unlockedPrivate asks the server for the wrapped keys and opens them with
+// the password (for an unlock, a password change or a new recovery key).
+function unlockedPrivate(password) {
+  return apiPost("/auth/keys").then(function (k) {
+    return E2E.deriveAccount(password, k.salt, k.kdf).then(function (acc) {
+      return E2E.unwrapBundle(acc.wrapKey, k.bundle, S.me)
+        .catch(function () { throw new Error("Wrong password"); })
+        .then(function (priv) { return { priv: priv, keys: k, auth: acc.auth }; });
+    });
+  });
 }
 
-function candidates(ch) {
+// unlockIdentity makes this device's identity available: from this
+// browser, or by asking for the password (after a "public computer" login
+// was reloaded, or the keys were cleared).
+var unlocking = null;
+function unlockIdentity() {
+  if (S.ident) return Promise.resolve(S.ident);
+  if (unlocking) return unlocking;
+  unlocking = Keystore.load(S.me).then(function (id) {
+    if (id) return id;
+    return new Promise(function (resolve) {
+      var f = $("unlock-form");
+      f.reset();
+      showModal("unlock-modal");
+      f.onsubmit = function (e) {
+        e.preventDefault();
+        var btn = f.querySelector('button[type="submit"]');
+        btn.disabled = true;
+        btn.textContent = "Unlocking…";
+        unlockedPrivate(f.password.value)
+          .then(function (u) {
+            return E2E.importIdentity(u.priv).then(function (k) {
+              return Keystore.save(S.me, u.keys.keyId, k, !f.public.checked).then(function () { return Keystore.load(S.me); });
+            });
+          })
+          .then(function (id) { $("unlock-modal").hidden = true; resolve(id); })
+          .catch(function (err) { toast(err.message, "error"); })
+          .then(function () { btn.disabled = false; btn.textContent = "Unlock"; });
+      };
+    });
+  }).then(function (id) {
+    S.ident = { keyId: id.keyId, dh: id.dh, sign: id.sign };
+    unlocking = null;
+    return S.ident;
+  });
+  return unlocking;
+}
+
+function rebuildKeyIndex(users) {
+  S.userKeys = new Map();
+  S.keyOwner = new Map();
+  users.forEach(indexUser);
+}
+
+function indexUser(u) {
+  var keys = u.keys || [];
+  S.userKeys.set(u.name, keys);
+  keys.forEach(function (k) { S.keyOwner.set(k.id, { name: u.name, dh: k.dh, sign: k.sign }); });
+}
+
+function currentKeyOf(name) {
+  var keys = S.userKeys.get(name) || [];
+  return keys.length ? keys[keys.length - 1] : null;
+}
+
+function hasWrapped(chId, epoch) {
+  var m = S.wrapped.get(chId);
+  return !!(m && m.has(epoch));
+}
+
+// addWrapped files channel keys wrapped for this identity; returns the IDs
+// of channels that got something new.
+function addWrapped(rows) {
+  var changed = new Set();
+  rows.forEach(function (r) {
+    if (!S.ident || r.recipient !== S.ident.keyId) return;
+    if (!S.wrapped.has(r.channel)) S.wrapped.set(r.channel, new Map());
+    var m = S.wrapped.get(r.channel);
+    var old = m.get(r.epoch);
+    if (old && old.wrapped === r.wrapped) return;
+    m.set(r.epoch, r);
+    S.keyCache.delete(r.channel + ":" + r.epoch);
+    changed.add(r.channel);
+  });
+  return changed;
+}
+
+// keyFor resolves a channel's key of one epoch; null if this device doesn't
+// have it (yet) or it doesn't open.
+function keyFor(chId, epoch) {
+  var id = chId + ":" + epoch;
+  if (S.keyCache.has(id)) return S.keyCache.get(id);
+  var row = S.wrapped.has(chId) && S.wrapped.get(chId).get(epoch);
+  var sender = row && S.keyOwner.get(row.sender);
+  if (!row || !sender || !S.ident) return Promise.resolve(null);
+  var p = E2E.unwrapChannelKey(S.ident.dh, sender.dh, row.wrapped,
+    { channel: chId, epoch: epoch, sender: row.sender, recipient: row.recipient })
+    .then(E2E.channelKey)
+    .catch(function () { return null; });
+  S.keyCache.set(id, p);
+  return p;
+}
+
+// memberRecipients: the current identity of every member who set up their account.
+function memberRecipients(ch) {
+  var names = ch.kind === "channel" ? Array.from(S.users.keys()) : (ch.members || []);
   var out = [];
-  document.querySelectorAll('.msg[data-channel="' + ch.id + '"] .msg-body').forEach(function (b) {
-    if (E2E.isEncrypted(b.dataset.raw)) out.push(b.dataset.raw);
+  names.forEach(function (n) {
+    var k = currentKeyOf(n);
+    if (k) out.push({ name: n, id: k.id, dh: k.dh });
   });
   return out;
 }
 
-function submitUnlock(e) {
-  e.preventDefault();
-  var ch = S.channels.get(unlockTarget);
-  if (!ch) return;
-  var f = e.target;
-  var pass = f.passphrase.value;
-  var keep = f.querySelector('input[name="keep"]:checked').value;
-  var btn = f.querySelector('button[type="submit"]');
-  btn.disabled = true;
-  btn.textContent = "Deriving key…";
-  E2E.unlock(ch, pass, keep, candidates(ch))
-    .then(function (res) {
-      if (res.check) wsSend("setChannelCheck", { channel: ch.id, check: res.check });
-      closeModals();
-      toast("Unlocked " + channelLabel(ch), "success");
-      if (S.current === ch.id) renderHeader();
-      return rerenderChannel(ch);
-    })
-    .catch(function (err) { toast(err.message, "error"); })
-    .then(function () {
-      btn.disabled = false;
-      btn.textContent = "Unlock";
-    });
+// rotate starts the channel's next key epoch: a fresh random key, wrapped
+// for every current member. The server takes only the first rotation from
+// an epoch, so racing members are harmless.
+var rotating = new Set();
+function rotate(ch) {
+  if (rotating.has(ch.id) || !S.ident) return Promise.resolve();
+  rotating.add(ch.id);
+  var from = ch.epoch, epoch = from + 1;
+  var raw = E2E.newChannelKey();
+  return Promise.all(memberRecipients(ch).map(function (r) {
+    return E2E.wrapChannelKey(S.ident.dh, r.dh, raw, { channel: ch.id, epoch: epoch, sender: S.ident.keyId, recipient: r.id })
+      .then(function (w) { return { epoch: epoch, recipient: r.id, wrapped: w }; });
+  })).then(function (keys) {
+    wsSend("rotateKey", { channel: ch.id, from: from, keys: keys });
+  }).then(function () {
+    setTimeout(function () { rotating.delete(ch.id); }, 3000);
+  }, function (err) {
+    rotating.delete(ch.id);
+    throw err;
+  });
 }
 
-function forgetKey(ch) {
-  E2E.forget(ch.id).then(function () {
-    [COMPOSERS.main, COMPOSERS.thread].forEach(function (c) { if (c.editingId !== null) exitEdit(c); });
-    renderHeader();
+// autoKeys: a channel without a key, or one waiting for a new key after
+// someone left, gets one from whichever member is online first (after a
+// random delay, so not everyone does it at once).
+function autoKeys(ch) {
+  if (!ch || !(ch.epoch === 0 || ch.rotate)) return;
+  setTimeout(function () {
+    var c = S.channels.get(ch.id);
+    if (c && (c.epoch === 0 || c.rotate)) rotate(c).catch(function () {});
+  }, 300 + Math.random() * 2500);
+}
+
+function waitFor(cond, ms) {
+  return new Promise(function (resolve) {
+    var t0 = Date.now();
+    (function tick() {
+      if (cond()) return resolve(true);
+      if (Date.now() - t0 > ms) return resolve(false);
+      setTimeout(tick, 100);
+    })();
+  });
+}
+
+// readyKey resolves the key to send with: the channel's current epoch,
+// making it first if needed.
+function readyKey(ch) {
+  var c = S.channels.get(ch.id) || ch;
+  var first = c.epoch === 0 || c.rotate ? rotate(c) : Promise.resolve();
+  return first.then(function () {
+    return waitFor(function () {
+      var x = S.channels.get(ch.id);
+      return x && x.epoch > 0 && !x.rotate && hasWrapped(x.id, x.epoch);
+    }, 8000);
+  }).then(function (ok) {
+    var x = S.channels.get(ch.id);
+    if (!ok || !x) throw new Error("This conversation's key hasn't reached this device yet: a member who is online shares it automatically.");
+    return keyFor(x.id, x.epoch).then(function (key) {
+      if (!key) throw new Error("This conversation's key can't be opened on this device");
+      return { key: key, epoch: x.epoch };
+    });
+  });
+}
+
+function onChannelKeys(ev) {
+  var changed = addWrapped(ev.keys || []);
+  changed.forEach(function (id) {
+    var ch = S.channels.get(id);
+    if (!ch) return;
     rerenderChannel(ch);
-    toast("Key forgotten for " + channelLabel(ch), "success");
+    if (S.current === id) renderHeader();
+  });
+  scheduleFulfil();
+}
+
+function onKeyRequests(ev) {
+  S.requests = ev.requests || [];
+  scheduleFulfil();
+}
+
+// scheduleFulfil shares the keys of our channels with members who asked for
+// them (new members, a reset account): every epoch this device holds,
+// wrapped for their identity. Members race; the server keeps one copy.
+var sharing = new Set();
+function scheduleFulfil() {
+  if (!S.ident) return;
+  S.requests.forEach(function (r) {
+    var id = r.channel + ":" + r.key;
+    var owner = S.keyOwner.get(r.key);
+    if (sharing.has(id) || !owner || !S.wrapped.has(r.channel)) return;
+    sharing.add(id);
+    setTimeout(function () {
+      var still = S.requests.some(function (x) { return x.channel === r.channel && x.key === r.key; });
+      var done = function () { setTimeout(function () { sharing.delete(id); }, 15000); };
+      if (!still) { sharing.delete(id); return; }
+      var epochs = Array.from(S.wrapped.get(r.channel).keys());
+      Promise.all(epochs.map(function (e) {
+        return keyFor(r.channel, e).then(function (k) {
+          if (!k) return null;
+          return E2E.wrapChannelKey(S.ident.dh, owner.dh, k.raw, { channel: r.channel, epoch: e, sender: S.ident.keyId, recipient: r.key })
+            .then(function (w) { return { epoch: e, recipient: r.key, wrapped: w }; });
+        });
+      })).then(function (keys) {
+        keys = keys.filter(Boolean);
+        if (keys.length) wsSend("shareKeys", { channel: r.channel, keys: keys });
+      }).catch(function () {}).then(done);
+    }, 200 + Math.random() * 1500);
+  });
+}
+
+function onUser(ev) {
+  var u = ev.user;
+  var known = S.users.has(u.name);
+  S.users.set(u.name, u.status);
+  indexUser(u);
+  checkPins();
+  renderSidebar();
+  if (!known) renderHeader();
+  scheduleFulfil();
+}
+
+// ── Trust on first use + safety numbers ─────────────────────────────────────
+
+// checkPins remembers everyone's identity keys on this device; a key we
+// haven't seen for someone we already knew is a key change (they reset their
+// account, or someone is impersonating them).
+function checkPins() {
+  if (!S.me) return Promise.resolve();
+  return Keystore.pins(S.me).then(function (pins) {
+    var changed = [];
+    S.userKeys.forEach(function (keys, name) {
+      if (!keys.length || name === S.me) return;
+      var cur = keys[keys.length - 1].id;
+      var p = pins[name];
+      if (!p) {
+        pins[name] = { keys: keys.map(function (k) { return k.id; }), verified: 0 };
+      } else if (p.keys.indexOf(cur) < 0) {
+        p.keys.push(cur);
+        p.verified = 0;
+        p.changed = cur;
+        changed.push(name);
+      }
+    });
+    S.pins = pins;
+    Keystore.savePins(S.me, pins);
+    changed.forEach(function (n) {
+      toast(n + "'s security key changed. Compare safety numbers to be sure it's really them.", "warn");
+    });
+    renderSidebar();
+    renderHeader();
+  });
+}
+
+function keyChanged(name) {
+  var p = name && S.pins[name];
+  return !!(p && p.changed);
+}
+
+function isVerified(name) {
+  var p = name && S.pins[name];
+  var k = name && currentKeyOf(name);
+  return !!(p && k && p.verified === k.id);
+}
+
+function verifyUser(name) {
+  var me = currentKeyOf(S.me), them = currentKeyOf(name);
+  if (!me || !them) return toast(name + " hasn't set up their account yet", "error");
+  E2E.safetyNumber({ name: S.me, dh: me.dh, sign: me.sign }, { name: name, dh: them.dh, sign: them.sign }).then(function (num) {
+    var verified = isVerified(name);
+    var html =
+      '<p class="modal-text">Compare this number with <b>' + esc(name) + "</b> in person or on a call. " +
+      "If it's the same on both screens, your conversations are encrypted for the right people and nobody, not even the server, can read along.</p>" +
+      '<div class="safety-number">' + num.split(" ").map(function (g) { return "<span>" + g + "</span>"; }).join("") + "</div>" +
+      (keyChanged(name) ? '<p class="modal-note warn">' + esc(name) + "'s security key changed recently. That's normal after they reset their account; check the number to be sure.</p>" : "") +
+      (verified ? '<p class="modal-note">' + CHECK_SVG + " You verified " + esc(name) + ".</p>" : "");
+    dialog("Safety number with " + name, html, verified ? "Mark as not verified" : "Mark as verified").then(function (f) {
+      if (!f) return;
+      var p = S.pins[name] || { keys: [], verified: 0 };
+      if (p.keys.indexOf(them.id) < 0) p.keys.push(them.id);
+      p.verified = verified ? 0 : them.id;
+      delete p.changed;
+      S.pins[name] = p;
+      Keystore.savePins(S.me, S.pins);
+      renderHeader();
+      renderSidebar();
+      toast(verified ? name + " is no longer marked as verified" : name + " is verified", "success");
+    });
+  });
+}
+
+// ── Recovery key ────────────────────────────────────────────────────────────
+
+function updateRecoveryHint() {
+  var item = $("recovery-item");
+  if (!item) return;
+  item.querySelector("b").textContent = S.hasRecovery ? "" : "not saved";
+  $("user-chip-dot").hidden = S.hasRecovery;
+}
+
+function downloadText(name, text) {
+  var a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([text], { type: "text/plain" }));
+  a.download = name;
+  a.click();
+  setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
+}
+
+function newRecoveryKey() {
+  var intro = S.hasRecovery
+    ? "A new recovery key replaces the old one, which stops working."
+    : "If you forget your password, your recovery key is the only way to keep your encrypted conversations.";
+  dialog("Recovery key",
+    '<p class="modal-text">' + intro + " Enter your password to create one.</p>" +
+    '<label class="auth-field"><span>Password</span><input class="auth-input" type="password" name="password" autocomplete="current-password" required></label>',
+    "Create recovery key").then(function (f) {
+    if (!f) return;
+    var rk = E2E.newRecoveryKey();
+    unlockedPrivate(f.password.value)
+      .then(function (u) {
+        return E2E.recoveryWrapKey(rk).then(function (wk) { return E2E.wrapBundle(wk, u.priv, S.me); });
+      })
+      .then(function (bundle) { return apiPost("/auth/recovery", { bundle: bundle }); })
+      .then(function () {
+        S.hasRecovery = true;
+        updateRecoveryHint();
+        var text = "hytte recovery key for " + S.me + " on " + location.host + "\n\n" + rk +
+          "\n\nKeep it secret. With it and a setup link from your admin you can get back into your encrypted conversations.\n";
+        dialog("Your recovery key",
+          '<p class="modal-text">Store it somewhere safe, like a password manager. It is shown only now.</p>' +
+          '<code class="recovery-key">' + esc(rk) + "</code>",
+          "Download", "Done").then(function (g) {
+          if (g) downloadText("hytte-recovery-key-" + S.me + ".txt", text);
+        });
+      })
+      .catch(function (err) { toast(err.message, "error"); });
   });
 }
 
@@ -2274,7 +2718,8 @@ function showModal(id) {
 function closeModals() {
   var resolvers = dialogResolve;
   dialogResolve = null;
-  document.querySelectorAll(".modal-backdrop").forEach(function (m) { m.hidden = true; });
+  // Blocking modals (unlock, insecure origin) only close themselves.
+  document.querySelectorAll(".modal-backdrop:not(.modal-blocking)").forEach(function (m) { m.hidden = true; });
   if (resolvers) resolvers(null);
 }
 
@@ -2334,22 +2779,14 @@ function openCreate(mode, preselect) {
   var others = Array.from(S.users.keys()).filter(function (n) { return n !== S.me; }).sort();
   $("create-people").innerHTML = peopleChecklist(others, preselect || []);
   paintAvatars($("create-people"));
-  var enc = f.e2e;
-  enc.checked = S.e2eDefault && E2E.supported;
-  enc.disabled = !E2E.supported;
   updateCreateForm();
   showModal("create-modal");
-  if (mode === "dm" && preselect && preselect.length) setTimeout(function () { (enc.checked ? f.pass : $("create-submit")).focus(); }, 0);
+  if (mode === "dm" && preselect && preselect.length) setTimeout(function () { $("create-submit").focus(); }, 0);
 }
 
 function updateCreateForm() {
   var f = $("create-form");
-  var e2e = f.e2e.checked;
-  f.classList.toggle("encrypted", e2e);
   f.classList.toggle("show-people", createMode === "dm" || f.private.checked);
-  $("create-insecure").hidden = e2e || !S.e2eDefault;
-  f.pass.required = e2e;
-  f.pass2.required = e2e;
   f.name.required = createMode === "channel";
 }
 
@@ -2367,7 +2804,6 @@ $("create-form").addEventListener("input", function (e) {
 function submitCreate(e) {
   e.preventDefault();
   var f = e.target;
-  var e2e = f.e2e.checked;
   var users = checkedValues(f, "user");
   if (createMode === "dm") {
     if (!users.length) return toast("Pick at least one person", "error");
@@ -2379,28 +2815,13 @@ function submitCreate(e) {
       return;
     }
   }
-  if (e2e) {
-    if (f.pass.value.length < 8) return toast("Use a passphrase of at least 8 characters", "error");
-    if (f.pass.value !== f.pass2.value) return toast("The passphrases don't match", "error");
-  }
-  var btn = $("create-submit");
-  btn.disabled = true;
-  var label = btn.textContent;
-  btn.textContent = e2e ? "Deriving key…" : "Creating…";
-  var secret = e2e ? E2E.newSecret(f.pass.value) : Promise.resolve(null);
-  secret
-    .then(function (s) {
-      S.pendingKey = s ? { key: s.key, raw: s.raw, keep: f.keep.value } : null;
-      var enc = s ? { e2e: true, salt: s.salt, check: s.check } : { e2e: false };
-      var ok = createMode === "dm"
-        ? wsSend("openDM", Object.assign({ users: users }, enc))
-        : wsSend("createChannel", Object.assign({
-            name: f.name.value.trim(), topic: f.topic.value.trim(), private: f.private.checked, members: users,
-          }, enc));
-      if (ok) closeModals();
-    })
-    .catch(function (err) { toast(err.message, "error"); })
-    .then(function () { btn.disabled = false; btn.textContent = label; });
+  // The new conversation's first key is made once it exists (onOpenChannel).
+  var ok = createMode === "dm"
+    ? wsSend("openDM", { users: users })
+    : wsSend("createChannel", {
+        name: f.name.value.trim(), topic: f.topic.value.trim(), private: f.private.checked, members: users,
+      });
+  if (ok) closeModals();
 }
 
 // findDM returns the existing DM/group with exactly these people (plus me).
@@ -2416,8 +2837,7 @@ function findDM(users) {
 function dmUser(name) {
   var existing = findDM([name]);
   if (existing) return go(existing);
-  if (S.e2eDefault) return openCreate("dm", [name]);
-  wsSend("openDM", { users: [name], e2e: false });
+  wsSend("openDM", { users: [name] });
 }
 
 // ── Conversation menu ───────────────────────────────────────────────────────
@@ -2427,11 +2847,8 @@ function convMenuItems(ch) {
   if (!isDM(ch)) items.push(["set-topic", "Set topic"]);
   if (ch.kind === "private") items.push(["invite", "Invite people"]);
   items.push(["members", "Members"]);
-  items.push(["export", ch.e2e ? "Export (encrypted JSON)" : "Export (JSON)"]);
-  if (ch.e2e && E2E.hasKey(ch.id)) {
-    items.push(["export-plain", "Export decrypted (JSON)"]);
-    items.push(["forget-key", "Forget key " + keepLabel(E2E.modeOf(ch.id))]);
-  }
+  if (dmPeer(ch)) items.push(["verify-dm", "Safety number"]);
+  items.push(["export", "Export (JSON)"]);
   if (ch.kind === "private" || ch.kind === "group") items.push(["leave", "Leave", "danger"]);
   return items;
 }
@@ -2450,15 +2867,46 @@ function showMembers(ch) {
   var names = ch.kind === "channel" ? Array.from(S.users.keys()) : (ch.members || []).slice();
   names.sort();
   var html = '<div class="people-list">' + names.map(function (n) {
-    return '<div class="people-row">' + avatarHTML(n, "avatar-xs") + presenceDot(n) + "<span>" + esc(n) + (n === S.me ? " (you)" : "") +
-      '</span><span class="people-status">' + esc(S.users.get(n) || "offline") + "</span></div>";
+    var verify = n !== S.me && currentKeyOf(n)
+      ? '<button type="button" class="btn btn-sm btn-ghost" data-act="verify-user" data-user="' + esc(n) + '" title="Compare safety numbers">' +
+        (isVerified(n) ? CHECK_SVG + " verified" : keyChanged(n) ? WARN_SVG + " key changed" : "verify") + "</button>"
+      : "";
+    return '<div class="people-row">' + avatarHTML(n, "avatar-xs") + presenceDot(n) +
+      '<button type="button" class="user-link" data-act="user-card" data-user="' + esc(n) + '">' + esc(n) + (n === S.me ? " (you)" : "") +
+      '</button><span class="people-status">' + esc(S.users.get(n) || "offline") + "</span>" + verify + "</div>";
   }).join("") + "</div>";
   dialog(channelLabel(ch) + " · " + names.length + (names.length === 1 ? " member" : " members"), html, null);
 }
 
+// showUserCard: who someone is, whether their key is verified on this
+// device, and the ways to reach or verify them.
+function showUserCard(name) {
+  var me = name === S.me;
+  var status = S.users.get(name) || "offline";
+  var hasKey = !!currentKeyOf(name);
+  var trust;
+  if (me) trust = '<p class="modal-note">This is you.</p>';
+  else if (!hasKey) trust = '<p class="modal-note">' + esc(name) + " hasn't set up their account yet.</p>";
+  else if (keyChanged(name)) trust = '<p class="modal-note warn">' + WARN_SVG + " " + esc(name) + "'s security key changed. Compare safety numbers to be sure it's really them.</p>";
+  else if (isVerified(name)) trust = '<p class="modal-note user-card-ok">' + CHECK_SVG + " You verified " + esc(name) + "'s security key.</p>";
+  else trust = '<p class="modal-note">Not verified yet. Compare safety numbers in person or on a call to be sure your messages reach the right person.</p>';
+  var actions = me ? "" :
+    '<div class="user-card-actions">' +
+    '<button type="button" class="btn" data-act="dm-user" data-user="' + esc(name) + '">Message</button>' +
+    (hasKey ? '<button type="button" class="btn btn-accent" data-act="verify-user" data-user="' + esc(name) + '">' +
+      (isVerified(name) ? "Safety number" : "Verify safety number") + "</button>" : "") +
+    "</div>";
+  var html =
+    '<div class="user-card">' + avatarHTML(name, "avatar-lg") +
+    '<div><div class="user-card-name">' + esc(name) + "</div>" +
+    '<div class="user-card-status">' + presenceDot(name) + " " + esc(status) + "</div></div></div>" +
+    trust + actions;
+  dialog(name, html, null);
+}
+
 function inviteTo(ch) {
   var others = Array.from(S.users.keys()).filter(function (n) { return (ch.members || []).indexOf(n) < 0; }).sort();
-  var note = ch.e2e ? '<p class="modal-note">This channel is encrypted: share its passphrase with the people you invite.</p>' : "";
+  var note = '<p class="modal-note">They can read the whole history: a member who is online shares the keys with them automatically.</p>';
   dialog("Invite to " + channelLabel(ch), peopleChecklist(others, []) + note, others.length ? "Invite" : null).then(function (f) {
     if (!f) return;
     var users = checkedValues(f, "user");
@@ -2475,35 +2923,37 @@ function setTopic(ch) {
 }
 
 function leave(ch) {
-  confirmDialog("Leave " + channelLabel(ch) + "?", ch.kind === "private"
+  confirmDialog("Leave " + channelLabel(ch) + "?", (ch.kind === "private"
     ? "You can only come back if a member invites you again."
-    : "You won't get messages from this group any more.", "Leave").then(function (ok) {
+    : "You won't get messages from this group any more.") +
+    " The others get a new key, so you can't read anything sent after you left.", "Leave").then(function (ok) {
     if (ok) wsSend("leave", ch.id);
   });
 }
 
-function exportChannel(ch, decrypted) {
-  var url = "/chat/download?channel=" + ch.id;
-  if (!decrypted) {
-    window.open(url, "_blank");
-    return;
-  }
-  fetch(url).then(function (r) {
+// exportChannel decrypts a conversation's stored log in this browser and
+// saves it as JSON.
+function exportChannel(ch) {
+  fetch("/chat/download?channel=" + ch.id, { credentials: "same-origin" }).then(function (r) {
     if (!r.ok) throw new Error("HTTP " + r.status);
     return r.json();
   }).then(function (msgs) {
-    var key = E2E.getKey(ch.id);
     return Promise.all(msgs.map(function (m) {
-      return (E2E.isEncrypted(m.content) ? E2E.decrypt(key, m.content) : Promise.resolve(m.content)).then(function (p) {
-        m.content = p === null ? "[could not decrypt]" : p;
-        return m;
+      return openMessage(m, ch).then(function (r) {
+        return {
+          id: m.id, parent: m.parent || 0, author: m.author, ts: m.ts, edited: !!m.edited,
+          text: r.error ? null : r.text,
+          files: r.error ? [] : r.att.map(function (a) { return a.n; }),
+          verified: !r.error && r.verified,
+          error: r.error ? (r.error === "nokey" ? "key not on this device" : "can't be decrypted") : undefined,
+        };
       });
     }));
   }).then(function (msgs) {
-    var blob = new Blob([JSON.stringify(msgs, null, 4)], { type: "application/json" });
+    var blob = new Blob([JSON.stringify(msgs, null, 2)], { type: "application/json" });
     var a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
-    a.download = Math.floor(Date.now() / 1000) + "-" + (ch.name || "dm") + "-decrypted.json";
+    a.download = Math.floor(Date.now() / 1000) + "-" + (ch.name || "dm") + ".json";
     a.click();
     setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
   }).catch(function (err) { toast("Export failed: " + err.message, "error"); });
@@ -2511,27 +2961,30 @@ function exportChannel(ch, decrypted) {
 
 // ── Change password ─────────────────────────────────────────────────────────
 
+// The keys stay the same: the browser opens them with the old password and
+// wraps them again with the new one. The server never sees either password.
 function submitChangePassword(e) {
   e.preventDefault();
-  var fd = new FormData(e.target);
-  if (fd.get("new") !== fd.get("new2")) {
-    toast("New passwords do not match", "error");
-    return;
-  }
-  fetch("/auth/change-password", {
-    method: "POST",
-    headers: { "X-CSRF-Token": csrf() },
-    body: new URLSearchParams(fd),
-  })
-    .then(function (r) {
-      if (r.ok) {
-        closeModals();
-        toast("Password changed", "success");
-        return;
-      }
-      return r.text().then(function (t) { throw new Error(t.trim() || "HTTP " + r.status); });
+  var f = e.target;
+  var next = f.elements["new"].value;
+  if (next !== f.new2.value) return toast("New passwords do not match", "error");
+  if (next.length < 10) return toast("Use a password of at least 10 characters", "error");
+  var btn = f.querySelector('button[type="submit"]');
+  btn.disabled = true;
+  btn.textContent = "Re-encrypting your keys…";
+  unlockedPrivate(f.old.value)
+    .catch(function (err) { throw new Error(err.message === "Wrong password" ? "Current password is wrong" : err.message); })
+    .then(function (u) {
+      return E2E.publicOf(u.priv).then(function (pub) {
+        return E2E.accountFor(S.me, next, { priv: u.priv, pubDH: pub.pubDH, pubSign: pub.pubSign });
+      }).then(function (acc) { return apiPost("/auth/change-password", Object.assign({ old: u.auth }, acc)); });
     })
-    .catch(function (err) { toast(err.message, "error"); });
+    .then(function () {
+      closeModals();
+      toast("Password changed", "success");
+    })
+    .catch(function (err) { toast(err.message, "error"); })
+    .then(function () { btn.disabled = false; btn.textContent = "Change password"; });
 }
 
 // ── Menus ───────────────────────────────────────────────────────────────────
@@ -2566,22 +3019,16 @@ var ACTIONS = {
   "close-modal": closeModals,
   "new-channel": function () { openCreate("channel"); },
   "new-dm": function () { openCreate("dm"); },
-  "dm-user": function (el) { dmUser(el.dataset.user); },
-  lock: function () {
-    var ch = currentChannel();
-    if (!ch) return;
-    if (E2E.hasKey(ch.id)) {
-      confirmDialog("Forget the key?", "You'll need the passphrase again to read " + channelLabel(ch) + " in this browser.", "Forget")
-        .then(function (ok) { if (ok) forgetKey(ch); });
-    } else openUnlock(ch);
-  },
+  "dm-user": function (el) { closeModals(); dmUser(el.dataset.user); },
+  "user-card": function (el) { showUserCard(el.dataset.user); },
+  "recovery-key": newRecoveryKey,
+  "verify-dm": function () { var p = dmPeer(currentChannel()); if (p) verifyUser(p); },
+  "verify-user": function (el) { closeModals(); verifyUser(el.dataset.user); },
   members: function () { var ch = currentChannel(); if (ch) showMembers(ch); },
   "set-topic": function () { var ch = currentChannel(); if (ch) setTopic(ch); },
   invite: function () { var ch = currentChannel(); if (ch) inviteTo(ch); },
   leave: function () { var ch = currentChannel(); if (ch) leave(ch); },
-  export: function () { var ch = currentChannel(); if (ch) exportChannel(ch, false); },
-  "export-plain": function () { var ch = currentChannel(); if (ch) exportChannel(ch, true); },
-  "forget-key": function () { var ch = currentChannel(); if (ch) forgetKey(ch); },
+  export: function () { var ch = currentChannel(); if (ch) exportChannel(ch); },
   "jump-bottom": function () {
     var ch = currentChannel();
     if (ch && ch.pane) ch.pane.scrollTop = ch.pane.scrollHeight;
@@ -2612,7 +3059,7 @@ var ACTIONS = {
   "open-thread": function (el, card) { var ch = S.channels.get(Number(card.dataset.channel)); if (ch) go(ch, Number(card.dataset.id)); },
   copy: function (el, card) {
     var text = plainOf(Number(card.dataset.id));
-    if (text === null) return toast("Message is encrypted — unlock first", "error");
+    if (text === null) return toast("This message can't be read on this device yet", "error");
     copyText(text).then(function () { toast("Copied!", "success"); }, function () { toast("Copy failed", "error"); });
   },
   edit: function (el, card) {
@@ -2665,19 +3112,22 @@ document.addEventListener("DOMContentLoaded", function () {
   COMPOSERS.main = makeComposer($("composer-main"), "main");
   COMPOSERS.thread = makeComposer($("composer-thread"), "thread");
   $("pw-form").addEventListener("submit", submitChangePassword);
-  $("unlock-form").addEventListener("submit", submitUnlock);
   $("create-form").addEventListener("submit", submitCreate);
   $("file-input").addEventListener("change", handleChatFile);
-  // Logging out also forgets every conversation key kept in this browser.
+  // Logging out also wipes this device's keys.
   $("logout-form").addEventListener("submit", function (e) {
     e.preventDefault();
     var form = e.target;
-    E2E.forgetAll().then(function () { form.submit(); }, function () { form.submit(); });
+    Keystore.forget(S.me).then(function () { form.submit(); }, function () { form.submit(); });
   });
+  if (!E2E.supported || !window.isSecureContext) {
+    $("insecure-modal").hidden = false;
+    return;
+  }
   loadEmojiData().then(function () {
     S.channels.forEach(function (ch) { if (ch.loaded) rerenderChannel(ch); });
   });
-  connectWS();
+  unlockIdentity().then(connectWS);
 });
 
 })();

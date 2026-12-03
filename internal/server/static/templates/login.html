@@ -3,16 +3,11 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>hytte · {{if .Register}}register{{else}}log in{{end}}</title>
+    <title>hytte · {{if .Setup}}set up your account{{else if .Register}}register{{else}}log in{{end}}</title>
     <link rel="stylesheet" href="/static/css/style.css?v={{.V}}">
     <link rel="icon" href="/static/images/favicon.svg?v={{.V}}" type="image/svg+xml">
     <link rel="apple-touch-icon" href="/static/images/icon-192.png?v={{.V}}">
-    <script>
-        (function () {
-            var t = localStorage.getItem("hytte-theme") || "dark";
-            document.documentElement.dataset.theme = t;
-        })();
-    </script>
+    <script src="/static/js/theme.js?v={{.V}}"></script>
 </head>
 <body class="auth-body">
     <main class="auth-card">
@@ -24,40 +19,63 @@
             </div>
         </div>
 
-        {{if .Error}}<div class="auth-msg auth-error" role="alert">{{.Error}}</div>{{end}}
+        <noscript><div class="auth-msg auth-error">hytte encrypts everything in your browser and needs JavaScript.</div></noscript>
+        <div class="auth-msg auth-error" id="auth-error" role="alert" hidden></div>
         {{if .Notice}}<div class="auth-msg auth-notice" role="status">{{.Notice}}</div>{{end}}
 
-        {{if .Register}}
-        <form class="auth-form" method="post" action="/auth/register">
+        {{if .Setup}}
+        <form class="auth-form" id="setup-form" hidden>
+            <h1 class="auth-title">Set up <span id="setup-user"></span></h1>
+            <p class="auth-hint" id="setup-intro">Choose a password. It never leaves this browser: it unlocks your encryption keys.</p>
+            <label class="auth-field" id="setup-recovery-field" hidden>
+                <span>Recovery key <small>(optional)</small></span>
+                <input class="auth-input auth-mono" name="recovery" autocomplete="off" spellcheck="false" placeholder="XXXX-XXXX-…">
+                <small class="auth-hint">With your recovery key you keep your conversations. Without it you get new keys: old messages are unreadable until a member who is online shares the keys with you again, and your contacts see that your security key changed.</small>
+            </label>
+            <label class="auth-field">
+                <span>Password</span>
+                <input class="auth-input" type="password" name="password" autocomplete="new-password" required minlength="10" maxlength="1024">
+            </label>
+            <label class="auth-field">
+                <span>Repeat password</span>
+                <input class="auth-input" type="password" name="password2" autocomplete="new-password" required minlength="10" maxlength="1024">
+            </label>
+            <label class="modal-check"><input type="checkbox" name="public"><span>Public computer: don't keep my keys after I close this tab</span></label>
+            <button class="btn btn-accent auth-submit" type="submit">Set password</button>
+        </form>
+        {{else if .Register}}
+        <form class="auth-form" id="register-form">
             <h1 class="auth-title">Create an account</h1>
             <label class="auth-field">
                 <span>Username</span>
-                <input class="auth-input" name="username" value="{{.Username}}" autocomplete="username"
+                <input class="auth-input" name="username" autocomplete="username"
                        required maxlength="32" pattern="[A-Za-z0-9_\-]{1,32}" autofocus
                        title="Letters, digits, _ or -, up to 32 characters">
             </label>
             <label class="auth-field">
-                <span>Password</span>
-                <input class="auth-input" type="password" name="password" autocomplete="new-password" required minlength="8" maxlength="72">
+                <span>Password <small>(at least 10 characters)</small></span>
+                <input class="auth-input" type="password" name="password" autocomplete="new-password" required minlength="10" maxlength="1024">
             </label>
             <label class="auth-field">
                 <span>Repeat password</span>
-                <input class="auth-input" type="password" name="password2" autocomplete="new-password" required minlength="8" maxlength="72">
+                <input class="auth-input" type="password" name="password2" autocomplete="new-password" required minlength="10" maxlength="1024">
             </label>
+            <label class="modal-check"><input type="checkbox" name="public"><span>Public computer: don't keep my keys after I close this tab</span></label>
             <button class="btn btn-accent auth-submit" type="submit">Register</button>
             <p class="auth-switch">Already have an account? <a href="/auth/login">Log in</a></p>
         </form>
         {{else}}
-        <form class="auth-form" method="post" action="/auth/login">
+        <form class="auth-form" id="login-form">
             <h1 class="auth-title">Log in</h1>
             <label class="auth-field">
                 <span>Username</span>
-                <input class="auth-input" name="username" value="{{.Username}}" autocomplete="username" required maxlength="32" {{if not .Username}}autofocus{{end}}>
+                <input class="auth-input" name="username" autocomplete="username" required maxlength="32" autofocus>
             </label>
             <label class="auth-field">
                 <span>Password</span>
-                <input class="auth-input" type="password" name="password" autocomplete="current-password" required {{if .Username}}autofocus{{end}}>
+                <input class="auth-input" type="password" name="password" autocomplete="current-password" required maxlength="1024">
             </label>
+            <label class="modal-check"><input type="checkbox" name="public"><span>Public computer: don't keep my keys after I close this tab</span></label>
             <button class="btn btn-accent auth-submit" type="submit">Log in</button>
             {{if .OpenRegistration}}
             <p class="auth-switch">New here? <a href="/auth/login?register=1">Create an account</a></p>
@@ -66,6 +84,24 @@
             {{end}}
         </form>
         {{end}}
+
+        <section class="auth-form" id="recovery-step" hidden>
+            <h1 class="auth-title">Save your recovery key</h1>
+            <p class="auth-hint">Your messages are end-to-end encrypted with keys only your password unlocks. If you ever forget the password, this key is the only way to keep your conversations. Store it somewhere safe, like a password manager.</p>
+            <code class="recovery-key" id="recovery-key"></code>
+            <div class="recovery-actions">
+                <button class="btn" type="button" id="recovery-copy">Copy</button>
+                <button class="btn" type="button" id="recovery-download">Download</button>
+            </div>
+            <label class="modal-check"><input type="checkbox" id="recovery-saved"><span>I have saved my recovery key</span></label>
+            <button class="btn btn-accent auth-submit" type="button" id="recovery-done" disabled>Continue</button>
+            <p class="auth-switch"><a href="#" id="recovery-skip">Skip for now</a></p>
+        </section>
     </main>
+
+    <script src="/static/js/argon2.min.js?v={{.V}}"></script>
+    <script src="/static/js/e2e.js?v={{.V}}"></script>
+    <script src="/static/js/keystore.js?v={{.V}}"></script>
+    <script src="/static/js/auth.js?v={{.V}}"></script>
 </body>
 </html>

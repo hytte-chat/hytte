@@ -11,10 +11,7 @@ import (
 	"time"
 )
 
-const (
-	giphyCommand  = "/giphy "
-	maxGiphyQuery = 100
-)
+const maxGiphyQuery = 100
 
 // giphySearchURL is a variable so tests can point it at a mock server.
 var giphySearchURL = "https://api.giphy.com/v1/gifs/search"
@@ -22,16 +19,6 @@ var giphySearchURL = "https://api.giphy.com/v1/gifs/search"
 var errNoGif = errors.New("no GIF found")
 
 var giphyHTTP = &http.Client{Timeout: 8 * time.Second}
-
-// parseGiphyCommand returns the search query if content is a "/giphy <query>"
-// command.
-func parseGiphyCommand(content string) (string, bool) {
-	trimmed := strings.TrimSpace(content)
-	if !strings.HasPrefix(trimmed, giphyCommand) {
-		return "", false
-	}
-	return strings.TrimSpace(strings.TrimPrefix(trimmed, giphyCommand)), true
-}
 
 // fetchGiphy searches Giphy and returns the first result's fixed_height URL.
 func fetchGiphy(ctx context.Context, apiKey, query string) (string, error) {
