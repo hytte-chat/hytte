@@ -2366,3 +2366,21 @@ body.density-cards .preview {
     background: var(--bg0);
     text-align: center;
 }
+
+/* ── Notifications (Phase 8) ───────────────────────────────────────────── */
+
+.side-item.muted { opacity: 0.55; }
+.side-item.muted.unread .side-name { font-weight: inherit; }
+.notify-sound {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+.notify-sound select { width: auto; flex: 0 0 auto; }
+.notify-sound input[type="range"] { flex: 1; min-width: 80px; accent-color: var(--accent); }
+.notify textarea { resize: vertical; font-family: inherit; }
+.radio-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}

@@ -222,6 +222,31 @@ var migrations = []string{
 		last_used_at  INTEGER
 	 );
 	 CREATE INDEX webauthn_user ON webauthn_credentials(user_id);`,
+	// 8: notification settings and Web Push subscriptions. Settings are
+	// metadata (keywords inside are encrypted to the user's own key); a
+	// subscription belongs to the session that made it and ends with it.
+	`CREATE TABLE notify_settings (
+		user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+		data    TEXT    NOT NULL
+	 );
+
+	 CREATE TABLE channel_notify (
+		user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+		level      TEXT    NOT NULL,
+		PRIMARY KEY (user_id, channel_id)
+	 );
+
+	 CREATE TABLE push_subscriptions (
+		id           INTEGER PRIMARY KEY AUTOINCREMENT,
+		user_id      INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		session_hash TEXT    NOT NULL REFERENCES sessions(token_hash) ON DELETE CASCADE,
+		endpoint     TEXT    NOT NULL UNIQUE,
+		p256dh       TEXT    NOT NULL,
+		auth         TEXT    NOT NULL,
+		created_at   INTEGER NOT NULL
+	 );
+	 CREATE INDEX push_user ON push_subscriptions(user_id);`,
 }
 
 // LegacySuffix is appended to a pre-E2E-v2 database (and its uploads

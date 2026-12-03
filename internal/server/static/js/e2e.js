@@ -284,6 +284,33 @@ function unwrapChannelKey(myDH, senderPub, wrapped, ctx) {
   return sharedKey(myDH, senderPub, info).then(function (k) { return open(k, unb64(wrapped), info); });
 }
 
+// ── Sealed to oneself ─────────────────────────────────────────────────────
+//
+// Private settings (notification keywords) are stored on the server sealed
+// to the user's own identity: X25519 with one's own public key gives a
+// secret only the holder of the private key can compute.
+//   "S1:" keyId ":" base64(iv || ciphertext)
+
+function selfKey(myDH, myPub, keyId, purpose) {
+  return sharedKey(myDH, myPub, "hytte/self/v1|" + purpose + "|" + keyId);
+}
+
+function sealForSelf(myDH, myPub, keyId, purpose, text) {
+  return selfKey(myDH, myPub, keyId, purpose).then(function (k) {
+    return seal(k, te.encode(text), purpose);
+  }).then(function (ct) { return "S1:" + keyId + ":" + b64(ct); });
+}
+
+// openForSelf rejects for another identity (e.g. after a password reset
+// made new keys) or tampered data.
+function openForSelf(myDH, myPub, keyId, purpose, sealed) {
+  var m = /^S1:(\d+):(.+)$/.exec(sealed || "");
+  if (!m || Number(m[1]) !== Number(keyId)) return Promise.reject(new Error("sealed for another key"));
+  return selfKey(myDH, myPub, keyId, purpose).then(function (k) {
+    return open(k, unb64(m[2]), purpose);
+  }).then(function (b) { return td.decode(b); });
+}
+
 // ── Messages ──────────────────────────────────────────────────────────────
 
 function msgAAD(channel, epoch, parent, senderKey) {
@@ -417,6 +444,8 @@ var api = {
   parseRecoveryKey: parseRecoveryKey,
   recoveryWrapKey: recoveryWrapKey,
   prfWrapKey: prfWrapKey,
+  sealForSelf: sealForSelf,
+  openForSelf: openForSelf,
   newChannelKey: newChannelKey,
   channelKey: channelKey,
   wrapChannelKey: wrapChannelKey,

@@ -24,6 +24,7 @@ import (
 	"hyttechat.com/hytte/internal/certs"
 	"hyttechat.com/hytte/internal/chat"
 	"hyttechat.com/hytte/internal/db"
+	"hyttechat.com/hytte/internal/push"
 	"hyttechat.com/hytte/internal/tunnel"
 	"hyttechat.com/hytte/internal/unfurl"
 	"hyttechat.com/hytte/internal/ws"
@@ -184,6 +185,12 @@ func Run(cfg Config) error {
 
 	ch := chat.New(database)
 	hub := ws.NewHub(ch, cfg.GiphyKey)
+	vapid, err := vapidKeys(database)
+	if err != nil {
+		return fmt.Errorf("push keys: %w", err)
+	}
+	notify := newNotifier(database, &push.Sender{Keys: vapid, Subject: vapidSubject(cfg.Domain)}, hub.UserActive)
+	hub.OnPost = notify.posted
 	go hub.Run()
 
 	staticSub, err := fs.Sub(staticFS, "static")
@@ -228,6 +235,12 @@ func Run(cfg Config) error {
 	}
 	mediaRoutes(mux, auth, unfurl.New(database, mediaKey))
 	profileRoutes(mux, auth, database, avatarDir, hub.ProfileChanged)
+	notifyRoutes(mux, &notifyHandlers{auth: auth, db: database, chat: ch, vapid: vapid, changed: hub.SendUser})
+	sw, err := serviceWorker(static.version)
+	if err != nil {
+		return err
+	}
+	mux.HandleFunc("GET /sw.js", sw)
 
 	// Auth (JSON; the browser derives keys from the password, see e2e.js)
 	mux.HandleFunc("GET /auth/login", auth.loginPage)

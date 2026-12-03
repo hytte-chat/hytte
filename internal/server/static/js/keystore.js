@@ -9,7 +9,7 @@
 //
 // Also kept here: the identity keys this browser has seen per user (trust on
 // first use) and which ones the user verified with a safety number.
-(function () {
+(function (root) {
 "use strict";
 
 var DB_NAME = "hytte";
@@ -19,7 +19,7 @@ var memory = null; // { user, keyId, dh, sign, persist }
 
 function idb() {
   return new Promise(function (resolve, reject) {
-    if (!window.indexedDB) return reject(new Error("IndexedDB unavailable"));
+    if (!root.indexedDB) return reject(new Error("IndexedDB unavailable"));
     var req = indexedDB.open(DB_NAME, 1);
     req.onupgradeneeded = function () { req.result.createObjectStore(STORE); };
     req.onsuccess = function () { resolve(req.result); };
@@ -86,5 +86,13 @@ function savePins(user, p) {
   return put(pinKey(user), p).catch(function () {});
 }
 
-window.Keystore = { save: save, load: load, forget: forget, pins: pins, savePins: savePins };
-})();
+// peek reads a device-kept identity without touching memory or a
+// public-computer handoff (the service worker uses it for push).
+function peek(user) {
+  return get(idKey(user)).then(function (rec) {
+    return rec && rec.dh && rec.sign && !rec.handoff ? { keyId: rec.keyId, dh: rec.dh, sign: rec.sign } : null;
+  }).catch(function () { return null; });
+}
+
+root.Keystore = { save: save, load: load, forget: forget, pins: pins, savePins: savePins, peek: peek };
+})(typeof self !== "undefined" ? self : this);

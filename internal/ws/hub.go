@@ -32,6 +32,9 @@ type Hub struct {
 	chat     *chat.Chat
 	// giphyKey enables /giphy when non-empty.
 	giphyKey string
+	// OnPost, when set before Run, learns about every new message (push
+	// notifications). It must not block.
+	OnPost func(authorID int64, m chat.Message, ch chat.Channel)
 }
 
 type userPresence struct {
@@ -92,6 +95,19 @@ func (h *Hub) Presence() map[string]string {
 		out[p.name] = p.status
 	}
 	return out
+}
+
+// UserActive reports whether userID has a tab open that is in use (D8.3:
+// push waits while the desktop is active).
+func (h *Hub) UserActive(userID int64) bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.presence[userID].status == StatusActive
+}
+
+// SendUser sends an event to every open tab of userID.
+func (h *Hub) SendUser(userID int64, v any) {
+	h.send(v, map[int64]bool{userID: true})
 }
 
 // send queues an event for the given users (nil: everyone).

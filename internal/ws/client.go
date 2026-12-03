@@ -133,6 +133,9 @@ func (c *Client) dispatchReadPump(packet Packet) {
 		if root != nil {
 			c.hub.send(event("chatThread", *root), audience(cha))
 		}
+		if c.hub.OnPost != nil {
+			c.hub.OnPost(c.UserID, m, cha)
+		}
 
 	case "editMessage":
 		var in struct {
