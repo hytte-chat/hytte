@@ -1,4 +1,5 @@
-// hytte service worker (Phase 8): Web Push for end-to-end encrypted chat.
+// hytte service worker: Web Push for end-to-end encrypted chat (Phase 8)
+// and the installable app's shell and offline page (Phase 9).
 //
 // A push carries only {c: channel, m: message}. The worker fetches the
 // encrypted message, opens it with this device's identity keys (kept in
@@ -6,8 +7,12 @@
 //   loud  — sender, conversation and text, with sound;
 //   quiet — one silent summary per conversation ("5 new messages"),
 //           replaced in place (browsers require a notification per push, D8.2).
-// Served at /sw.js; __V__ is the static version, so every front-end change
-// updates the worker.
+// App shell (D9.1): the static files are cached on install, so the app opens
+// instantly; when the network is gone a page load shows the offline page.
+// No messages are cached: they stay on the server, encrypted.
+//
+// Served at /sw.js; __V__ is the static version and __SHELL__ the list of
+// static files, so every front-end change updates the worker and its cache.
 "use strict";
 
 importScripts(
@@ -17,9 +22,63 @@ importScripts(
 );
 
 var ICON = "/static/images/icon-192.png";
+var SHELL_CACHE = "hytte-shell-__V__";
+var SHELL = __SHELL__;
+var OFFLINE = "/static/offline.html?v=__V__";
+// Static files are gzipped with "Vary: Accept-Encoding"; the URLs are
+// versioned, so the cached copy is right whatever the request headers.
+var MATCH = { ignoreVary: true };
 
-self.addEventListener("install", function () { self.skipWaiting(); });
-self.addEventListener("activate", function (e) { e.waitUntil(self.clients.claim()); });
+// down reports a proxy's error page (a tunnel answering while hytte is
+// stopped: Cloudflare's 502/530, …) rather than an answer from hytte.
+function down(r) {
+  return r.status === 502 || r.status === 503 || r.status === 504 || (r.status >= 520 && r.status <= 530);
+}
+
+function offlinePage() {
+  return caches.match(OFFLINE, MATCH).then(function (r) { return r || Response.error(); });
+}
+
+self.addEventListener("install", function (e) {
+  e.waitUntil(caches.open(SHELL_CACHE).then(function (c) {
+    // One failed file shouldn't block the worker (and push) from installing.
+    return Promise.all(SHELL.map(function (u) { return c.add(u).catch(function () {}); }));
+  }).then(function () { return self.skipWaiting(); }));
+});
+
+self.addEventListener("activate", function (e) {
+  e.waitUntil(caches.keys().then(function (keys) {
+    return Promise.all(keys.filter(function (k) { return k.indexOf("hytte-shell-") === 0 && k !== SHELL_CACHE; })
+      .map(function (k) { return caches.delete(k); }));
+  }).then(function () { return self.clients.claim(); }));
+});
+
+self.addEventListener("fetch", function (e) {
+  var req = e.request;
+  if (req.method !== "GET") return;
+  var url = new URL(req.url);
+  if (url.origin !== self.location.origin) return;
+  if (req.mode === "navigate") {
+    // Pages always come from the server (they carry the session and CSRF
+    // token); only when it can't be reached, the offline page.
+    e.respondWith(fetch(req).then(function (r) {
+      return down(r) ? offlinePage() : r;
+    }, offlinePage));
+    return;
+  }
+  if (url.pathname.indexOf("/static/") === 0) {
+    e.respondWith(caches.open(SHELL_CACHE).then(function (c) {
+      return c.match(req, MATCH).then(function (hit) {
+        if (hit) return hit;
+        return fetch(req).then(function (r) {
+          if (r.ok && url.searchParams.get("v") === "__V__") c.put(req, r.clone());
+          return r;
+        });
+      });
+    }));
+  }
+  // Everything else (API, websocket, media, avatars) goes straight through.
+});
 
 function where(ch, me) {
   if (ch.kind === "channel" || ch.kind === "private") return "#" + ch.name;

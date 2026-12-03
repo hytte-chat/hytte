@@ -370,13 +370,34 @@ function setStatus(ok, text) {
   el.title = text;
 }
 
+var wsRetry = null;
+var offlineTimer = null;
+
+// setOffline shows the "reconnecting" banner after a few seconds without a
+// connection (short blips don't flash it).
+function setOffline(on) {
+  clearTimeout(offlineTimer);
+  var el = $("offline-banner");
+  if (!on) { el.hidden = true; return; }
+  offlineTimer = setTimeout(function () {
+    el.textContent = navigator.onLine === false ? "No internet connection — hytte reconnects when you're back online" : "Connection lost — reconnecting…";
+    el.hidden = false;
+  }, 3000);
+}
+
 function connectWS() {
+  clearTimeout(wsRetry);
+  wsRetry = null;
+  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
   var proto = location.protocol === "https:" ? "wss" : "ws";
-  ws = new WebSocket(proto + "://" + window.location.host + "/ws");
-  ws.onopen = function () { setStatus(true, "Connected"); };
+  var sock = new WebSocket(proto + "://" + window.location.host + "/ws");
+  ws = sock;
+  ws.onopen = function () { setStatus(true, "Connected"); setOffline(false); };
   ws.onclose = function () {
+    if (sock !== ws) return; // an old socket
     setStatus(false, "Disconnected — reconnecting…");
-    setTimeout(connectWS, 2500);
+    setOffline(true);
+    wsRetry = setTimeout(connectWS, navigator.onLine === false ? 5000 : 2500);
   };
   ws.onmessage = function (e) {
     var msg;
@@ -3141,6 +3162,103 @@ function downloadText(name, text) {
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
+// MOBILE: long-press message actions, installing the app (Phase 9)
+// ══════════════════════════════════════════════════════════════════════════════
+
+function clearTouchActions(except) {
+  document.querySelectorAll(".msg.touch-actions").forEach(function (c) {
+    if (c !== except) c.classList.remove("touch-actions");
+  });
+}
+
+// initTouch: on touch screens there's no hover, so a long press on a
+// message shows its action bar (react, reply, copy, edit, delete).
+function initTouch() {
+  var press = null;
+  var LONG = 450, SLOP = 10;
+  var cancel = function () {
+    if (press) clearTimeout(press.timer);
+    press = null;
+  };
+  document.addEventListener("touchstart", function (e) {
+    if (e.target.closest(".msg-actions")) return;
+    clearTouchActions();
+    cancel();
+    var card = e.target.closest(".msg");
+    if (!card || card.classList.contains("editing") || e.touches.length !== 1 || e.target.closest("textarea, input")) return;
+    var t = e.touches[0];
+    press = { card: card, x: t.clientX, y: t.clientY, fired: false };
+    press.timer = setTimeout(function () {
+      if (!press) return;
+      press.fired = true;
+      card.classList.add("touch-actions");
+      if (navigator.vibrate) navigator.vibrate(8);
+    }, LONG);
+  }, { passive: true });
+  document.addEventListener("touchmove", function (e) {
+    if (!press || press.fired) return;
+    var t = e.touches[0];
+    if (Math.abs(t.clientX - press.x) > SLOP || Math.abs(t.clientY - press.y) > SLOP) cancel();
+  }, { passive: true });
+  document.addEventListener("touchend", function (e) {
+    // After a long press, don't also "click" what was under the finger.
+    if (press && press.fired && e.cancelable) e.preventDefault();
+    cancel();
+  }, { passive: false });
+  document.addEventListener("touchcancel", cancel);
+  // Android opens the system menu on long press; the action bar replaces it.
+  document.addEventListener("contextmenu", function (e) {
+    if (e.target.closest(".msg") && window.matchMedia("(pointer: coarse)").matches) e.preventDefault();
+  });
+  document.addEventListener("scroll", function () { clearTouchActions(); }, true);
+  document.addEventListener("click", function (e) {
+    if (e.target.closest(".msg.touch-actions .msg-actions")) setTimeout(clearTouchActions, 0);
+  });
+}
+
+var installPrompt = null;
+
+function standalone() {
+  return window.matchMedia("(display-mode: standalone)").matches || navigator.standalone === true;
+}
+
+function isIOS() {
+  return /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+}
+
+function updateInstallItem() {
+  var el = $("install-item");
+  if (el) el.hidden = standalone() || !(installPrompt || isIOS());
+}
+
+function initInstall() {
+  window.addEventListener("beforeinstallprompt", function (e) {
+    e.preventDefault();
+    installPrompt = e;
+    updateInstallItem();
+  });
+  window.addEventListener("appinstalled", function () {
+    installPrompt = null;
+    updateInstallItem();
+    toast("hytte is installed", "success");
+  });
+  updateInstallItem();
+}
+
+function installApp() {
+  if (installPrompt) {
+    var p = installPrompt;
+    installPrompt = null;
+    p.prompt();
+    p.userChoice.then(updateInstallItem, updateInstallItem);
+    return;
+  }
+  dialog("Install hytte",
+    '<p class="modal-text">In Safari, tap <b>Share</b> (the square with the arrow), then <b>Add to Home Screen</b>. Open hytte from the home screen afterwards.</p>' +
+    '<p class="modal-note">On iPhone and iPad, push notifications only work in the installed app.</p>', null, "Close");
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
 // NOTIFICATIONS: settings, keywords, sounds, Web Push on this device (Phase 8)
 // ══════════════════════════════════════════════════════════════════════════════
 
@@ -3221,9 +3339,10 @@ function pushRegistration() {
   return navigator.serviceWorker.register("/sw.js").then(function () { return navigator.serviceWorker.ready; });
 }
 
-// pushState: "unsupported" | "public" (keys not kept on this device) |
-// "denied" | "on" | "off".
+// pushState: "unsupported" | "ios" (install to the home screen first) |
+// "public" (keys not kept on this device) | "denied" | "on" | "off".
 function pushState() {
+  if (isIOS() && !standalone()) return Promise.resolve("ios");
   if (!pushSupported() || !S.notify || !S.notify.vapid) return Promise.resolve("unsupported");
   return Keystore.peek(S.me).then(function (kept) {
     if (!kept) return "public";
@@ -3287,6 +3406,7 @@ function togglePush(on, el) {
 
 var PUSH_TEXT = {
   unsupported: "This browser or address can't receive push notifications (needs https:// or localhost).",
+  ios: "On iPhone and iPad, push works in the installed app: tap Share, then “Add to Home Screen”, and open hytte from there.",
   public: "Not on a public computer: this device doesn't keep your keys, so it couldn't decrypt them.",
   denied: "Notifications are blocked for this site in the browser settings.",
   on: "On for this device — you'll get notifications when hytte is closed.",
@@ -4182,6 +4302,7 @@ var ACTIONS = {
   "push-disable": function (el) { togglePush(false, el); },
   "desktop-allow": askDesktopPermission,
   "channel-notify": openChannelNotify,
+  "install-app": installApp,
   density: toggleDensity,
   theme: toggleTheme,
   "change-password": function () { $("pw-form").reset(); showModal("pw-modal"); },
@@ -4313,7 +4434,14 @@ document.addEventListener("DOMContentLoaded", function () {
     S.channels.forEach(function (ch) { if (ch.loaded) rerenderChannel(ch); });
   });
   unlockIdentity().then(connectWS);
+  // Phones suspend background tabs and drop sockets without a close event:
+  // reconnect as soon as the app is back or the network returns.
+  window.addEventListener("online", function () { if (S.ident) connectWS(); });
+  document.addEventListener("visibilitychange", function () { if (!document.hidden && S.ident) connectWS(); });
+  initTouch();
+  initInstall();
   if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("/sw.js").catch(function (err) { console.warn("service worker:", err); });
     navigator.serviceWorker.addEventListener("message", function (e) {
       if (e.data && e.data.type === "open" && typeof e.data.url === "string") {
         var h = new URL(e.data.url, location.href).hash;

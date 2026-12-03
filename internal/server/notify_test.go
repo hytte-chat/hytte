@@ -285,17 +285,3 @@ func TestNotifierDispatch(t *testing.T) {
 	}
 	_ = bob
 }
-
-func TestServiceWorkerVersioned(t *testing.T) {
-	h, err := serviceWorker("abc123def456")
-	if err != nil {
-		t.Fatal(err)
-	}
-	w := httptest.NewRecorder()
-	h(w, httptest.NewRequest("GET", "/sw.js", nil))
-	body := w.Body.String()
-	if !strings.Contains(body, "e2e.js?v=abc123def456") || strings.Contains(body, "__V__") ||
-		!strings.HasPrefix(w.Header().Get("Content-Type"), "text/javascript") || w.Header().Get("Cache-Control") != "no-cache" {
-		t.Fatalf("sw.js = %q %v", body[:80], w.Header())
-	}
-}

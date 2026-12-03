@@ -316,4 +316,9 @@ if (pk && loginForm) {
 bind("register-form", register, "Creating your keys…");
 var setupForm = bind("setup-form", setup, "Setting up…");
 if (setupForm) initSetup(setupForm);
+
+// The installable app's service worker (app shell, offline page, push).
+if ("serviceWorker" in navigator && window.isSecureContext) {
+  navigator.serviceWorker.register("/sw.js").catch(function () {});
+}
 })();
