@@ -247,6 +247,44 @@ var migrations = []string{
 		created_at   INTEGER NOT NULL
 	 );
 	 CREATE INDEX push_user ON push_subscriptions(user_id);`,
+	// 9: admin & moderation (Phase 10). Roles and account state; server
+	// settings changed in the admin panel; an audit log of admin actions;
+	// reports of messages (with the text the reporter's browser decrypted).
+	// The oldest set-up account of an existing server becomes its admin.
+	`ALTER TABLE users ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0;
+	 ALTER TABLE users ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0;
+	 ALTER TABLE users ADD COLUMN deleted  INTEGER NOT NULL DEFAULT 0;
+	 UPDATE users SET is_admin = 1 WHERE id = (SELECT MIN(id) FROM users WHERE auth_hash != '');
+
+	 CREATE TABLE server_settings (
+		name  TEXT PRIMARY KEY,
+		value TEXT NOT NULL
+	 );
+
+	 CREATE TABLE audit_log (
+		id     INTEGER PRIMARY KEY AUTOINCREMENT,
+		ts     INTEGER NOT NULL,
+		actor  TEXT    NOT NULL,
+		action TEXT    NOT NULL,
+		target TEXT    NOT NULL DEFAULT '',
+		detail TEXT    NOT NULL DEFAULT ''
+	 );
+	 CREATE INDEX audit_ts ON audit_log(ts);
+
+	 CREATE TABLE reports (
+		id           INTEGER PRIMARY KEY AUTOINCREMENT,
+		message_id   INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+		channel_id   INTEGER REFERENCES channels(id) ON DELETE SET NULL,
+		channel_name TEXT    NOT NULL,
+		reporter     TEXT    NOT NULL,
+		author       TEXT    NOT NULL,
+		reason       TEXT    NOT NULL,
+		content      TEXT    NOT NULL,
+		created_at   INTEGER NOT NULL,
+		resolved_at  INTEGER,
+		resolved_by  TEXT    NOT NULL DEFAULT '',
+		resolution   TEXT    NOT NULL DEFAULT ''
+	 );`,
 }
 
 // LegacySuffix is appended to a pre-E2E-v2 database (and its uploads

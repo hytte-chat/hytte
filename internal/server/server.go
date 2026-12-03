@@ -41,6 +41,9 @@ type PageData struct {
 	Giphy             bool
 	V                 string // static asset version for cache busting
 	MaxUpload         int64
+	// MFARequired: the server requires MFA and this user has none yet; the
+	// app shows only the setup (D10.3 "require MFA").
+	MFARequired bool
 }
 
 // uploadNameRE matches stored upload names (db.RandomToken).
@@ -82,6 +85,11 @@ type Config struct {
 	DataDir          string
 	DBPath           string // default <DataDir>/hytte.db
 	OpenRegistration bool
+	// RegistrationFlag: -r was given, so it sets and locks the setting
+	// (D10.3); otherwise the admin panel decides.
+	RegistrationFlag bool
+	RequireMFA       bool
+	RequireMFAFlag   bool
 	PersistImages    bool
 	GiphyKey         string
 	MaxUpload        int64
@@ -177,9 +185,13 @@ func Run(cfg Config) error {
 		return err
 	}
 	defer database.Close()
-	if !cfg.OpenRegistration {
+	settings, err := newSettingsStore(database, lockedSettings(cfg))
+	if err != nil {
+		return err
+	}
+	if !settings.get().Registration {
 		if users, err := database.Users(); err == nil && len(users) == 0 {
-			log.Printf("No accounts yet and sign-up is off: create the first one with `hytte -u NAME` (same -d/--db), or start with -r")
+			log.Printf("No accounts yet and sign-up is off: create the first one with `hytte -u NAME` (same -d/--db), or start with -r. The first account is the admin.")
 		}
 	}
 
@@ -204,16 +216,16 @@ func Run(cfg Config) error {
 
 	indexTmpl := mustTemplate("index", "static/templates/index.html")
 	auth := &authHandlers{
-		staticVersion:    static.version,
-		db:               database,
-		tmpl:             mustTemplate("login", "static/templates/login.html"),
-		openRegistration: cfg.OpenRegistration,
-		secureCookies:    cfg.TLS,
-		domain:           cfg.Domain,
-		quickTunnel:      cfg.Tunnel && cfg.TunnelToken == "" && cfg.Domain == "",
-		mfa:              newMFAStore(),
-		disconnectUser:   hub.DisconnectUser,
-		userChanged:      hub.UserChanged,
+		staticVersion:  static.version,
+		db:             database,
+		tmpl:           mustTemplate("login", "static/templates/login.html"),
+		settings:       settings,
+		secureCookies:  cfg.TLS,
+		domain:         cfg.Domain,
+		quickTunnel:    cfg.Tunnel && cfg.TunnelToken == "" && cfg.Domain == "",
+		mfa:            newMFAStore(),
+		disconnectUser: hub.DisconnectUser,
+		userChanged:    hub.UserChanged,
 	}
 
 	// Current public tunnel hostname (free tunnel domains rotate).
@@ -239,6 +251,16 @@ func Run(cfg Config) error {
 	if err := pwaRoutes(mux, static.version); err != nil {
 		return err
 	}
+	adminRoutes(mux, &adminHandlers{
+		auth: auth, db: database, chat: ch, hub: hub, settings: settings, avatarDir: avatarDir,
+		setupURL: func(r *http.Request, token string) string {
+			scheme := "http"
+			if auth.secure(r) {
+				scheme = "https"
+			}
+			return scheme + "://" + r.Host + "/auth/setup#" + token
+		},
+	})
 
 	// Auth (JSON; the browser derives keys from the password, see e2e.js)
 	mux.HandleFunc("GET /auth/login", auth.loginPage)
@@ -250,9 +272,7 @@ func Run(cfg Config) error {
 	mux.HandleFunc("POST /auth/login/webauthn/finish", auth.loginWebAuthnFinish)
 	mux.HandleFunc("POST /auth/passkey/begin", auth.passkeyBegin)
 	mux.HandleFunc("POST /auth/passkey/finish", auth.passkeyFinish)
-	if cfg.OpenRegistration {
-		mux.HandleFunc("POST /auth/register", auth.register)
-	}
+	mux.HandleFunc("POST /auth/register", auth.register)
 	mux.HandleFunc("POST /auth/setup/info", auth.setupInfo)
 	mux.HandleFunc("POST /auth/setup", auth.setup)
 	mux.HandleFunc("POST /auth/keys", auth.keys)
@@ -270,14 +290,14 @@ func Run(cfg Config) error {
 	mux.HandleFunc("POST /auth/mfa/webauthn/delete", auth.webAuthnDelete)
 
 	// WebSocket
-	mux.HandleFunc("GET /ws", auth.requireAuth(func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /ws", auth.requireAuth(auth.requireMFASetUp(func(w http.ResponseWriter, r *http.Request) {
 		s, _ := sessionFrom(r)
 		ws.ServeWS(hub, w, r, s.ID, s.Username)
-	}, false))
+	}), false))
 
 	// Chat download: one channel, access-checked, as stored (ciphertext).
 	// The browser decrypts it into its "Export" file.
-	mux.HandleFunc("GET /chat/download", auth.requireAuth(func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /chat/download", auth.requireAuth(auth.requireMFASetUp(func(w http.ResponseWriter, r *http.Request) {
 		s, _ := sessionFrom(r)
 		id, _ := strconv.ParseInt(r.URL.Query().Get("channel"), 10, 64)
 		if id == 0 {
@@ -297,10 +317,10 @@ func Run(cfg Config) error {
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
 		w.Write(content)
-	}, false))
+	}), false))
 
 	// Chat upload
-	mux.HandleFunc("POST /chat/upload", auth.requireAuth(func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /chat/upload", auth.requireAuth(auth.requireMFASetUp(func(w http.ResponseWriter, r *http.Request) {
 		s, _ := sessionFrom(r)
 		if r.Header.Get("X-CSRF-Token") == "" || !checkCSRF(r, s) {
 			http.Error(w, "invalid CSRF token", http.StatusForbidden)
@@ -364,7 +384,7 @@ func Run(cfg Config) error {
 		}
 
 		http.Error(w, "no file supplied", http.StatusBadRequest)
-	}, false))
+	}), false))
 
 	// Serve individual uploaded (encrypted) files. No directory listing:
 	// only files uploaded through chat are reachable, by their exact random
@@ -396,6 +416,7 @@ func Run(cfg Config) error {
 			Giphy:             cfg.GiphyKey != "",
 			V:                 static.version,
 			MaxUpload:         cfg.MaxUpload,
+			MFARequired:       auth.mfaMissing(s.ID),
 		}
 
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")

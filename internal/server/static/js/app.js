@@ -128,6 +128,7 @@ function profileOf(name) { return (name && S && S.profiles && S.profiles.get(nam
 
 // D6.1: nickname -> full name -> username.
 function displayName(name) {
+  if (S && S.deleted && S.deleted.has(name)) return "deleted user";
   var p = profileOf(name);
   return p.nickname || p.fullName || name || "";
 }
@@ -327,6 +328,13 @@ var S = {
   requests: [],        // [{ channel, key }] we could fulfil
   pins: {},            // username -> { keys: [ids], verified: id, changed: id }
   hasRecovery: true,
+  // Admin & moderation (Phase 10)
+  admin: false,
+  policy: { channelCreation: "everyone", broadcast: "everyone" },
+  admins: new Set(),   // usernames of admins
+  deleted: new Set(),  // usernames of deleted accounts ("~deleted-<id>")
+  reports: 0,          // open reports (admins only)
+  mfaRequired: metaContent("mfa-required") === "true",
 };
 
 var BROADCAST = ["channel", "all", "here"];
@@ -398,6 +406,9 @@ function connectWS() {
     setStatus(false, "Disconnected — reconnecting…");
     setOffline(true);
     wsRetry = setTimeout(connectWS, navigator.onLine === false ? 5000 : 2500);
+    // An admin may have made MFA required: the socket is refused until it's
+    // set up, and the page shows how.
+    mfaGet().then(function (st) { if (st.required) location.reload(); }, function () {});
   };
   ws.onmessage = function (e) {
     var msg;
@@ -436,6 +447,11 @@ var HANDLERS = {
   user: onUser,
   prefs: onPrefs,
   notifySettings: applyNotify,
+  role: onRole,
+  settings: onPolicy,
+  reports: onReports,
+  reported: function () { toast("Reported. Thank you: the admins will take a look.", "success"); },
+  userDeleted: function () { if (ws) ws.close(); }, // reconnect: a fresh hello without them
 };
 
 function storeProfile(u) {
@@ -492,10 +508,19 @@ function onHello(h) {
   (h.channels || []).forEach(function (c) { S.channels.set(c.id, fresh(c)); });
   S.users = new Map();
   S.profiles = new Map();
+  S.admins = new Set();
+  S.deleted = new Set();
   (h.users || []).forEach(function (u) {
-    S.users.set(u.name, u.status);
+    noteFlags(u);
+    // Deleted accounts keep their keys (old signatures still verify) but
+    // aren't people you can pick, mention or message.
+    if (!u.deleted) S.users.set(u.name, u.status);
     storeProfile(u);
   });
+  S.admin = !!h.admin;
+  S.policy = h.settings || S.policy;
+  S.reports = h.reports || 0;
+  updateAdminUI();
   rebuildKeyIndex(h.users || []);
   S.wrapped = new Map();
   S.keyCache = new Map();
@@ -836,6 +861,8 @@ var COPY_SVG =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg>';
 var EDIT_SVG =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 013 3L7 19l-4 1 1-4 12.5-12.5z"/></svg>';
+var FLAG_SVG =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><path d="M4 22V4"/><path d="M4 4h13l-2 4 2 4H4"/></svg>';
 var DEL_SVG =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14H6L5 6"/></svg>';
 
@@ -872,14 +899,14 @@ function buildMessage(msg, ch, ctx) {
     (isOwn(msg.author)
       ? '<button class="btn btn-sm btn-ghost" data-act="edit" title="Edit">' + EDIT_SVG + "</button>" +
         '<button class="btn btn-sm btn-ghost btn-danger-ghost" data-act="delete" title="Delete">' + DEL_SVG + "</button>"
-      : "") +
+      : '<button class="btn btn-sm btn-ghost" data-act="report" title="Report to admins">' + FLAG_SVG + "</button>") +
     "</div>";
   card._msg = msg;
   paintAvatars(card);
   var body = card.querySelector(".msg-body");
   body._msg = msg;
   card._rendered = renderBody(body, ch).then(function (plain) {
-    card.classList.toggle("mentioned", plain !== null && !isOwn(msg.author) && (mentionsMe(plain) || !!keywordMe(plain)));
+    card.classList.toggle("mentioned", plain !== null && !isOwn(msg.author) && (mentionsMe(plain, false, msg.author) || !!keywordMe(plain)));
     return plain;
   });
   renderReactions(card, msg.reactions || {});
@@ -1023,7 +1050,7 @@ function rerenderChannel(ch) {
   document.querySelectorAll('.msg[data-channel="' + ch.id + '"] .msg-body').forEach(function (b) {
     var card = b.closest(".msg");
     var p = renderBody(b, ch).then(function (plain) {
-      card.classList.toggle("mentioned", plain !== null && !isOwn(card.dataset.author) && (mentionsMe(plain) || !!keywordMe(plain)));
+      card.classList.toggle("mentioned", plain !== null && !isOwn(card.dataset.author) && (mentionsMe(plain, false, card.dataset.author) || !!keywordMe(plain)));
     });
     all.push(p);
   });
@@ -1070,19 +1097,28 @@ function knownMention(name) {
   return hit;
 }
 
-// mentionsMe reports whether plaintext addresses the current user: @me,
-// @channel, @all or @here (activeOnly checks sentActive for @here).
-function mentionsMe(plain, activeOnly) {
+// mentionsMe reports whether plaintext by author addresses the current
+// user: @me, @channel, @all or @here (activeOnly checks sentActive for
+// @here). The last three count only if author may notify everyone (D10.3).
+function mentionsMe(plain, activeOnly, author) {
   if (!plain || !S.me) return false;
+  var broadcast = broadcastAllowed(author);
   var me = S.me.toLowerCase();
   var re = new RegExp(MENTION_RE.source, "g");
   var m;
   while ((m = re.exec(plain))) {
     var n = m[2].toLowerCase();
-    if (n === me || n === "channel" || n === "all") return true;
+    if (n === me) return true;
+    if (!broadcast) continue;
+    if (n === "channel" || n === "all") return true;
     if (n === "here" && (!activeOnly || sentActive)) return true;
   }
   return false;
+}
+
+// broadcastAllowed: may author's @channel/@all/@here notify people?
+function broadcastAllowed(author) {
+  return S.policy.broadcast !== "admins" || S.admins.has(author);
 }
 
 function hasBroadcastMention(text) {
@@ -1418,13 +1454,13 @@ function onChatMessage(msg) {
   if (viewing) scheduleMarkRead(ch);
   plainP.then(function (plain) {
     if (isOwn(msg.author)) return;
-    if (!viewing && plain !== null && (mentionsMe(plain, true) || keywordMe(plain))) {
+    if (!viewing && plain !== null && (mentionsMe(plain, true, msg.author) || keywordMe(plain))) {
       ch.mentions = (ch.mentions || 0) + 1;
       renderSidebar();
     }
     // Mentions are only visible here, after decrypting: being mentioned
     // (directly or via @here/@channel/@all) follows the thread.
-    if (plain !== null && mentionsMe(plain, true)) {
+    if (plain !== null && mentionsMe(plain, true, msg.author)) {
       wsSend("follow", { id: msg.id, follow: true });
     }
     maybeNotify(ch, msg, plain);
@@ -1500,7 +1536,7 @@ function onReply(ch, msg) {
   plainP.then(function (plain) {
     if (isOwn(msg.author)) return;
     var follows = (msg.followers || []).indexOf(S.me) >= 0;
-    var mentioned = plain !== null && mentionsMe(plain, true);
+    var mentioned = plain !== null && mentionsMe(plain, true, msg.author);
     if (mentioned && !follows) {
       follows = true;
       msg.followers = (msg.followers || []).concat([S.me]);
@@ -1784,7 +1820,7 @@ function maybeNotify(ch, msg, plain) {
     level: channelLevel(ch, "desktop"),
     direct: isDM(ch),
     follows: !!msg.parent && (msg.followers || []).indexOf(S.me) >= 0,
-    mentioned: plain !== null && mentionsMe(plain, true),
+    mentioned: plain !== null && mentionsMe(plain, true, msg.author),
     keyword: plain !== null && !!keywordMe(plain),
   });
   if (verdict !== "loud") return;
@@ -2774,6 +2810,10 @@ function send(comp) {
   }
 
   var broadcast = hasBroadcastMention(txt);
+  if (broadcast && !broadcastAllowed(S.me)) {
+    toast("@" + broadcast + " doesn't notify anyone here: on this server only admins can use it", "warn");
+    broadcast = null;
+  }
   var n = memberCount(t.ch);
   var confirmed = broadcast && n > 10
     ? confirmDialog("Notify " + n + " people?", "@" + broadcast + " notifies " +
@@ -3055,7 +3095,9 @@ function scheduleFulfil() {
 function onUser(ev) {
   var u = ev.user;
   var known = S.users.has(u.name);
-  S.users.set(u.name, u.status);
+  noteFlags(u);
+  if (u.deleted) S.users.delete(u.name);
+  else S.users.set(u.name, u.status);
   storeProfile(u);
   indexUser(u);
   checkPins();
@@ -3536,7 +3578,8 @@ function mfaGet() {
   });
 }
 
-function fmtDay(ts) {
+// fmtDate formats a date given in unix seconds (fmtDay takes milliseconds).
+function fmtDate(ts) {
   return ts ? new Date(ts * 1000).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" }) : "";
 }
 
@@ -3555,10 +3598,14 @@ function askPassword(title, intro, ok, extra) {
 
 function openMFA() {
   mfaGet().then(function (st) {
+    if (S.mfaRequired && (st.totp || (st.keys || []).length)) {
+      location.reload(); // set up: the server lets us in now
+      return;
+    }
     var waOK = st.passkeysAvailable && window.WA && WA.supported();
     var html = '<div class="mfa">';
     html += '<section class="mfa-section"><div class="mfa-row"><div><b>Authenticator app</b><div class="mfa-sub">' +
-      (st.totp ? "On since " + esc(fmtDay(st.totpCreated)) : "6-digit codes from an app like Aegis, 2FAS, Google Authenticator or 1Password. Works on any address, quick tunnels included.") +
+      (st.totp ? "On since " + esc(fmtDate(st.totpCreated)) : "6-digit codes from an app like Aegis, 2FAS, Google Authenticator or 1Password. Works on any address, quick tunnels included.") +
       "</div></div>" +
       (st.totp
         ? '<button type="button" class="btn btn-sm" data-act="mfa-totp-remove">Remove</button>'
@@ -3581,7 +3628,7 @@ function openMFA() {
     (st.keys || []).forEach(function (k) {
       html += '<div class="mfa-key"><span class="mfa-key-name">🔑 ' + esc(k.name) + "</span>" +
         (k.hasPRF ? '<span class="mfa-badge" title="Signing in with this passkey also unlocks your messages">unlocks messages</span>' : "") +
-        '<span class="mfa-sub">added ' + esc(fmtDay(k.createdAt)) + (k.lastUsedAt ? " · used " + esc(fmtDay(k.lastUsedAt)) : "") + "</span>" +
+        '<span class="mfa-sub">added ' + esc(fmtDate(k.createdAt)) + (k.lastUsedAt ? " · used " + esc(fmtDate(k.lastUsedAt)) : "") + "</span>" +
         '<button type="button" class="btn btn-sm btn-ghost" data-act="mfa-key-remove" data-id="' + Number(k.id) + '" data-name="' + esc(k.name) + '">Remove</button></div>';
     });
     html += "</section>";
@@ -3764,10 +3811,13 @@ function closeModals() {
 var dialogResolve = null;
 
 // dialog opens the generic modal. body is HTML; ok: button label or null
-// (information only). Resolves with the form on submit, null on cancel.
-function dialog(title, body, ok, cancel, wide) {
+// (information only). size: true (wide) or "large" (a fixed, big panel
+// for content that grows, like the admin panel). Resolves with the form on
+// submit, null on cancel.
+function dialog(title, body, ok, cancel, size) {
   closeModals();
-  $("dialog-form").classList.toggle("modal-wide", !!wide);
+  $("dialog-form").classList.toggle("modal-wide", size === true);
+  $("dialog-form").classList.toggle("modal-large", size === "large");
   $("dialog-title").textContent = title;
   $("dialog-body").innerHTML = body;
   $("dialog-ok").hidden = !ok;
@@ -4271,6 +4321,278 @@ function initProfileModal() {
   });
 }
 
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ADMIN & MODERATION (Phase 10)
+// ══════════════════════════════════════════════════════════════════════════════
+//
+// Admins act on accounts, channels and settings, and on messages members
+// report: they can't read conversations, only what a reporter chose to send.
+
+function noteFlags(u) {
+  if (u.admin) S.admins.add(u.name); else S.admins.delete(u.name);
+  if (u.deleted) S.deleted.add(u.name); else S.deleted.delete(u.name);
+}
+
+function updateAdminUI() {
+  $("admin-item").hidden = !S.admin;
+  $("admin-badge").textContent = S.admin && S.reports ? String(S.reports) : "";
+  $("new-channel-btn").hidden = S.policy.channelCreation === "admins" && !S.admin;
+}
+
+function onRole(ev) {
+  S.admin = !!ev.admin;
+  if (!S.admin) S.reports = 0;
+  updateAdminUI();
+  toast(S.admin ? "You are now an admin of this server." : "You are no longer an admin.", "success");
+  if (S.admin && ws) ws.close(); // reconnect for the report count
+}
+
+function onPolicy(ev) {
+  S.policy = ev.settings || S.policy;
+  updateAdminUI();
+}
+
+function onReports(ev) {
+  S.reports = ev.count || 0;
+  updateAdminUI();
+  if (adminTab === "reports" && !$("dialog-modal").hidden && $("dialog-body").querySelector(".admin")) openAdmin("reports");
+}
+
+function reportMessage(card) {
+  var id = Number(card.dataset.id);
+  var text = plainOf(id);
+  if (text === null) return toast("This message can't be read on this device yet", "error");
+  dialog("Report message",
+    '<p class="modal-text">The admins will see this message\'s text, who wrote it and where. They can\'t read anything else in this conversation.</p>' +
+    '<blockquote class="report-quote">' + esc(text) + "</blockquote>" +
+    '<label class="auth-field"><span>Why are you reporting it?</span>' +
+    '<textarea class="auth-input" name="reason" rows="3" maxlength="500" required></textarea></label>',
+    "Report").then(function (f) {
+    if (!f) return;
+    wsSend("report", { id: id, reason: f.reason.value.trim(), content: text });
+  });
+}
+
+var adminTab = "users";
+var ADMIN_TABS = [["users", "Users"], ["channels", "Channels"], ["reports", "Reports"], ["settings", "Settings"], ["audit", "Audit log"]];
+
+function adminGet() {
+  return fetch("/admin/state", { credentials: "same-origin", cache: "no-store" }).then(function (r) {
+    return r.json().then(function (d) { if (!r.ok) throw new Error(d.error || "HTTP " + r.status); return d; });
+  });
+}
+
+function openAdmin(tab) {
+  adminTab = tab || adminTab;
+  adminGet().then(function (st) {
+    S.reports = st.reports.filter(function (r) { return !r.resolvedAt; }).length;
+    updateAdminUI();
+    var html = '<div class="admin"><nav class="admin-tabs" role="tablist">' + ADMIN_TABS.map(function (t) {
+      var badge = t[0] === "reports" && S.reports ? ' <b class="menu-badge">' + S.reports + "</b>" : "";
+      return '<button type="button" role="tab" class="admin-tab' + (t[0] === adminTab ? " active" : "") + '" data-act="admin-tab" data-tab="' + t[0] + '">' + t[1] + badge + "</button>";
+    }).join("") + '</nav><div class="admin-pane">' + ADMIN_VIEWS[adminTab](st) + "</div></div>";
+    var open = !$("dialog-modal").hidden && $("dialog-body").querySelector(".admin");
+    if (open) {
+      $("dialog-body").innerHTML = html;
+      paintAvatars($("dialog-body"));
+    } else {
+      dialog("Admin", html, null, "Close", "large");
+    }
+  }).catch(function (err) { toast(err.message, "error"); });
+}
+
+function adminBtn(act, label, data, danger) {
+  var attrs = Object.keys(data).map(function (k) { return " data-" + k + '="' + esc(String(data[k])) + '"'; }).join("");
+  return '<button type="button" class="btn btn-sm' + (danger ? " btn-danger-ghost" : "") + '" data-act="' + act + '"' + attrs + ">" + esc(label) + "</button>";
+}
+
+var ADMIN_VIEWS = {
+  users: function (st) {
+    var rows = st.users.map(function (u) {
+      var me = u.name === S.me;
+      var tags = (u.admin ? '<span class="admin-tag">admin</span>' : "") +
+        (u.disabled ? '<span class="admin-tag warn">disabled</span>' : "") +
+        (u.pending ? '<span class="admin-tag">not set up</span>' : "") +
+        (u.mfa ? '<span class="admin-tag">2FA</span>' : "");
+      var full = u.nickname || u.fullName;
+      var acts = [];
+      if (!me) acts.push(adminBtn("admin-user", u.admin ? "Remove admin" : "Make admin", { id: u.id, op: u.admin ? "demote" : "promote", name: u.name }));
+      else if (!u.admin) acts.push(adminBtn("admin-user", "Make admin", { id: u.id, op: "promote", name: u.name }));
+      acts.push(adminBtn("admin-user", "Setup link", { id: u.id, op: "setup-link", name: u.name }));
+      if (u.mfa) acts.push(adminBtn("admin-user", "Reset 2FA", { id: u.id, op: "reset-mfa", name: u.name }));
+      if (!me) {
+        acts.push(adminBtn("admin-user", u.disabled ? "Enable" : "Disable", { id: u.id, op: u.disabled ? "enable" : "disable", name: u.name }));
+        acts.push(adminBtn("admin-user", "Delete", { id: u.id, op: "delete", name: u.name }, true));
+      }
+      return '<div class="admin-row"><div class="admin-who">' + avatarHTML(u.name, "avatar-xs") +
+        "<div><b>" + esc(full || u.name) + "</b>" + (full ? ' <small class="people-handle">@' + esc(u.name) + "</small>" : "") + (me ? " (you)" : "") +
+        '<div class="admin-sub">' + tags + "joined " + esc(fmtDate(u.createdAt)) + "</div></div></div>" +
+        '<div class="admin-acts">' + acts.join("") + "</div></div>";
+    }).join("");
+    return '<div class="admin-bar"><span class="admin-sub">' + st.users.length + " accounts</span>" +
+      adminBtn("admin-create-user", "Add user", {}) + "</div>" + rows;
+  },
+
+  channels: function (st) {
+    if (!st.channels.length) return '<p class="modal-note">No channels.</p>';
+    return '<p class="modal-note">Direct messages are private conversations and aren\'t listed.</p>' + st.channels.map(function (c) {
+      var general = c.id === 1;
+      var acts = [adminBtn("admin-channel", "Rename", { id: c.id, op: "rename", name: c.name })];
+      if (!general) {
+        acts.push(c.archived
+          ? adminBtn("admin-channel", "Restore", { id: c.id, op: "restore", name: c.name })
+          : adminBtn("admin-channel", "Archive", { id: c.id, op: "archive", name: c.name }));
+        acts.push(adminBtn("admin-channel", "Delete", { id: c.id, op: "delete", name: c.name }, true));
+      }
+      return '<div class="admin-row' + (c.archived ? " muted" : "") + '"><div><b>' + (c.kind === "private" ? "🔒 " : "#") + esc(c.name) + "</b>" +
+        (c.archived ? ' <span class="admin-tag warn">archived</span>' : "") +
+        '<div class="admin-sub">' + (c.kind === "private" ? c.members + " members · " : "everyone · ") + c.messages + " messages" +
+        (c.topic ? " · " + esc(c.topic) : "") + "</div></div>" +
+        '<div class="admin-acts">' + acts.join("") + "</div></div>";
+    }).join("");
+  },
+
+  reports: function (st) {
+    if (!st.reports.length) return '<p class="modal-note">No reports. Members can report a message from its actions (the flag).</p>';
+    return st.reports.map(function (r) {
+      var open = !r.resolvedAt;
+      var where = r.channelName.charAt(0) === "(" ? r.channelName : "#" + r.channelName;
+      return '<div class="admin-report' + (open ? "" : " muted") + '">' +
+        '<div class="admin-sub"><b>' + esc(displayName(r.author)) + "</b> in " + esc(where) + " · reported by " + esc(displayName(r.reporter)) +
+        " · " + esc(relTime(r.createdAt * 1000)) + "</div>" +
+        '<blockquote class="report-quote">' + esc(r.content || "(no text)") + "</blockquote>" +
+        '<div class="admin-sub">Reason: ' + esc(r.reason) + "</div>" +
+        (open
+          ? '<div class="admin-acts">' +
+            (r.messageId ? adminBtn("admin-report", "Remove message", { id: r.id, op: "remove" }, true) : '<span class="admin-sub">Message already deleted</span>') +
+            adminBtn("admin-report", "Dismiss", { id: r.id, op: "dismiss" }) + "</div>"
+          : '<div class="admin-sub">' + (r.resolution === "removed" ? "Removed" : "Dismissed") + " by " + esc(r.resolvedBy) + " · " + esc(relTime(r.resolvedAt * 1000)) + "</div>") +
+        "</div>";
+    }).join("");
+  },
+
+  settings: function (st) {
+    var locked = st.locked || [];
+    var row = function (name, label, help, value, options) {
+      var lock = locked.indexOf(name) >= 0;
+      return '<div class="admin-row"><div><b>' + label + '</b><div class="admin-sub">' + help +
+        (lock ? ' <span class="admin-tag">set by flag</span>' : "") + "</div></div>" +
+        '<select class="auth-input admin-select" data-admin-setting="' + name + '"' + (lock ? " disabled" : "") + ">" +
+        options.map(function (o) { return '<option value="' + o[0] + '"' + (o[0] === value ? " selected" : "") + ">" + o[1] + "</option>"; }).join("") +
+        "</select></div>";
+    };
+    var s = st.settings;
+    return row("registration", "Sign-up", "Who can create an account on the login page.", s.registration ? "on" : "off",
+        [["off", "Invite only"], ["on", "Anyone"]]) +
+      row("channel_creation", "New channels", "Who can create channels. Anyone can still start direct messages.", s.channelCreation,
+        [["everyone", "Everyone"], ["admins", "Admins only"]]) +
+      row("require_mfa", "Two-factor authentication", "Required: accounts without it must set it up before they can chat.", s.requireMFA ? "on" : "off",
+        [["off", "Optional"], ["on", "Required"]]) +
+      row("broadcast", "@channel, @all, @here", "Whose mentions of everyone notify people.", s.broadcast,
+        [["everyone", "Everyone"], ["admins", "Admins only"]]);
+  },
+
+  audit: function (st) {
+    if (!st.audit.length) return '<p class="modal-note">No admin actions yet.</p>';
+    return '<p class="modal-note">Admin actions of the last year.</p><div class="admin-audit">' + st.audit.map(function (e) {
+      return '<div class="admin-audit-row"><span class="admin-sub" title="' + esc(fmtFull(e.ts * 1000)) + '">' + esc(relTime(e.ts * 1000)) + "</span>" +
+        "<span><b>" + esc(e.actor) + "</b> " + esc(e.action) + (e.target ? " <b>" + esc(e.target) + "</b>" : "") + (e.detail ? " " + esc(e.detail) : "") + "</span></div>";
+    }).join("") + "</div>";
+  },
+};
+
+var ADMIN_CONFIRM = {
+  delete: ["Delete @%s?", "Their account, keys, profile and 1:1 conversations are removed. Their messages in channels and groups stay, shown as from a deleted user. This can't be undone.", "Delete"],
+  disable: ["Disable @%s?", "They are logged out everywhere and can't sign in until an admin enables the account again.", "Disable"],
+  "reset-mfa": ["Reset 2FA of @%s?", "Their authenticator app, security keys and backup codes are removed and they are logged out.", "Reset"],
+  demote: ["Remove admin role of @%s?", "They keep their account but lose access to this panel.", "Remove"],
+};
+
+function adminUser(el) {
+  var op = el.dataset.op, name = el.dataset.name;
+  var c = ADMIN_CONFIRM[op];
+  var ask = c ? confirmDialog(c[0].replace("%s", name), c[1], c[2]) : Promise.resolve(true);
+  ask.then(function (ok) {
+    if (!ok) return openAdmin();
+    return apiPost("/admin/user", { id: Number(el.dataset.id), action: op }).then(function (res) {
+      if (res && res.link) return showSetupLink(name, res.link);
+      toast("Done", "success");
+      openAdmin();
+    });
+  }).catch(function (err) { toast(err.message, "error"); openAdmin(); });
+}
+
+function showSetupLink(name, link) {
+  return dialog("Setup link for @" + name,
+    '<p class="modal-text">Send this link to @' + esc(name) + ". It works once, for a limited time. They choose a new password; with their recovery key they keep their message history.</p>" +
+    '<input class="auth-input" readonly value="' + esc(link) + '" onfocus="this.select()">',
+    "Copy", "Back").then(function (f) {
+    if (f) copyText(link).then(function () { toast("Copied!", "success"); }, function () {});
+    openAdmin();
+  });
+}
+
+function adminCreateUser() {
+  dialog("Add user",
+    '<label class="auth-field"><span>Username</span><input class="auth-input" name="name" maxlength="32" pattern="[A-Za-z0-9_\\-]{1,32}" required autocomplete="off"></label>' +
+    '<p class="modal-note">You get a setup link to send them; they choose their password.</p>', "Create").then(function (f) {
+    if (!f) return openAdmin();
+    var name = f.name.value.trim();
+    return apiPost("/admin/user", { action: "create", name: name }).then(function (res) { return showSetupLink(name, res.link); });
+  }).catch(function (err) { toast(err.message, "error"); openAdmin(); });
+}
+
+function adminChannel(el) {
+  var op = el.dataset.op, name = el.dataset.name, id = Number(el.dataset.id);
+  var ask;
+  if (op === "rename") {
+    ask = dialog("Rename #" + name,
+      '<label class="auth-field"><span>New name</span><input class="auth-input" name="name" value="' + esc(name) + '" maxlength="32" pattern="[a-z0-9][a-z0-9_\\-]{0,31}" required autocomplete="off"></label>',
+      "Rename").then(function (f) { return f ? { name: f.name.value.trim().toLowerCase() } : null; });
+  } else if (op === "delete") {
+    ask = confirmDialog("Delete #" + name + "?", "The channel and all its messages are deleted for everyone. This can't be undone; archiving hides it and can be undone.", "Delete")
+      .then(function (ok) { return ok ? {} : null; });
+  } else if (op === "archive") {
+    ask = confirmDialog("Archive #" + name + "?", "It disappears for everyone, messages included, until an admin restores it.", "Archive")
+      .then(function (ok) { return ok ? {} : null; });
+  } else {
+    ask = Promise.resolve({});
+  }
+  ask.then(function (extra) {
+    if (!extra) return openAdmin();
+    return apiPost("/admin/channel", Object.assign({ id: id, action: op }, extra)).then(function () {
+      toast("Done", "success");
+      openAdmin();
+    });
+  }).catch(function (err) { toast(err.message, "error"); openAdmin(); });
+}
+
+function adminReport(el) {
+  var op = el.dataset.op;
+  var ask = op === "remove"
+    ? confirmDialog("Remove this message?", "It is deleted for everyone (with its replies, if it starts a thread).", "Remove")
+    : Promise.resolve(true);
+  ask.then(function (ok) {
+    if (!ok) return openAdmin();
+    return apiPost("/admin/report", { id: Number(el.dataset.id), action: op }).then(function () { openAdmin(); });
+  }).catch(function (err) { toast(err.message, "error"); openAdmin(); });
+}
+
+document.addEventListener("change", function (e) {
+  var sel = e.target.closest && e.target.closest("[data-admin-setting]");
+  if (!sel) return;
+  apiPost("/admin/setting", { name: sel.dataset.adminSetting, value: sel.value })
+    .then(function () { toast("Saved", "success"); openAdmin(); })
+    .catch(function (err) { toast(err.message, "error"); openAdmin(); });
+});
+
+// mfaGate: the server requires MFA and this account has none. Only setting
+// it up (or logging out) is possible; then the page reloads into the app.
+function mfaGate() {
+  showModal("mfa-required-modal");
+}
+
 // ── Menus ───────────────────────────────────────────────────────────────────
 
 function closeMenus() {
@@ -4307,6 +4629,13 @@ var ACTIONS = {
   theme: toggleTheme,
   "change-password": function () { $("pw-form").reset(); showModal("pw-modal"); },
   mfa: openMFA,
+  admin: function () { openAdmin(); },
+  "admin-tab": function (el) { openAdmin(el.dataset.tab); },
+  "admin-user": adminUser,
+  "admin-create-user": adminCreateUser,
+  "admin-channel": adminChannel,
+  "admin-report": adminReport,
+  report: function (el, card) { reportMessage(card); },
   "mfa-totp-add": totpAdd,
   "mfa-totp-remove": totpRemove,
   "mfa-key-add": keyAdd,
@@ -4430,6 +4759,7 @@ document.addEventListener("DOMContentLoaded", function () {
     $("insecure-modal").hidden = false;
     return;
   }
+  if (S.mfaRequired) return mfaGate();
   loadEmojiData().then(function () {
     S.channels.forEach(function (ch) { if (ch.loaded) rerenderChannel(ch); });
   });

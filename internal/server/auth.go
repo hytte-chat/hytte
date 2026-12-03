@@ -34,13 +34,13 @@ func sessionFrom(r *http.Request) (db.Session, bool) {
 // static/js/e2e.js): the server receives an auth key to check and the
 // user's private keys wrapped by a key it never learns.
 type authHandlers struct {
-	db               *db.DB
-	tmpl             *template.Template
-	openRegistration bool
-	secureCookies    bool
-	domain           string
-	quickTunnel      bool
-	mfa              *mfaStore
+	db            *db.DB
+	tmpl          *template.Template
+	settings      *settingsStore
+	secureCookies bool
+	domain        string
+	quickTunnel   bool
+	mfa           *mfaStore
 	// httpsHost, when set, reports whether a Host is reached over HTTPS via a
 	// TLS-terminating proxy that doesn't send X-Forwarded-Proto (--tunnel).
 	httpsHost func(host string) bool
@@ -51,6 +51,11 @@ type authHandlers struct {
 	// browsers (hub.UserChanged), which then share channel keys with it.
 	userChanged   func(userID int64)
 	staticVersion string
+}
+
+// openRegistration reports whether anyone may sign up (a server setting).
+func (a *authHandlers) openRegistration() bool {
+	return a.settings != nil && a.settings.get().Registration
 }
 
 type loginPageData struct {
@@ -165,7 +170,7 @@ func (a *authHandlers) clearSessionCookie(w http.ResponseWriter, r *http.Request
 }
 
 func (a *authHandlers) render(w http.ResponseWriter, data loginPageData) {
-	data.OpenRegistration = a.openRegistration
+	data.OpenRegistration = a.openRegistration()
 	data.V = a.staticVersion
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
@@ -180,7 +185,7 @@ func (a *authHandlers) loginPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	data := loginPageData{
-		Register: r.URL.Query().Get("register") == "1" && a.openRegistration,
+		Register: r.URL.Query().Get("register") == "1" && a.openRegistration(),
 		Passkeys: a.passkeysAvailable(r),
 	}
 	if r.URL.Query().Get("loggedout") == "1" {
@@ -283,6 +288,8 @@ func accountError(w http.ResponseWriter, what string, err error) {
 		jsonError(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, db.ErrBadCredentials):
 		jsonError(w, http.StatusUnauthorized, err.Error())
+	case errors.Is(err, db.ErrDisabled):
+		jsonError(w, http.StatusForbidden, err.Error())
 	default:
 		log.Printf("%s failed: %v", what, err)
 		jsonError(w, http.StatusInternalServerError, what+" failed")
@@ -350,7 +357,7 @@ func (a *authHandlers) login(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *authHandlers) register(w http.ResponseWriter, r *http.Request) {
-	if !a.openRegistration {
+	if !a.openRegistration() {
 		jsonError(w, http.StatusForbidden, "registration is disabled")
 		return
 	}

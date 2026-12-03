@@ -83,9 +83,12 @@ func Print(w io.Writer, version string, cfg server.Config) {
 	if db == "" {
 		db = filepath.Join(cfg.DataDir, "hytte.db")
 	}
-	registration := "open (-r)"
-	if !cfg.OpenRegistration {
-		registration = "invite-only (add users with -u NAME, open sign-up with -r)"
+	registration := "set in the admin panel (default invite-only; add users with -u NAME)"
+	if cfg.RegistrationFlag {
+		registration = "invite-only (locked by -r=false)"
+		if cfg.OpenRegistration {
+			registration = "open (locked by -r)"
+		}
 	}
 
 	tunnelMode := onOff(cfg.Tunnel)
@@ -103,6 +106,7 @@ func Print(w io.Writer, version string, cfg server.Config) {
 		[2]string{"Tunnel", tunnelMode},
 		[2]string{"Database", db},
 		[2]string{"Registration", registration},
+		[2]string{"Require MFA", requireMFA(cfg)},
 		[2]string{"E2E", "always on (open via https:// or localhost)"},
 		[2]string{"Giphy", onOff(cfg.GiphyKey != "")},
 	)
@@ -127,4 +131,14 @@ func colorEnabled(w io.Writer) bool {
 	}
 	st, err := f.Stat()
 	return err == nil && st.Mode()&os.ModeCharDevice != 0
+}
+
+func requireMFA(cfg server.Config) string {
+	if !cfg.RequireMFAFlag {
+		return "set in the admin panel"
+	}
+	if cfg.RequireMFA {
+		return "on (locked by --require-mfa)"
+	}
+	return "off (locked by --require-mfa=false)"
 }

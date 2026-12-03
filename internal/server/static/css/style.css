@@ -1713,6 +1713,29 @@ body.density-cards .thread-root {
 .modal-wide {
     max-width: 460px;
 }
+/* A big panel of fixed size: switching its tabs or loading more doesn't
+   resize it; the content scrolls inside (the admin panel). */
+.modal-large {
+    max-width: 1100px;
+    height: min(86dvh, 900px);
+    max-height: none;
+    overflow: hidden;
+}
+.modal-large #dialog-body {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+}
+@media (max-width: 760px) {
+    .modal-backdrop:has(.modal-large) { padding: 0; }
+    .modal-large {
+        height: 100dvh;
+        border-radius: 0;
+        border: 0;
+        padding: calc(16px + env(safe-area-inset-top)) 14px calc(12px + env(safe-area-inset-bottom));
+    }
+}
 .modal-note {
     font-size: 12px;
     color: var(--text2);
@@ -2429,4 +2452,139 @@ body.density-cards .preview {
     input, select, textarea, .chat-textarea { font-size: 16px; }
     /* A long press opens message actions instead of the system menu. */
     .msg { -webkit-touch-callout: none; }
+}
+
+/* ── Admin & moderation (Phase 10) ─────────────────────────────────────── */
+.menu button b.menu-badge:not(:empty),
+.admin-tab .menu-badge {
+    min-width: 18px;
+    padding: 0 5px;
+    border-radius: 999px;
+    background: var(--danger);
+    color: #fff;
+    font-size: 11px;
+    line-height: 18px;
+    text-align: center;
+}
+.admin-tabs {
+    display: flex;
+    gap: 4px;
+    overflow-x: auto;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 12px;
+}
+.admin-tab {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 8px 12px;
+    border: 0;
+    border-bottom: 2px solid transparent;
+    background: none;
+    color: var(--text2);
+    font: inherit;
+    font-weight: 600;
+    white-space: nowrap;
+    cursor: pointer;
+}
+.admin-tab:hover { color: var(--text0); }
+.admin-tab.active {
+    color: var(--text0);
+    border-bottom-color: var(--accent);
+}
+.admin {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+}
+.admin-tabs { flex-shrink: 0; }
+.admin-pane {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    overflow-y: auto;
+    padding-right: 4px;
+}
+.admin-pane > * { flex-shrink: 0; }
+.admin-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+.admin-row,
+.admin-report {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px 12px;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--r);
+    background: var(--bg0);
+}
+.admin-report {
+    flex-direction: column;
+    align-items: stretch;
+}
+.admin-row.muted,
+.admin-report.muted { opacity: 0.6; }
+.admin-who {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+}
+.admin-sub {
+    font-size: 12px;
+    color: var(--text2);
+    line-height: 1.5;
+}
+.admin-acts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+}
+.admin-tag {
+    display: inline-block;
+    margin-right: 6px;
+    padding: 0 6px;
+    border-radius: 999px;
+    font-size: 11px;
+    background: color-mix(in srgb, var(--accent) 18%, transparent);
+    color: var(--accent);
+}
+.admin-tag.warn {
+    background: var(--danger-dim);
+    color: var(--danger);
+}
+.admin-select {
+    width: auto;
+    min-width: 150px;
+}
+.admin-audit {
+    display: flex;
+    flex-direction: column;
+}
+.admin-audit-row {
+    display: grid;
+    grid-template-columns: 130px 1fr;
+    gap: 10px;
+    padding: 6px 2px;
+    border-bottom: 1px solid var(--border);
+    font-size: 13px;
+}
+.report-quote {
+    margin: 8px 0;
+    padding: 8px 12px;
+    border-left: 3px solid var(--border);
+    background: var(--bg0);
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 200px;
+    overflow-y: auto;
 }

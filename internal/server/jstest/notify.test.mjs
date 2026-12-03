@@ -38,6 +38,14 @@ test("mentions: me, @channel/@all, @here only when active", () => {
   assert.ok(!R.mentions("", "bob", false));
 });
 
+test("mentions: @channel/@all/@here don't count when the author may not broadcast", () => {
+  assert.ok(!R.mentions("@channel", "bob", true, false));
+  assert.ok(!R.mentions("@all hi", "bob", true, false));
+  assert.ok(!R.mentions("@here", "bob", true, false));
+  assert.ok(R.mentions("@here and @bob", "bob", false, false));
+  assert.ok(R.mentions("@channel", "bob", false, true));
+});
+
 test("keywords: whole words, any case, unicode", () => {
   const kw = R.parseKeywords(" Deploy \n release notes, deploy,,\nÜberweisung\n" + "x".repeat(70));
   assert.deepEqual(kw, ["Deploy", "release notes", "Überweisung"]);

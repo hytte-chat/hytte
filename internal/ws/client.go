@@ -81,7 +81,8 @@ func (c *Client) fail(what string, err error) {
 		errors.Is(err, chat.ErrKeyChanged), errors.Is(err, chat.ErrBadReaction),
 		errors.Is(err, chat.ErrNotPrivate), errors.Is(err, chat.ErrCantLeave),
 		errors.Is(err, db.ErrInvalidChannelName), errors.Is(err, db.ErrChannelExists),
-		errors.Is(err, db.ErrGroupSize), errors.Is(err, db.ErrBadKeys):
+		errors.Is(err, db.ErrGroupSize), errors.Is(err, db.ErrBadKeys),
+		errors.Is(err, chat.ErrAdminsOnly), errors.Is(err, db.ErrBadReport):
 		msg = err.Error()
 	case errors.Is(err, db.ErrNotFound):
 		msg = what + ": not found"
@@ -178,12 +179,7 @@ func (c *Client) dispatchReadPump(packet Packet) {
 			c.fail("Deleting", err)
 			return
 		}
-		c.hub.send(struct {
-			Type    string `json:"type"`
-			ID      int    `json:"id"`
-			Channel int64  `json:"channel"`
-			Parent  int    `json:"parent,omitempty"`
-		}{"chatDelete", m.ID, m.Channel, m.Parent}, audience(cha))
+		c.hub.send(deleteEvent(m), audience(cha))
 		if root != nil {
 			c.hub.send(event("chatThread", *root), audience(cha))
 		}
@@ -351,10 +347,7 @@ func (c *Client) dispatchReadPump(packet Packet) {
 			c.fail("Leaving", err)
 			return
 		}
-		c.hub.send(struct {
-			Type string `json:"type"`
-			ID   int64  `json:"id"`
-		}{"channelRemoved", id}, map[int64]bool{c.UserID: true})
+		c.hub.send(removedEvent(id), map[int64]bool{c.UserID: true})
 		if len(after.MemberIDs()) > 0 {
 			// after.Rotate is set: the next member online makes a new key.
 			c.hub.send(channelEvent(after), audience(after))
@@ -432,6 +425,27 @@ func (c *Client) dispatchReadPump(packet Packet) {
 			URL      string `json:"url"`
 			Markdown string `json:"markdown"`
 		}{"giphyResult", in.Query, gif, giphyMarkdown(in.Query, gif)})
+
+	case "report":
+		// D10.4: the reporter's browser sends the decrypted text it wants
+		// admins to see, with a reason.
+		var in struct {
+			ID      int    `json:"id"`
+			Reason  string `json:"reason"`
+			Content string `json:"content"`
+		}
+		if !decode(&in) {
+			return
+		}
+		if _, err := ch.Report(c.UserID, c.Username, in.ID, in.Reason, in.Content); err != nil {
+			c.fail("Reporting", err)
+			return
+		}
+		c.sendDirect(struct {
+			Type string `json:"type"`
+			ID   int    `json:"id"`
+		}{"reported", in.ID})
+		c.hub.ReportsChanged()
 
 	default:
 		log.Printf("Unknown websocket event type: %s", packet.Type)
@@ -546,6 +560,20 @@ func (c *Client) hello() ([]byte, error) {
 	if channels == nil {
 		channels = []chat.Channel{}
 	}
+	flags, err := ch.Flags(c.UserID)
+	if err != nil {
+		return nil, err
+	}
+	settings, err := ch.Settings()
+	if err != nil {
+		return nil, err
+	}
+	reports := 0
+	if flags.Admin {
+		if reports, err = ch.OpenReports(); err != nil {
+			return nil, err
+		}
+	}
 	return json.Marshal(struct {
 		Type         string          `json:"type"`
 		Me           string          `json:"me"`
@@ -558,7 +586,11 @@ func (c *Client) hello() ([]byte, error) {
 		Users        []userState     `json:"users"`
 		Keys         []db.WrappedKey `json:"keys"`
 		Requests     []db.KeyRequest `json:"requests"`
-	}{"hello", c.Username, account.KeyID, account.HasRecovery, account.LinkPreviews, 50, db.MaxGroup, channels, users, keys, requests})
+		Admin        bool            `json:"admin"`
+		Settings     policy          `json:"settings"`
+		Reports      int             `json:"reports,omitempty"`
+	}{"hello", c.Username, account.KeyID, account.HasRecovery, account.LinkPreviews, 50, db.MaxGroup, channels, users, keys,
+		requests, flags.Admin, policyOf(settings), reports})
 }
 
 // ServeWS will handle the socket connections for an authenticated user.
@@ -596,4 +628,23 @@ func ServeWS(hub *Hub, w http.ResponseWriter, r *http.Request, userID int64, use
 	go client.readPump()
 
 	return true
+}
+
+// policy is the part of the server settings every browser follows: who may
+// create channels and whose @channel/@all/@here notify (Phase 10).
+type policy struct {
+	ChannelCreation string `json:"channelCreation"`
+	Broadcast       string `json:"broadcast"`
+}
+
+func policyOf(s db.ServerSettings) policy {
+	return policy{ChannelCreation: s.ChannelCreation, Broadcast: s.Broadcast}
+}
+
+// PolicyEvent is the "settings" event sent when the policy changes.
+func PolicyEvent(s db.ServerSettings) any {
+	return struct {
+		Type     string `json:"type"`
+		Settings policy `json:"settings"`
+	}{"settings", policyOf(s)}
 }
