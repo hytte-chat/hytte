@@ -619,3 +619,30 @@ func TestThreadReads(t *testing.T) {
 		t.Errorf("carol ThreadUnread after re-follow = %d, want 2", csC[0].ThreadUnread)
 	}
 }
+
+func TestPreviewCache(t *testing.T) {
+	d := openTest(t)
+	if _, _, _, found, err := d.GetPreview("missing"); err != nil || found {
+		t.Fatalf("missing = %v, %v", found, err)
+	}
+	if err := d.PutPreview("k1", []byte(`{"title":"hi"}`), true); err != nil {
+		t.Fatal(err)
+	}
+	data, ok, at, found, err := d.GetPreview("k1")
+	if err != nil || !found || !ok || string(data) != `{"title":"hi"}` || at.IsZero() {
+		t.Fatalf("got %q ok=%v at=%v found=%v err=%v", data, ok, at, found, err)
+	}
+	if err := d.PutPreview("k1", nil, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, _, found, err := d.GetPreview("k1"); err != nil || !found || ok {
+		t.Fatalf("updated = ok=%v found=%v err=%v", ok, found, err)
+	}
+	s1, err := d.Secret("media-proxy")
+	if err != nil || len(s1) != 32 {
+		t.Fatalf("secret = %d bytes, %v", len(s1), err)
+	}
+	if s2, _ := d.Secret("media-proxy"); !bytes.Equal(s1, s2) {
+		t.Error("secret changed across calls")
+	}
+}
