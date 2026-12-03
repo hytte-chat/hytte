@@ -98,13 +98,16 @@ type IdentityKey struct {
 	Sign string `json:"sign"`
 }
 
-// UserInfo is a user as every client sees it: name and public identities,
-// oldest first; the last one is current. A user without keys hasn't set up
-// the account yet.
+// UserInfo is a user as every client sees it: name, profile metadata and
+// public identities, oldest first; the last one is current. A user without
+// keys hasn't set up the account yet.
 type UserInfo struct {
-	ID   int64         `json:"-"`
-	Name string        `json:"name"`
-	Keys []IdentityKey `json:"keys"`
+	ID       int64         `json:"-"`
+	Name     string        `json:"name"`
+	FullName string        `json:"fullName,omitempty"`
+	Nickname string        `json:"nickname,omitempty"`
+	Avatar   string        `json:"avatar,omitempty"`
+	Keys     []IdentityKey `json:"keys"`
 }
 
 // CurrentKey is the user's current identity key ID, 0 if none.
@@ -281,13 +284,15 @@ func (d *DB) AuthenticateUser(username, auth string) (User, error) {
 }
 
 // AccountKeys is what a logged-in browser needs to unlock its keys with the
-// password: salt and KDF to derive the wrapping key, and the wrapped bundle.
+// password: salt and KDF to derive the wrapping key, the wrapped bundle, and
+// account-level settings.
 type AccountKeys struct {
-	Salt        string `json:"salt"`
-	KDF         KDF    `json:"kdf"`
-	Bundle      string `json:"bundle"`
-	KeyID       int64  `json:"keyId"`
-	HasRecovery bool   `json:"hasRecovery"`
+	Salt         string `json:"salt"`
+	KDF          KDF    `json:"kdf"`
+	Bundle       string `json:"bundle"`
+	KeyID        int64  `json:"keyId"`
+	HasRecovery  bool   `json:"hasRecovery"`
+	LinkPreviews bool   `json:"linkPreviews"`
 }
 
 // Keys returns userID's AccountKeys.
@@ -295,8 +300,8 @@ func (d *DB) Keys(userID int64) (AccountKeys, error) {
 	var k AccountKeys
 	var kdf, rec string
 	var kid sql.NullInt64
-	err := d.sql.QueryRow(`SELECT salt, kdf, key_bundle, recovery_bundle, identity_key_id FROM users WHERE id = ?`, userID).
-		Scan(&k.Salt, &kdf, &k.Bundle, &rec, &kid)
+	err := d.sql.QueryRow(`SELECT salt, kdf, key_bundle, recovery_bundle, identity_key_id, link_previews FROM users WHERE id = ?`, userID).
+		Scan(&k.Salt, &kdf, &k.Bundle, &rec, &kid, &k.LinkPreviews)
 	if errors.Is(err, sql.ErrNoRows) {
 		return AccountKeys{}, ErrNotFound
 	}
@@ -466,10 +471,10 @@ func (d *DB) UserByName(name string) (User, error) {
 	return u, err
 }
 
-// Users lists every user with their identity keys, sorted by name.
+// Users lists every user with their profile and identity keys, sorted by name.
 func (d *DB) Users() ([]UserInfo, error) {
 	rows, err := d.sql.Query(`
-		SELECT u.id, u.username, k.id, k.dh, k.sign
+		SELECT u.id, u.username, u.full_name, u.nickname, u.avatar, k.id, k.dh, k.sign
 		FROM users u LEFT JOIN identity_keys k ON k.user_id = u.id
 		ORDER BY u.username COLLATE NOCASE, k.id`)
 	if err != nil {
@@ -479,14 +484,17 @@ func (d *DB) Users() ([]UserInfo, error) {
 	var out []UserInfo
 	for rows.Next() {
 		var id int64
-		var name string
+		var name, fullName, nickname, avatar string
 		var kid sql.NullInt64
 		var dh, sign sql.NullString
-		if err := rows.Scan(&id, &name, &kid, &dh, &sign); err != nil {
+		if err := rows.Scan(&id, &name, &fullName, &nickname, &avatar, &kid, &dh, &sign); err != nil {
 			return nil, err
 		}
 		if len(out) == 0 || out[len(out)-1].ID != id {
-			out = append(out, UserInfo{ID: id, Name: name, Keys: []IdentityKey{}})
+			out = append(out, UserInfo{
+				ID: id, Name: name, FullName: fullName, Nickname: nickname, Avatar: avatar,
+				Keys: []IdentityKey{},
+			})
 		}
 		if kid.Valid {
 			u := &out[len(out)-1]
