@@ -1,0 +1,175 @@
+package update
+
+import (
+	"archive/tar"
+	"archive/zip"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestIsNewer(t *testing.T) {
+	cases := []struct {
+		cand, cur string
+		want      bool
+	}{
+		{"v0.1.0", "v0.1.0", false},
+		{"v0.1.0", "v0.1.0-rc.1", true},
+		{"v0.1.0-rc.2", "v0.1.0-rc.1", true},
+		{"v0.1.0-rc.1", "v0.1.0", false},
+		{"v0.2.0", "v0.1.9", true},
+		{"v1.0.0", "v0.9.9", true},
+		{"v0.1.0", "v0.2.0", false},
+	}
+	for _, tc := range cases {
+		if got := isNewer(tc.cand, tc.cur); got != tc.want {
+			t.Errorf("isNewer(%q, %q) = %v, want %v", tc.cand, tc.cur, got, tc.want)
+		}
+	}
+}
+
+func TestFindAsset(t *testing.T) {
+	assets := []Asset{
+		{Name: "hytte_0.1.0_linux_amd64.tar.gz"},
+		{Name: "hytte_0.1.0_linux_armv7.tar.gz"},
+		{Name: "hytte_0.1.0_darwin_arm64.tar.gz"},
+		{Name: "hytte_0.1.0_windows_amd64.zip"},
+		{Name: "checksums.txt"},
+	}
+	for _, tc := range []struct{ os, arch, want string }{
+		{"linux", "amd64", "hytte_0.1.0_linux_amd64.tar.gz"},
+		{"linux", "arm", "hytte_0.1.0_linux_armv7.tar.gz"},
+		{"darwin", "arm64", "hytte_0.1.0_darwin_arm64.tar.gz"},
+		{"windows", "amd64", "hytte_0.1.0_windows_amd64.zip"},
+	} {
+		a, err := findAsset(assets, tc.os, tc.arch)
+		if err != nil || a.Name != tc.want {
+			t.Errorf("findAsset(%s/%s) = (%q, %v), want %q", tc.os, tc.arch, a.Name, err, tc.want)
+		}
+	}
+}
+
+func makeTarGz(t *testing.T, name string, content []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0o755, Size: int64(len(content))}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write(content); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func makeZip(t *testing.T, name string, content []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	w, err := zw.Create(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(content); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestCheckAndUpdateTo(t *testing.T) {
+	newBin := []byte("#!/bin/sh\necho hytte v1.0.0\n")
+	archive := makeTarGz(t, "hytte", newBin)
+	sum := sha256.Sum256(archive)
+	checksums := hex.EncodeToString(sum[:]) + "  hytte_1.0.0_linux_amd64.tar.gz\n"
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/latest":
+			_ = json.NewEncoder(w).Encode(Release{
+				TagName: "v1.0.0",
+				Body:    "- First stable release",
+				Assets: []Asset{
+					{Name: "hytte_1.0.0_linux_amd64.tar.gz", BrowserDownloadURL: srv.URL + "/archive"},
+					{Name: "checksums.txt", BrowserDownloadURL: srv.URL + "/checksums"},
+				},
+			})
+		case "/archive":
+			w.Write(archive)
+		case "/checksums":
+			w.Write([]byte(checksums))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := &Client{LatestURL: srv.URL + "/latest", HTTPClient: srv.Client(), GOOS: "linux", GOARCH: "amd64"}
+
+	// Dev builds stay quiet on Check.
+	if got, err := c.Check(context.Background(), "dev-abc123"); err != nil || got != "" {
+		t.Fatalf("dev Check = (%q, %v), want empty", got, err)
+	}
+	// Older version sees v1.0.0.
+	if got, err := c.Check(context.Background(), "v0.1.0"); err != nil || got != "v1.0.0" {
+		t.Fatalf("Check(v0.1.0) = (%q, %v), want v1.0.0", got, err)
+	}
+	// Same version sees nothing.
+	if got, err := c.Check(context.Background(), "v1.0.0"); err != nil || got != "" {
+		t.Fatalf("Check(v1.0.0) = (%q, %v), want empty", got, err)
+	}
+
+	target := filepath.Join(t.TempDir(), "hytte")
+	if err := os.WriteFile(target, []byte("old"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	if err := c.UpdateTo(context.Background(), "v0.1.0", target, &out); err != nil {
+		t.Fatalf("UpdateTo: %v", err)
+	}
+	got, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, newBin) {
+		t.Fatalf("updated binary = %q, want %q", got, newBin)
+	}
+	if !strings.Contains(out.String(), "Updated hytte to v1.0.0") || !strings.Contains(out.String(), "First stable release") {
+		t.Errorf("unexpected output:\n%s", out.String())
+	}
+
+	// Tampered checksum must fail and leave target untouched.
+	checksums = strings.Repeat("0", 64) + "  hytte_1.0.0_linux_amd64.tar.gz\n"
+	if err := c.UpdateTo(context.Background(), "v0.1.0", target, &out); err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
+		t.Fatalf("expected checksum mismatch error, got %v", err)
+	}
+}
+
+func TestExtractZip(t *testing.T) {
+	want := []byte("MZ-fake-exe")
+	z := makeZip(t, "hytte.exe", want)
+	got, err := extractZip(z, "hytte.exe")
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("extractZip = (%q, %v), want %q", got, err, want)
+	}
+}

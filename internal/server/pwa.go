@@ -30,8 +30,15 @@ func pwaRoutes(mux *http.ServeMux, version string) error {
 	if err != nil {
 		return err
 	}
+	offline, err := stamped("static/offline.html", "text/html; charset=utf-8", version, nil)
+	if err != nil {
+		return err
+	}
 	mux.HandleFunc("GET /sw.js", sw)
 	mux.HandleFunc("GET /manifest.webmanifest", manifest)
+	// More specific than GET /static/, so __V__ in offline.html is replaced
+	// and its stylesheet/scripts hit the service worker's versioned cache.
+	mux.HandleFunc("GET /static/offline.html", offline)
 	return nil
 }
 

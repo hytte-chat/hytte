@@ -70,4 +70,18 @@ func TestPWARoutes(t *testing.T) {
 	if m.Display != "standalone" || !purposes["192x192/any"] || !purposes["512x512/any"] || !purposes["512x512/maskable"] {
 		t.Fatalf("manifest = %+v", m)
 	}
+
+	w = get("/static/offline.html?v=abc123def456")
+	off := w.Body.String()
+	if !strings.HasPrefix(w.Header().Get("Content-Type"), "text/html") {
+		t.Fatalf("offline.html type %q", w.Header().Get("Content-Type"))
+	}
+	if strings.Contains(off, "__V__") {
+		t.Fatal("offline.html still contains unstamped __V__")
+	}
+	for _, want := range []string{"/static/css/style.css?v=abc123def456", "/static/js/theme.js?v=abc123def456", "/static/js/offline.js?v=abc123def456"} {
+		if !strings.Contains(off, want) {
+			t.Errorf("offline.html missing %s", want)
+		}
+	}
 }

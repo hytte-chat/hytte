@@ -2,6 +2,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"log"
@@ -9,9 +10,11 @@ import (
 	"regexp"
 	"runtime/debug"
 	"strings"
+	"time"
 
 	"hyttechat.com/hytte/internal/banner"
 	"hyttechat.com/hytte/internal/server"
+	"hyttechat.com/hytte/internal/update"
 )
 
 // version is set at build time with -ldflags "-X main.version=v1.2.3";
@@ -30,7 +33,7 @@ const (
 func main() {
 	var cfg server.Config
 	var leDomains, newUser, resetMFA, makeAdmin string
-	var showVersion bool
+	var showVersion, doUpdate bool
 
 	flag.IntVar(&cfg.Port, "p", defaultPort, "")
 	flag.IntVar(&cfg.Port, "port", defaultPort, "")
@@ -72,6 +75,7 @@ func main() {
 
 	flag.BoolVar(&showVersion, "v", false, "")
 	flag.BoolVar(&showVersion, "version", false, "")
+	flag.BoolVar(&doUpdate, "update", false, "")
 
 	flag.Usage = usage
 	flag.Parse()
@@ -93,6 +97,12 @@ func main() {
 	}
 	if showVersion {
 		fmt.Println("hytte", buildVersion())
+		return
+	}
+	if doUpdate {
+		if err := update.Run(context.Background(), buildVersion(), os.Stdout); err != nil {
+			log.Fatalf("Update failed: %v", err)
+		}
 		return
 	}
 
@@ -149,7 +159,15 @@ func main() {
 		return
 	}
 
-	banner.Print(os.Stdout, buildVersion(), cfg)
+	ver := buildVersion()
+	banner.Print(os.Stdout, ver, cfg)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if latest, err := update.Check(ctx, ver); err == nil && latest != "" {
+			log.Printf("A newer version of hytte (%s) is available (running %s). Run \"hytte --update\" to update.", latest, ver)
+		}
+	}()
 	log.Fatal(server.Run(cfg))
 }
 
@@ -196,6 +214,7 @@ TLS options:
       --le-staging         Use the Let's Encrypt staging CA for testing
 
 Misc options:
+      --update             Update hytte to the latest release in place and exit
   -v, --version            Print the version and exit
   -h, --help               Show this help
 
