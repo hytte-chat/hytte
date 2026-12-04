@@ -8,6 +8,8 @@ automatically.
 
 ## [Unreleased]
 
+## [1.0.2] - 2026-12-04
+
 ### Added
 - Automatic environment file loading from `~/.config/hytte/env` (or `$XDG_CONFIG_HOME/hytte/env`), with `--env-file` / `HYTTE_ENV_FILE` to override or disable it.
 - Support for configuring all server, chat, account, and TLS options via `HYTTE_*` environment variables (plus existing `GIPHY_API_KEY`), with precedence CLI flags > environment > env file > defaults.
@@ -72,6 +74,7 @@ The first stable release.
   systemd service; a Docker image; an install script (`https://hyttechat.com/install.sh`).
 - Automatic startup version check and in-place self-updater (`--update`).
 
-[Unreleased]: https://github.com/hytte-chat/hytte/compare/v1.0.1...HEAD
+[Unreleased]: https://github.com/hytte-chat/hytte/compare/v1.0.2...HEAD
+[1.0.2]: https://github.com/hytte-chat/hytte/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/hytte-chat/hytte/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/hytte-chat/hytte/releases/tag/v1.0.0
