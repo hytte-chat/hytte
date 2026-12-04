@@ -32,7 +32,7 @@ const (
 
 func main() {
 	var cfg server.Config
-	var leDomains, newUser, resetMFA, makeAdmin string
+	var leDomains, newUser, resetMFA, makeAdmin, envFile string
 	var showVersion, doUpdate bool
 
 	flag.IntVar(&cfg.Port, "p", defaultPort, "")
@@ -46,12 +46,12 @@ func main() {
 	flag.StringVar(&cfg.Domain, "domain", "", "")
 	flag.BoolVar(&cfg.Tunnel, "t", false, "")
 	flag.BoolVar(&cfg.Tunnel, "tunnel", false, "")
-	flag.StringVar(&cfg.TunnelToken, "tunnel-token", os.Getenv("HYTTE_TUNNEL_TOKEN"), "")
+	flag.StringVar(&cfg.TunnelToken, "tunnel-token", "", "")
 
 	flag.BoolVar(&cfg.PersistImages, "i", false, "")
 	flag.BoolVar(&cfg.PersistImages, "persist-images", false, "")
-	flag.StringVar(&cfg.GiphyKey, "g", os.Getenv("GIPHY_API_KEY"), "")
-	flag.StringVar(&cfg.GiphyKey, "giphy-key", os.Getenv("GIPHY_API_KEY"), "")
+	flag.StringVar(&cfg.GiphyKey, "g", "", "")
+	flag.StringVar(&cfg.GiphyKey, "giphy-key", "", "")
 
 	flag.BoolVar(&cfg.OpenRegistration, "r", false, "")
 	flag.BoolVar(&cfg.OpenRegistration, "open-registration", false, "")
@@ -73,6 +73,7 @@ func main() {
 	flag.IntVar(&cfg.LETLSPort, "le-tls", defaultLETLS, "")
 	flag.BoolVar(&cfg.LEStaging, "le-staging", false, "")
 
+	flag.StringVar(&envFile, "env-file", "", "")
 	flag.BoolVar(&showVersion, "v", false, "")
 	flag.BoolVar(&showVersion, "version", false, "")
 	flag.BoolVar(&doUpdate, "update", false, "")
@@ -80,9 +81,11 @@ func main() {
 	flag.Usage = usage
 	flag.Parse()
 
-	// A flag that was given sets its server setting and locks it in the
-	// admin panel; otherwise the panel decides (D10.3).
+	// Record explicitly provided CLI flags. A registration/MFA flag locks
+	// its setting in the admin panel; otherwise the panel decides (D10.3).
+	setFlags := make(map[string]bool)
 	flag.Visit(func(f *flag.Flag) {
+		setFlags[f.Name] = true
 		switch f.Name {
 		case "r", "open-registration":
 			cfg.RegistrationFlag = true
@@ -104,6 +107,21 @@ func main() {
 			log.Fatalf("Update failed: %v", err)
 		}
 		return
+	}
+
+	envExplicit := setFlags["env-file"]
+	if !envExplicit {
+		if v, ok := os.LookupEnv("HYTTE_ENV_FILE"); ok {
+			envFile = v
+			envExplicit = true
+		}
+	}
+	fileEnv, loadedEnvPath, err := loadEnvFile(envFile, envExplicit)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := applyEnv(&cfg, &leDomains, setFlags, envSource{file: fileEnv}); err != nil {
+		log.Fatal(err)
 	}
 
 	cfg.LEDomains = splitList(leDomains)
@@ -162,6 +180,9 @@ func main() {
 	ver := buildVersion()
 	cfg.Version = ver
 	banner.Print(os.Stdout, ver, cfg)
+	if loadedEnvPath != "" {
+		log.Printf("Loaded environment from %s", loadedEnvPath)
+	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -215,9 +236,17 @@ TLS options:
       --le-staging         Use the Let's Encrypt staging CA for testing
 
 Misc options:
+      --env-file           Env file to load                          (default: ~/.config/hytte/env,
+                           or $XDG_CONFIG_HOME/hytte/env; env: HYTTE_ENV_FILE)
       --update             Update hytte to the latest release in place and exit
   -v, --version            Print the version and exit
   -h, --help               Show this help
+
+Environment:
+  Every option above can also be set via HYTTE_<FLAG> (e.g. HYTTE_DOMAIN,
+  HYTTE_TUNNEL_TOKEN, HYTTE_GIPHY_KEY or GIPHY_API_KEY, HYTTE_PORT).
+  hytte automatically reads ~/.config/hytte/env ($XDG_CONFIG_HOME/hytte/env)
+  if present. Precedence: CLI flags > environment > env file > defaults.
 
 Everything is end-to-end encrypted in the browser, which needs a secure
 origin: open hytte via https:// (--tls, --tunnel, a reverse proxy) or on

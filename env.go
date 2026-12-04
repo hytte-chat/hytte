@@ -1,0 +1,325 @@
+package main
+
+import (
+	"bufio"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"hyttechat.com/hytte/internal/server"
+)
+
+// defaultEnvPath returns the default user env file path:
+// $XDG_CONFIG_HOME/hytte/env if XDG_CONFIG_HOME is set, otherwise
+// ~/.config/hytte/env.
+func defaultEnvPath() string {
+	if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" {
+		return filepath.Join(xdg, "hytte", "env")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	return filepath.Join(home, ".config", "hytte", "env")
+}
+
+// loadEnvFile reads KEY=VALUE pairs from an env file.
+// When explicit is true, path came from --env-file or HYTTE_ENV_FILE: an empty
+// path disables loading, and any open/read error is returned.
+// When explicit is false, the default user env path is tried and missing or
+// inaccessible files (e.g. systemd ProtectHome=yes) are ignored.
+func loadEnvFile(path string, explicit bool) (map[string]string, string, error) {
+	if explicit {
+		if path == "" {
+			return nil, "", nil
+		}
+	} else {
+		path = defaultEnvPath()
+		if path == "" {
+			return nil, "", nil
+		}
+	}
+
+	f, err := os.Open(path)
+	if err != nil {
+		if !explicit && (errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission)) {
+			return nil, "", nil
+		}
+		return nil, "", fmt.Errorf("read env file %s: %w", path, err)
+	}
+	defer f.Close()
+
+	vals, err := parseEnv(f)
+	if err != nil {
+		return nil, "", fmt.Errorf("parse env file %s: %w", path, err)
+	}
+	return vals, path, nil
+}
+
+// parseEnv parses a dotenv / EnvironmentFile stream into key-value pairs.
+func parseEnv(r io.Reader) (map[string]string, error) {
+	out := make(map[string]string)
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+
+	lineNum := 0
+	for scanner.Scan() {
+		lineNum++
+		line := scanner.Text()
+		if lineNum == 1 {
+			line = strings.TrimPrefix(line, "\uFEFF")
+		}
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+
+		// Optional leading "export " prefix.
+		if strings.HasPrefix(trimmed, "export") && len(trimmed) > 6 && (trimmed[6] == ' ' || trimmed[6] == '\t') {
+			trimmed = strings.TrimSpace(trimmed[6:])
+		}
+
+		key, rawVal, ok := strings.Cut(trimmed, "=")
+		if !ok {
+			return nil, fmt.Errorf("line %d: expected KEY=VALUE", lineNum)
+		}
+		key = strings.TrimSpace(key)
+		if key == "" || strings.ContainsAny(key, " \t") {
+			return nil, fmt.Errorf("line %d: invalid key %q", lineNum, key)
+		}
+
+		val, err := parseEnvValue(rawVal)
+		if err != nil {
+			return nil, fmt.Errorf("line %d: %w", lineNum, err)
+		}
+		out[key] = val
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func parseEnvValue(raw string) (string, error) {
+	s := strings.TrimLeft(raw, " \t")
+	if s == "" {
+		return "", nil
+	}
+
+	switch s[0] {
+	case '"':
+		var b strings.Builder
+		escaped := false
+		for i := 1; i < len(s); i++ {
+			c := s[i]
+			if escaped {
+				switch c {
+				case '"', '\\':
+					b.WriteByte(c)
+				case 'n':
+					b.WriteByte('\n')
+				case 'r':
+					b.WriteByte('\r')
+				case 't':
+					b.WriteByte('\t')
+				default:
+					b.WriteByte('\\')
+					b.WriteByte(c)
+				}
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == '"' {
+				rest := strings.TrimSpace(s[i+1:])
+				if rest != "" && !strings.HasPrefix(rest, "#") {
+					return "", fmt.Errorf("unexpected trailing characters %q after closing quote", rest)
+				}
+				return b.String(), nil
+			}
+			b.WriteByte(c)
+		}
+		return "", fmt.Errorf("unterminated double quote")
+
+	case '\'':
+		end := strings.IndexByte(s[1:], '\'')
+		if end < 0 {
+			return "", fmt.Errorf("unterminated single quote")
+		}
+		val := s[1 : 1+end]
+		rest := strings.TrimSpace(s[2+end:])
+		if rest != "" && !strings.HasPrefix(rest, "#") {
+			return "", fmt.Errorf("unexpected trailing characters %q after closing quote", rest)
+		}
+		return val, nil
+
+	default:
+		// Unquoted value: strip inline comment when preceded by whitespace.
+		for i := 0; i < len(s); i++ {
+			if s[i] == '#' && i > 0 && (s[i-1] == ' ' || s[i-1] == '\t') {
+				s = s[:i]
+				break
+			}
+		}
+		return strings.TrimRight(s, " \t"), nil
+	}
+}
+
+type envSource struct {
+	file   map[string]string
+	lookup func(string) (string, bool)
+}
+
+func (e envSource) get(keys ...string) (string, bool) {
+	lookup := e.lookup
+	if lookup == nil {
+		lookup = os.LookupEnv
+	}
+	for _, k := range keys {
+		if v, ok := lookup(k); ok && strings.TrimSpace(v) != "" {
+			return v, true
+		}
+	}
+	for _, k := range keys {
+		if v, ok := e.file[k]; ok && strings.TrimSpace(v) != "" {
+			return v, true
+		}
+	}
+	return "", false
+}
+
+func parseEnvBool(s string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "1", "t", "true", "yes", "on":
+		return true, nil
+	case "0", "f", "false", "no", "off":
+		return false, nil
+	}
+	return false, fmt.Errorf("invalid boolean %q (expected true/false)", s)
+}
+
+// applyEnv fills cfg and leDomains from process environment variables and the
+// loaded env file for any flag not explicitly provided on the command line.
+// Precedence: CLI flags > process environment > env file > defaults.
+func applyEnv(cfg *server.Config, leDomains *string, setFlags map[string]bool, env envSource) error {
+	isSet := func(names ...string) bool {
+		for _, n := range names {
+			if setFlags[n] {
+				return true
+			}
+		}
+		return false
+	}
+
+	setStr := func(dst *string, flags []string, keys ...string) {
+		if isSet(flags...) {
+			return
+		}
+		if v, ok := env.get(keys...); ok {
+			*dst = v
+		}
+	}
+
+	setInt := func(dst *int, flags []string, key string) error {
+		if isSet(flags...) {
+			return nil
+		}
+		if v, ok := env.get(key); ok {
+			n, err := strconv.Atoi(strings.TrimSpace(v))
+			if err != nil {
+				return fmt.Errorf("invalid %s: %w", key, err)
+			}
+			*dst = n
+		}
+		return nil
+	}
+
+	setInt64 := func(dst *int64, flags []string, key string) error {
+		if isSet(flags...) {
+			return nil
+		}
+		if v, ok := env.get(key); ok {
+			n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+			if err != nil {
+				return fmt.Errorf("invalid %s: %w", key, err)
+			}
+			*dst = n
+		}
+		return nil
+	}
+
+	setBool := func(dst *bool, flags []string, key string) (bool, error) {
+		if isSet(flags...) {
+			return false, nil
+		}
+		if v, ok := env.get(key); ok {
+			b, err := parseEnvBool(v)
+			if err != nil {
+				return false, fmt.Errorf("invalid %s: %w", key, err)
+			}
+			*dst = b
+			return true, nil
+		}
+		return false, nil
+	}
+
+	if err := setInt(&cfg.Port, []string{"p", "port"}, "HYTTE_PORT"); err != nil {
+		return err
+	}
+	setStr(&cfg.Bind, []string{"b", "bind"}, "HYTTE_BIND")
+	setStr(&cfg.DataDir, []string{"d", "data-dir"}, "HYTTE_DATA_DIR")
+	setStr(&cfg.DBPath, []string{"db"}, "HYTTE_DB")
+	if err := setInt64(&cfg.MaxUpload, []string{"max-upload"}, "HYTTE_MAX_UPLOAD"); err != nil {
+		return err
+	}
+	setStr(&cfg.Domain, []string{"domain"}, "HYTTE_DOMAIN")
+	if _, err := setBool(&cfg.Tunnel, []string{"t", "tunnel"}, "HYTTE_TUNNEL"); err != nil {
+		return err
+	}
+	setStr(&cfg.TunnelToken, []string{"tunnel-token"}, "HYTTE_TUNNEL_TOKEN")
+
+	if _, err := setBool(&cfg.PersistImages, []string{"i", "persist-images"}, "HYTTE_PERSIST_IMAGES"); err != nil {
+		return err
+	}
+	setStr(&cfg.GiphyKey, []string{"g", "giphy-key"}, "HYTTE_GIPHY_KEY", "GIPHY_API_KEY")
+
+	if applied, err := setBool(&cfg.OpenRegistration, []string{"r", "open-registration"}, "HYTTE_OPEN_REGISTRATION"); err != nil {
+		return err
+	} else if applied {
+		cfg.RegistrationFlag = true
+	}
+	if applied, err := setBool(&cfg.RequireMFA, []string{"require-mfa"}, "HYTTE_REQUIRE_MFA"); err != nil {
+		return err
+	} else if applied {
+		cfg.RequireMFAFlag = true
+	}
+
+	if _, err := setBool(&cfg.TLS, []string{"s", "tls"}, "HYTTE_TLS"); err != nil {
+		return err
+	}
+	setStr(&cfg.CertFile, []string{"cert"}, "HYTTE_CERT")
+	setStr(&cfg.KeyFile, []string{"key"}, "HYTTE_KEY")
+	if _, err := setBool(&cfg.LetsEncrypt, []string{"l", "lets-encrypt"}, "HYTTE_LETS_ENCRYPT"); err != nil {
+		return err
+	}
+	setStr(leDomains, []string{"le-domains"}, "HYTTE_LE_DOMAINS")
+	setStr(&cfg.LEEmail, []string{"le-email"}, "HYTTE_LE_EMAIL")
+	if err := setInt(&cfg.LEHTTPPort, []string{"le-http"}, "HYTTE_LE_HTTP"); err != nil {
+		return err
+	}
+	if err := setInt(&cfg.LETLSPort, []string{"le-tls"}, "HYTTE_LE_TLS"); err != nil {
+		return err
+	}
+	if _, err := setBool(&cfg.LEStaging, []string{"le-staging"}, "HYTTE_LE_STAGING"); err != nil {
+		return err
+	}
+
+	return nil
+}

@@ -59,6 +59,20 @@ docker run -d --name hytte -p 8000:8000 -v hytte-data:/data ghcr.io/hytte-chat/h
 
 > **HTTPS note:** WebCrypto requires a secure origin (`https://` or `http://localhost`). Use `--tunnel`, `--tls`, `--lets-encrypt`, or a reverse proxy when serving over a network.
 
+## Configuration
+
+Every CLI option can also be configured via `HYTTE_<FLAG>` environment variables (e.g. `HYTTE_DOMAIN`, `HYTTE_TUNNEL_TOKEN`, `HYTTE_GIPHY_KEY` or `GIPHY_API_KEY`, `HYTTE_PORT`).
+
+hytte automatically reads `~/.config/hytte/env` (or `$XDG_CONFIG_HOME/hytte/env`) on startup if present, so you don't need to repeat flags or tokens every time. Copy [`examples/env.template`](examples/env.template) to get started:
+
+```sh
+mkdir -p ~/.config/hytte
+cp examples/env.template ~/.config/hytte/env
+chmod 600 ~/.config/hytte/env
+```
+
+Use `--env-file <path>` (or `HYTTE_ENV_FILE`) to load a different file, or `--env-file ""` to skip loading. Precedence is **CLI flags > environment variables > env file > defaults**.
+
 ## Documentation
 
 Full guides and references live at **[docs.hyttechat.com](https://docs.hyttechat.com/)**:

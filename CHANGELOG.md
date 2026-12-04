@@ -8,6 +8,11 @@ automatically.
 
 ## [Unreleased]
 
+### Added
+- Automatic environment file loading from `~/.config/hytte/env` (or `$XDG_CONFIG_HOME/hytte/env`), with `--env-file` / `HYTTE_ENV_FILE` to override or disable it.
+- Support for configuring all server, chat, account, and TLS options via `HYTTE_*` environment variables (plus existing `GIPHY_API_KEY`), with precedence CLI flags > environment > env file > defaults.
+- Full configuration template in `examples/env.template`.
+
 ## [1.0.1] - 2026-12-04
 
 ### Changed

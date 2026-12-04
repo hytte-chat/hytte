@@ -106,9 +106,8 @@ nfpms:
       group: Applications/Internet
       summary: Self-hosted end-to-end encrypted team chat
 
-changelog:
-  # The release notes come from CHANGELOG.md (see release.yml).
-  disable: true
+# Release notes are passed via --release-notes from CHANGELOG.md in release.yml.
+# Do NOT set changelog.disable: true, or GoReleaser ignores --release-notes.
 
 release:
   github:
