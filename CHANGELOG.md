@@ -8,6 +8,15 @@ automatically.
 
 ## [Unreleased]
 
+## [1.0.4] - 2026-12-04
+
+### Fixed
+- `/giphy` picker modal now loads all 12 GIF previews reliably by queuing per-user media proxy slots (up to 8 concurrent, 5s wait) instead of dropping concurrent thumbnail bursts with `503`.
+- Selected GIFs from the `/giphy` picker now embed directly as encrypted inline GIFs using a pre-signed `fullProxyUrl` instead of falling back to clickable links.
+
+### Changed
+- Updated Docker build base image to `golang:1.27-alpine` (digest-pinned), `sigstore/cosign-installer` to `v4.1.4`, `golang.org/x/net` to `v0.63.0`, and `modernc.org/sqlite` to `v1.64.0`.
+
 ## [1.0.3] - 2026-12-04
 
 ### Added
@@ -91,7 +100,8 @@ The first stable release.
   systemd service; a Docker image; an install script (`https://hyttechat.com/install.sh`).
 - Automatic startup version check and in-place self-updater (`--update`).
 
-[Unreleased]: https://github.com/hytte-chat/hytte/compare/v1.0.3...HEAD
+[Unreleased]: https://github.com/hytte-chat/hytte/compare/v1.0.4...HEAD
+[1.0.4]: https://github.com/hytte-chat/hytte/compare/v1.0.3...v1.0.4
 [1.0.3]: https://github.com/hytte-chat/hytte/compare/v1.0.2...v1.0.3
 [1.0.2]: https://github.com/hytte-chat/hytte/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/hytte-chat/hytte/compare/v1.0.0...v1.0.1
