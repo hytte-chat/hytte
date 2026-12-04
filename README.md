@@ -3,6 +3,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/hytte-chat/hytte/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/hytte-chat/hytte?include_prereleases&style=flat-square&color=a3be8c&labelColor=2e3440"></a>
   <a href="https://docs.hyttechat.com"><img alt="Docs" src="https://img.shields.io/badge/docs-docs.hyttechat.com-88c0d0?style=flat-square&labelColor=2e3440"></a>
   <a href="go.mod"><img alt="Go 1.26+" src="https://img.shields.io/badge/go-1.26%2B-88c0d0?style=flat-square&logo=go&logoColor=white&labelColor=2e3440"></a>
   <a href="LICENSE.md"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-a3be8c?style=flat-square&labelColor=2e3440"></a>
