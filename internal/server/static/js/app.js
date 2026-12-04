@@ -2691,6 +2691,11 @@ function payloadExtras(comp, text, opts) {
     var caps = found.images.map(function (u) {
       if (validAttachment(have[u])) { imgs[u] = have[u]; return null; }
       if (!allowFetch) return null;
+      if (opts.giphyProxy && opts.giphyProxy[u]) {
+        return captureImage(opts.giphyProxy[u])
+          .then(function (att) { if (att) imgs[u] = att; })
+          .catch(function () {});
+      }
       return apiPost("/media/unfurl", { url: u })
         .then(function (d) { if (d && d.kind === "image") return captureImage(d.image); })
         .then(function (att) { if (att) imgs[u] = att; })
@@ -2852,10 +2857,10 @@ function onGiphyResult(msg) {
 }
 
 // pickGiphy opens a modal grid of matching GIFs with full arrow-key navigation.
-// Resolves with the chosen item's markdown, or null if cancelled.
+// Resolves with the chosen item object, or null if cancelled.
 function pickGiphy(query, items) {
   if (!items || !items.length) return Promise.resolve(null);
-  if (items.length === 1) return Promise.resolve(items[0].markdown);
+  if (items.length === 1) return Promise.resolve(items[0]);
   var html =
     '<div class="giphy-grid" id="giphy-grid" role="listbox" aria-label="Matching GIFs">' +
     items.map(function (it, i) {
@@ -2863,7 +2868,7 @@ function pickGiphy(query, items) {
       return '<button type="button" class="giphy-tile' + (i === 0 ? " selected" : "") +
         '" role="option" aria-selected="' + (i === 0 ? "true" : "false") +
         '" data-idx="' + i + '" title="' + esc(it.title || query) + '">' +
-        '<img src="' + esc(src) + '" alt="' + esc(it.title || query) + '" loading="lazy"></button>';
+        '<img src="' + esc(src) + '" alt="' + esc(it.title || query) + '" decoding="async"></button>';
     }).join("") +
     '</div><p class="modal-note giphy-foot">Arrow keys to browse · Enter to send · Esc to cancel · Powered by GIPHY</p>';
 
@@ -2921,7 +2926,12 @@ function pickGiphy(query, items) {
 
   return p.then(function (f) {
     document.removeEventListener("keydown", onKey);
-    return f ? items[idx].markdown : null;
+    // Cancel any still-downloading preview thumbnails so they don't hold proxy slots.
+    tiles.forEach(function (tile) {
+      var img = tile.querySelector("img");
+      if (img && !img.complete) img.removeAttribute("src");
+    });
+    return f ? items[idx] : null;
   });
 }
 
@@ -2981,15 +2991,24 @@ function send(comp) {
     // the GIF first and encrypt the resulting markdown like any message.
     var giphyQuery = !comp.pending.length ? giphyCommand(txt) : null;
     comp.sending = true;
+    var giphyProxy = null;
     var ready = giphyQuery !== null
       ? resolveGiphy(giphyQuery)
           .then(function (items) { return pickGiphy(giphyQuery, items); })
-          .then(function (md) { return md ? { t: md, a: [] } : null; })
+          .then(function (chosen) {
+            if (!chosen) return null;
+            var norm = Media.normalize(chosen.url);
+            if (norm && (chosen.fullProxyUrl || chosen.proxyUrl)) {
+              giphyProxy = {};
+              giphyProxy[norm] = chosen.fullProxyUrl || chosen.proxyUrl;
+            }
+            return { t: chosen.markdown, a: [] };
+          })
       : Promise.resolve(payload);
     ready
       .then(function (p) {
         if (!p) return null;
-        return payloadExtras(comp, p.t, { giphy: giphyQuery !== null }).then(function (extra) { return Object.assign(p, extra); });
+        return payloadExtras(comp, p.t, { giphy: giphyQuery !== null, giphyProxy: giphyProxy }).then(function (extra) { return Object.assign(p, extra); });
       })
       .then(function (p) { return p ? sealFor(t.ch, t.parent, p) : null; })
       .then(function (content) {

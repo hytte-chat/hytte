@@ -506,6 +506,7 @@ func (c *Client) dispatchReadPump(packet Packet) {
 			if c.hub.SignMedia != nil {
 				for i := range items {
 					items[i].ProxyURL = c.hub.SignMedia(c.UserID, items[i].Preview)
+					items[i].FullProxyURL = c.hub.SignMedia(c.UserID, items[i].URL)
 				}
 			}
 			c.sendDirect(struct {

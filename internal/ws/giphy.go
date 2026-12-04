@@ -25,11 +25,12 @@ var giphyHTTP = &http.Client{Timeout: 8 * time.Second}
 
 // GiphyItem is one matching GIF returned to the sender's picker modal.
 type GiphyItem struct {
-	URL      string `json:"url"`
-	Preview  string `json:"preview"`
-	ProxyURL string `json:"proxyUrl,omitempty"`
-	Title    string `json:"title,omitempty"`
-	Markdown string `json:"markdown"`
+	URL          string `json:"url"`
+	Preview      string `json:"preview"`
+	ProxyURL     string `json:"proxyUrl,omitempty"`
+	FullProxyURL string `json:"fullProxyUrl,omitempty"`
+	Title        string `json:"title,omitempty"`
+	Markdown     string `json:"markdown"`
 }
 
 func validGiphyURL(raw string) bool {

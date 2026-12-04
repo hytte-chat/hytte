@@ -69,11 +69,12 @@ type Service struct {
 	pages       chan struct{} // concurrent page fetches
 	streams     chan struct{} // concurrent proxied responses
 	streamMu    sync.Mutex
-	userStreams map[int64]int // concurrent streams per user (HYT-13)
+	userStreams map[int64]chan struct{} // per-user stream semaphores (HYT-13)
 }
 
 const (
-	maxStreamsPerUser = 4
+	maxStreamsPerUser = 8
+	streamWaitTimeout = 5 * time.Second
 	streamIdleTimeout = 15 * time.Second
 	streamMaxDuration = 30 * time.Minute
 	streamMinBPS      = 4096 // 4 KiB/s minimum average throughput after 30s
@@ -90,7 +91,7 @@ func New(cache Cache, key []byte) *Service {
 		proxyLimit:  newLimiter(120, time.Minute),
 		pages:       make(chan struct{}, 8),
 		streams:     make(chan struct{}, 64),
-		userStreams: map[int64]int{},
+		userStreams: map[int64]chan struct{}{},
 	}
 }
 
@@ -276,27 +277,36 @@ func (s *Service) verifyProxy(q url.Values, userID int64) bool {
 	return hmac.Equal([]byte(got), []byte(s.sig(raw)))
 }
 
-func (s *Service) acquireStream(userID int64) (func(), bool) {
+func (s *Service) acquireStream(ctx context.Context, userID int64) (func(), bool) {
 	s.streamMu.Lock()
-	if s.userStreams[userID] >= maxStreamsPerUser {
-		s.streamMu.Unlock()
+	usem := s.userStreams[userID]
+	if usem == nil {
+		usem = make(chan struct{}, maxStreamsPerUser)
+		s.userStreams[userID] = usem
+	}
+	s.streamMu.Unlock()
+
+	timer := time.NewTimer(streamWaitTimeout)
+	defer timer.Stop()
+	select {
+	case usem <- struct{}{}:
+	case <-ctx.Done():
+		return nil, false
+	case <-timer.C:
 		return nil, false
 	}
+
 	select {
 	case s.streams <- struct{}{}:
-		s.userStreams[userID]++
-		s.streamMu.Unlock()
 		return func() {
 			<-s.streams
-			s.streamMu.Lock()
-			s.userStreams[userID]--
-			if s.userStreams[userID] <= 0 {
-				delete(s.userStreams, userID)
-			}
-			s.streamMu.Unlock()
+			<-usem
 		}, true
-	default:
-		s.streamMu.Unlock()
+	case <-ctx.Done():
+		<-usem
+		return nil, false
+	case <-timer.C:
+		<-usem
 		return nil, false
 	}
 }
@@ -361,7 +371,7 @@ func (s *Service) ServeProxy(w http.ResponseWriter, r *http.Request, userID int6
 		http.Error(w, ErrRateLimited.Error(), http.StatusTooManyRequests)
 		return
 	}
-	release, ok := s.acquireStream(userID)
+	release, ok := s.acquireStream(r.Context(), userID)
 	if !ok {
 		http.Error(w, "busy", http.StatusServiceUnavailable)
 		return
