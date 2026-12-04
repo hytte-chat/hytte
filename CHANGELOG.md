@@ -8,6 +8,23 @@ automatically.
 
 ## [Unreleased]
 
+## [1.0.3] - 2026-12-04
+
+### Added
+- Interactive `/giphy` GIF picker modal showing up to 12 matching GIFs with full arrow-key (`←`/`→`/`↑`/`↓`), `Enter`, and `Esc` support, proxied through the same-origin media proxy so strict CSP stays intact.
+- Instance **owner** role (`--make-owner NAME`; first admin auto-promoted) that regular admins cannot demote, disable, delete, reset 2FA for, or issue setup links for.
+- `--trust-proxy` (`HYTTE_TRUST_PROXY`) to opt into `CF-Connecting-IP` / `X-Forwarded-For` for per-IP auth rate limiting, and `--allow-insecure-env` to override the Unix `0600` env-file permission check.
+- Automatic Dependabot updates for pinned Docker base digests, Go modules, and GitHub Actions.
+
+### Security
+- **Setup links & key re-sharing (HYT-01, HYT-07):** Setup links no longer bypass enrolled 2FA; reusing existing identity keys requires an Ed25519 proof-of-possession signature and always revokes existing sessions; issuing a setup link notifies the user via a dismissible banner and Web Push; clients no longer auto-share channel keys when a previously seen contact's key changes (members approve **new messages only** or **full history** explicitly).
+- **Message sanitization & UI isolation (HYT-02, HYT-10):** Switched message Markdown sanitization to a strict DOMPurify allowlist (stripping form controls, media tags, `data-*`, `id`, `style`, and arbitrary classes), excluded `.msg-body` from global `[data-act]` and `[data-admin-setting]` dispatchers, and required confirmation (plus password step-up for role changes and admin-on-admin actions) for all admin operations.
+- **Signed updates & supply chain (HYT-03, I-3):** `hytte --update` now verifies an embedded Ed25519 signature (`checksums.txt.sig`) over `checksums.txt`, enforces strict semver-only upgrades, restricts downloads/redirects to HTTPS GitHub release hosts, and strips ANSI/OSC escapes from release notes; `install.sh` pins cosign to `release.yml@refs/tags/v.+` and fails closed when `cosign` is missing (`--skip-verify` override); Docker base images are pinned by SHA-256 digest and pushed images are cosign-signed with provenance and SBOM.
+- **Brute-force & MFA protection (HYT-04, HYT-09, HYT-12):** Added persistent per-user MFA failure lockout (5 fails → 1m, 10+ → 15m), max 1 active MFA ticket per user, atomic attempt tracking, per-IP/per-username auth rate limiting with exponential backoff, a global bcrypt concurrency cap, and deny-by-default `require_mfa` enforcement across all authenticated endpoints.
+- **Channel key integrity (HYT-05, HYT-17):** Restricted `rotateKey` to channels with `epoch == 0`, `rotate_pending`, or an open key request and required keys for all active members; added `rejectKeyShare` so recipients automatically recover from poisoned shares; filtered disabled/deleted users from membership and key distribution and rotated public channels on disable/delete.
+- **DoS & media proxy hardening (HYT-08, HYT-10, HYT-13):** Capped message envelopes at 256 KiB and WebSocket frames at 1 MiB; added per-user WebSocket rate limits, connection caps, and upload quotas (250 MiB hard ceiling, 500 MiB per-user quota, channel-delete cleanup); added per-user media proxy stream caps, slow-upstream timeouts, and short-lived user-bound proxy URLs (`POST /media/sign` for click-to-play videos).
+- **Permissions, transport, sessions & E2E hardening (HYT-06, HYT-11, HYT-14–19, I-1–I-10):** Enforced Unix `0600`/owner check on env files, `umask 0077`, `0700` data/upload/avatar dirs, `0600` WAL/SHM/uploads, and atomic `0600` TLS key writes; added HSTS, host-only `__Host-hytte-session` cookies, and hardened CSP `connect-src`; added E2E envelope `v:3` binding a client-generated message UUID and edit counter in signed AAD; labeled abuse reports as unverified with automatic ciphertext verification for channel-member admins; closed session/token revocation gaps, WebAuthn `CloneWarning`, header-only CSRF, reaction tag verification, Unicode bidi/zero-width display-name stripping, minimal `cloudflared` env, and SSRF IPv6/IPv4 blocklist gaps.
+
 ## [1.0.2] - 2026-12-04
 
 ### Added
@@ -74,7 +91,8 @@ The first stable release.
   systemd service; a Docker image; an install script (`https://hyttechat.com/install.sh`).
 - Automatic startup version check and in-place self-updater (`--update`).
 
-[Unreleased]: https://github.com/hytte-chat/hytte/compare/v1.0.2...HEAD
+[Unreleased]: https://github.com/hytte-chat/hytte/compare/v1.0.3...HEAD
+[1.0.3]: https://github.com/hytte-chat/hytte/compare/v1.0.2...v1.0.3
 [1.0.2]: https://github.com/hytte-chat/hytte/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/hytte-chat/hytte/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/hytte-chat/hytte/releases/tag/v1.0.0
