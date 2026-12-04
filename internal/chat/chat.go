@@ -34,7 +34,11 @@ var (
 	ErrBadReaction = errors.New("invalid reaction")
 	// ErrAdminsOnly: a server setting reserves this to admins (Phase 10).
 	ErrAdminsOnly = errors.New("only admins can do that on this server")
+	// ErrTooLarge caps encrypted message envelopes (HYT-08a).
+	ErrTooLarge = errors.New("message exceeds maximum size (256 KiB)")
 )
+
+const maxEnvelopeBytes = 256 << 10
 
 // EnvelopePrefix marks a message envelope (see static/js/e2e.js).
 const EnvelopePrefix = "E2:"
@@ -43,7 +47,9 @@ const EnvelopePrefix = "E2:"
 type Envelope struct {
 	V     int    `json:"v"`
 	Epoch int    `json:"e"`
-	Key   int64  `json:"k"` // sender identity key ID
+	Key   int64  `json:"k"`           // sender identity key ID
+	UUID  string `json:"u,omitempty"` // client-generated message UUID (v3, HYT-19)
+	Seq   int    `json:"q,omitempty"` // monotonic edit counter (v3, HYT-19)
 	IV    string `json:"iv"`
 	CT    string `json:"ct"`
 	Sig   string `json:"sig"`
@@ -59,8 +65,11 @@ func ParseEnvelope(content string) (Envelope, bool) {
 		return Envelope{}, false
 	}
 	var e Envelope
-	if json.Unmarshal(raw, &e) != nil || e.V != 2 || e.Epoch < 1 || e.Key < 1 ||
+	if json.Unmarshal(raw, &e) != nil || (e.V != 2 && e.V != 3) || e.Epoch < 1 || e.Key < 1 ||
 		e.IV == "" || e.CT == "" || e.Sig == "" {
+		return Envelope{}, false
+	}
+	if e.V == 3 && (e.UUID == "" || len(e.UUID) > 64 || e.Seq < 0) {
 		return Envelope{}, false
 	}
 	return e, true
@@ -121,6 +130,9 @@ func (c *Chat) message(id int, userID int64) (Message, Channel, error) {
 // checkContent accepts only an envelope for the channel's current epoch,
 // signed by userID's current identity.
 func (c *Chat) checkContent(userID int64, ch Channel, content string) error {
+	if len(content) > maxEnvelopeBytes {
+		return ErrTooLarge
+	}
 	e, ok := ParseEnvelope(content)
 	if !ok {
 		return ErrNotEncrypted
@@ -350,6 +362,21 @@ func (c *Chat) ShareKeys(userID, channelID int64, keys []db.WrappedKey) (Channel
 	}
 	added, err := c.db.ShareKeys(ch, kid, keys)
 	return ch, added, err
+}
+
+// RejectKeyShare drops an unwrappable key share for userID's current identity
+// and re-opens the key request so an honest member can fulfil it (HYT-05b).
+func (c *Chat) RejectKeyShare(userID, channelID int64, epoch int, senderKey int64) (Channel, bool, error) {
+	ch, err := c.Channel(channelID, userID)
+	if err != nil {
+		return Channel{}, false, err
+	}
+	kid, err := c.db.CurrentKeyID(userID)
+	if err != nil {
+		return Channel{}, false, err
+	}
+	ok, err := c.db.RejectKeyShare(ch, kid, epoch, senderKey)
+	return ch, ok, err
 }
 
 // Invite adds users to a private channel userID is a member of. It returns

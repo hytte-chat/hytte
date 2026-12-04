@@ -176,9 +176,15 @@ function register(form) {
 
 // ── Setup link (new account from --create-user, or a password reset) ───────
 
-function setupToken() { return decodeURIComponent(location.hash.replace(/^#/, "")); }
+var setupTok = "";
+function setupToken() { return setupTok; }
 
 function initSetup(form) {
+  setupTok = decodeURIComponent(location.hash.replace(/^#/, ""));
+  if (location.hash) {
+    // I-5: remove the one-time setup token from the address bar and history.
+    history.replaceState(null, "", location.pathname + location.search);
+  }
   var token = setupToken();
   if (!token) {
     showError("This setup link is incomplete: open the full link you were given.");
@@ -219,9 +225,18 @@ function setup(form) {
   return ready
     .then(function (id) {
       identity = id;
-      return E2E.accountFor(username, password, id);
+      var accP = E2E.accountFor(username, password, id);
+      if (!restored) return accP;
+      return Promise.all([accP, E2E.signSetupPoP(id.priv.sign, token)]).then(function (r) {
+        r[0].setupPop = r[1];
+        return r[0];
+      });
     })
     .then(function (acc) { return post("/auth/setup", Object.assign({ token: token }, acc)); })
+    .then(function (res) {
+      if (res && res.mfaRequired) return secondFactor(res);
+      return res;
+    })
     .then(function (keys) {
       return keep(username, keys, identity.priv, form).then(function () {
         // Restored keys keep their recovery key; new keys need a new one.

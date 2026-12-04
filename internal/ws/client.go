@@ -13,10 +13,13 @@ import (
 	"hyttechat.com/hytte/internal/db"
 )
 
-const wsReadLimit = 16 << 20 // 16 MiB
+const wsReadLimit = 1 << 20 // 1 MiB (HYT-08a)
 
-// typingEvery throttles typing events per client.
-const typingEvery = 2 * time.Second
+// typingEvery and presenceEvery throttle noisy broadcast events per client.
+const (
+	typingEvery   = 2 * time.Second
+	presenceEvery = 5 * time.Second
+)
 
 // Packet defines a packet struct
 type Packet struct {
@@ -42,8 +45,10 @@ type Client struct {
 	Username string
 
 	// active is false while the user is idle (owned by the hub loop).
-	active     bool
-	lastTyping time.Time // only touched by readPump
+	active       bool
+	lastTyping   time.Time // only touched by readPump
+	lastPresence time.Time // only touched by readPump (HYT-08b)
+	sessionExp   time.Time // natural session expiry (HYT-16)
 }
 
 // close terminates the socket. readPump's Read then returns an error, which
@@ -60,8 +65,23 @@ func (c *Client) readPump() {
 	}()
 
 	for {
-		_, data, err := c.conn.Read(context.Background())
+		ctx := context.Background()
+		var cancel context.CancelFunc
+		if !c.sessionExp.IsZero() {
+			if time.Now().After(c.sessionExp) {
+				c.conn.Close(websocket.StatusPolicyViolation, "session expired")
+				break
+			}
+			ctx, cancel = context.WithDeadline(ctx, c.sessionExp)
+		}
+		_, data, err := c.conn.Read(ctx)
+		if cancel != nil {
+			cancel()
+		}
 		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				c.conn.Close(websocket.StatusPolicyViolation, "session expired")
+			}
 			break
 		}
 		var packet Packet
@@ -82,7 +102,8 @@ func (c *Client) fail(what string, err error) {
 		errors.Is(err, chat.ErrNotPrivate), errors.Is(err, chat.ErrCantLeave),
 		errors.Is(err, db.ErrInvalidChannelName), errors.Is(err, db.ErrChannelExists),
 		errors.Is(err, db.ErrGroupSize), errors.Is(err, db.ErrBadKeys),
-		errors.Is(err, chat.ErrAdminsOnly), errors.Is(err, db.ErrBadReport):
+		errors.Is(err, chat.ErrAdminsOnly), errors.Is(err, db.ErrBadReport),
+		errors.Is(err, chat.ErrTooLarge):
 		msg = err.Error()
 	case errors.Is(err, db.ErrNotFound):
 		msg = what + ": not found"
@@ -117,6 +138,10 @@ func (c *Client) dispatchReadPump(packet Packet) {
 
 	switch packet.Type {
 	case "newMessage":
+		if !c.hub.limiter.allow(c.UserID, "msg", 60, 20) {
+			c.sendError("sending messages too quickly — slow down")
+			return
+		}
 		var in struct {
 			Channel int64  `json:"channel"`
 			Parent  int    `json:"parent"`
@@ -139,6 +164,10 @@ func (c *Client) dispatchReadPump(packet Packet) {
 		}
 
 	case "editMessage":
+		if !c.hub.limiter.allow(c.UserID, "msg", 60, 20) {
+			c.sendError("editing messages too quickly — slow down")
+			return
+		}
 		var in struct {
 			ID      int    `json:"id"`
 			Content string `json:"content"`
@@ -154,6 +183,10 @@ func (c *Client) dispatchReadPump(packet Packet) {
 		c.hub.send(event("chatEdit", m), audience(cha))
 
 	case "react":
+		if !c.hub.limiter.allow(c.UserID, "react", 120, 30) {
+			c.sendError("reacting too quickly — slow down")
+			return
+		}
 		var in struct {
 			ID  int    `json:"id"`
 			Tag string `json:"tag"`
@@ -256,7 +289,8 @@ func (c *Client) dispatchReadPump(packet Packet) {
 		var in struct {
 			Active bool `json:"active"`
 		}
-		if decode(&in) {
+		if decode(&in) && time.Since(c.lastPresence) >= presenceEvery {
+			c.lastPresence = time.Now()
 			c.hub.setActive <- activeChange{c, in.Active}
 		}
 
@@ -299,6 +333,10 @@ func (c *Client) dispatchReadPump(packet Packet) {
 		c.hub.send(event("chatThread", root), audience(cha))
 
 	case "createChannel":
+		if !c.hub.limiter.allow(c.UserID, "createChannel", 10.0/60.0, 5) {
+			c.sendError("creating channels too quickly — try again later")
+			return
+		}
 		var in struct {
 			Name    string   `json:"name"`
 			Private bool     `json:"private"`
@@ -426,35 +464,70 @@ func (c *Client) dispatchReadPump(packet Packet) {
 			c.hub.KeysChanged(cha)
 		}
 
+	case "rejectKeyShare":
+		// Recipient could not unwrap a poisoned/corrupt key share (HYT-05b).
+		var in struct {
+			Channel int64 `json:"channel"`
+			Epoch   int   `json:"epoch"`
+			Sender  int64 `json:"sender"`
+		}
+		if !decode(&in) {
+			return
+		}
+		cha, rejected, err := ch.RejectKeyShare(c.UserID, in.Channel, in.Epoch, in.Sender)
+		if err != nil {
+			c.fail("Rejecting key share", err)
+			return
+		}
+		if rejected {
+			log.Printf("User %s rejected unwrappable key share from key %d in channel %d epoch %d",
+				c.Username, in.Sender, in.Channel, in.Epoch)
+			c.hub.KeysChanged(cha)
+		}
+
 	case "giphySearch":
 		// Used in E2E channels: the client resolves the GIF URL first, then
 		// encrypts the resulting markdown itself and sends a normal message.
+		if !c.hub.limiter.allow(c.UserID, "giphy", 15, 5) {
+			c.sendError("searching GIFs too quickly — slow down")
+			return
+		}
 		var in struct {
 			Query string `json:"query"`
 		}
 		if !decode(&in) {
 			return
 		}
-		gif, err := c.giphy(in.Query)
-		if err != nil {
-			return
-		}
-		c.sendDirect(struct {
-			Type     string `json:"type"`
-			Query    string `json:"query"`
-			URL      string `json:"url"`
-			Markdown string `json:"markdown"`
-		}{"giphyResult", in.Query, gif, giphyMarkdown(in.Query, gif)})
+		go func(q string) {
+			gif, err := c.giphy(q)
+			if err != nil {
+				return
+			}
+			c.sendDirect(struct {
+				Type     string `json:"type"`
+				Query    string `json:"query"`
+				URL      string `json:"url"`
+				Markdown string `json:"markdown"`
+			}{"giphyResult", q, gif, giphyMarkdown(q, gif)})
+		}(in.Query)
 
 	case "report":
 		// D10.4: the reporter's browser sends the decrypted text it wants
 		// admins to see, with a reason.
+		if !c.hub.limiter.allow(c.UserID, "report", 10.0/60.0, 5) {
+			c.sendError("too many reports — try again later")
+			return
+		}
 		var in struct {
 			ID      int    `json:"id"`
 			Reason  string `json:"reason"`
 			Content string `json:"content"`
 		}
 		if !decode(&in) {
+			return
+		}
+		if !c.hub.limiter.markReported(c.UserID, in.ID) {
+			c.sendError("you already reported this message")
 			return
 		}
 		if _, err := ch.Report(c.UserID, c.Username, in.ID, in.Reason, in.Content); err != nil {
@@ -614,7 +687,7 @@ func (c *Client) hello() ([]byte, error) {
 }
 
 // ServeWS will handle the socket connections for an authenticated user.
-func ServeWS(hub *Hub, w http.ResponseWriter, r *http.Request, userID int64, username string) bool {
+func ServeWS(hub *Hub, w http.ResponseWriter, r *http.Request, userID int64, username string, sessionExp time.Time) bool {
 	// Default AcceptOptions enforce a same-origin check. Since the connection
 	// is authenticated by cookie, allowing any origin would let other sites
 	// open a socket as the logged-in user.
@@ -626,12 +699,13 @@ func ServeWS(hub *Hub, w http.ResponseWriter, r *http.Request, userID int64, use
 	conn.SetReadLimit(wsReadLimit)
 
 	client := &Client{
-		hub:      hub,
-		conn:     conn,
-		send:     make(chan []byte, 1024),
-		UserID:   userID,
-		Username: username,
-		active:   true,
+		hub:        hub,
+		conn:       conn,
+		send:       make(chan []byte, 1024),
+		UserID:     userID,
+		Username:   username,
+		active:     true,
+		sessionExp: sessionExp,
 	}
 	// hello goes into the buffer before the client is registered, so it is
 	// always the first event the browser sees.

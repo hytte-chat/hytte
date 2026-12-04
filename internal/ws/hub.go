@@ -11,9 +11,10 @@ import (
 
 // Presence states, per user across all their open tabs.
 const (
-	StatusActive  = "active"
-	StatusAway    = "away"
-	StatusOffline = "offline"
+	StatusActive    = "active"
+	StatusAway      = "away"
+	StatusOffline   = "offline"
+	maxConnsPerUser = 10 // HYT-08b
 )
 
 // Hub maintains the set of active clients and routes events to them. All
@@ -32,6 +33,7 @@ type Hub struct {
 	chat     *chat.Chat
 	// giphyKey enables /giphy when non-empty.
 	giphyKey string
+	limiter  *wsLimiter
 	// OnPost, when set before Run, learns about every new message (push
 	// notifications). It must not block.
 	OnPost func(authorID int64, m chat.Message, ch chat.Channel)
@@ -74,6 +76,7 @@ func NewHub(ch *chat.Chat, giphyKey string) *Hub {
 		clients:        make(map[*Client]bool),
 		presence:       make(map[int64]userPresence),
 		chat:           ch,
+		limiter:        newWSLimiter(),
 	}
 }
 
@@ -126,6 +129,17 @@ func (h *Hub) Run() {
 		select {
 		case client := <-h.register:
 			h.mu.Lock()
+			conns := 0
+			for c := range h.clients {
+				if c.UserID == client.UserID {
+					conns++
+				}
+			}
+			if conns >= maxConnsPerUser {
+				h.mu.Unlock()
+				client.close()
+				continue
+			}
 			h.clients[client] = true
 			h.mu.Unlock()
 			h.updatePresence(client.UserID, client.Username)

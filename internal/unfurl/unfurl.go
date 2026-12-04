@@ -68,7 +68,17 @@ type Service struct {
 	proxyLimit  *limiter
 	pages       chan struct{} // concurrent page fetches
 	streams     chan struct{} // concurrent proxied responses
+	streamMu    sync.Mutex
+	userStreams map[int64]int // concurrent streams per user (HYT-13)
 }
+
+const (
+	maxStreamsPerUser = 4
+	streamIdleTimeout = 15 * time.Second
+	streamMaxDuration = 30 * time.Minute
+	streamMinBPS      = 4096 // 4 KiB/s minimum average throughput after 30s
+	streamGraceWindow = 30 * time.Second
+)
 
 // New returns a Service. key signs proxy URLs (32 random bytes, kept).
 func New(cache Cache, key []byte) *Service {
@@ -80,6 +90,7 @@ func New(cache Cache, key []byte) *Service {
 		proxyLimit:  newLimiter(120, time.Minute),
 		pages:       make(chan struct{}, 8),
 		streams:     make(chan struct{}, 64),
+		userStreams: map[int64]int{},
 	}
 }
 
@@ -106,7 +117,7 @@ func (s *Service) Unfurl(ctx context.Context, userID int64, raw string) (Preview
 			return Preview{}, ErrBadContent
 		}
 		if ok && age < cacheOK && json.Unmarshal(data, &p) == nil {
-			return s.signed(raw, p), nil
+			return s.signed(raw, p, userID), nil
 		}
 	}
 
@@ -126,7 +137,7 @@ func (s *Service) Unfurl(ctx context.Context, userID int64, raw string) (Preview
 	if data, err := json.Marshal(p); err == nil {
 		_ = s.cache.PutPreview(key, data, true)
 	}
-	return s.signed(raw, p), nil
+	return s.signed(raw, p, userID), nil
 }
 
 func (s *Service) fetch(ctx context.Context, u *url.URL) (Preview, error) {
@@ -205,14 +216,14 @@ func (s *Service) page(ctx context.Context, u *url.URL) (Meta, string, error) {
 	return ParseMeta(body, resp.Request.URL), "", nil
 }
 
-func (s *Service) signed(raw string, p Preview) Preview {
+func (s *Service) signed(raw string, p Preview, userID int64) Preview {
 	p.URL = raw
 	if p.Image != "" {
-		p.Image = s.ProxyURL(p.Image)
+		// Short-lived, user-bound URL for the sender to fetch & encrypt the thumbnail (HYT-10).
+		p.Image = s.ProxyURLFor(userID, p.Image, 5*time.Minute)
 	}
-	if p.Video != "" {
-		p.Video = s.ProxyURL(p.Video)
-	}
+	// p.Video stays as the raw https:// URL; readers request a short-lived
+	// user-bound proxy URL via POST /media/sign when they press play (HYT-10).
 	return p
 }
 
@@ -227,9 +238,100 @@ func (s *Service) sig(u string) string {
 	return base64.RawURLEncoding.EncodeToString(m.Sum(nil)[:18])
 }
 
-// ProxyURL is the signed proxy path for a media URL.
+func (s *Service) sigV2(userID, exp int64, u string) string {
+	m := hmac.New(sha256.New, s.key)
+	m.Write([]byte("hytte/media/v2|" + strconv.FormatInt(userID, 10) + "|" + strconv.FormatInt(exp, 10) + "|" + u))
+	return base64.RawURLEncoding.EncodeToString(m.Sum(nil)[:18])
+}
+
+// ProxyURL is the legacy v1 signed proxy path for a media URL.
 func (s *Service) ProxyURL(u string) string {
 	return ProxyPath + "?u=" + url.QueryEscape(u) + "&s=" + s.sig(u)
+}
+
+// ProxyURLFor returns a short-lived, user-bound signed proxy URL (HYT-10).
+func (s *Service) ProxyURLFor(userID int64, u string, ttl time.Duration) string {
+	exp := time.Now().Add(ttl).Unix()
+	return ProxyPath + "?u=" + url.QueryEscape(u) +
+		"&uid=" + strconv.FormatInt(userID, 10) +
+		"&exp=" + strconv.FormatInt(exp, 10) +
+		"&s=" + s.sigV2(userID, exp, u)
+}
+
+func (s *Service) verifyProxy(q url.Values, userID int64) bool {
+	raw := q.Get("u")
+	got := q.Get("s")
+	if raw == "" || got == "" {
+		return false
+	}
+	if uidStr, expStr := q.Get("uid"), q.Get("exp"); uidStr != "" || expStr != "" {
+		uid, err1 := strconv.ParseInt(uidStr, 10, 64)
+		exp, err2 := strconv.ParseInt(expStr, 10, 64)
+		if err1 != nil || err2 != nil || uid != userID || time.Now().Unix() > exp {
+			return false
+		}
+		return hmac.Equal([]byte(got), []byte(s.sigV2(uid, exp, raw)))
+	}
+	// Legacy v1 fallback so historical encrypted video previews keep playing.
+	return hmac.Equal([]byte(got), []byte(s.sig(raw)))
+}
+
+func (s *Service) acquireStream(userID int64) (func(), bool) {
+	s.streamMu.Lock()
+	if s.userStreams[userID] >= maxStreamsPerUser {
+		s.streamMu.Unlock()
+		return nil, false
+	}
+	select {
+	case s.streams <- struct{}{}:
+		s.userStreams[userID]++
+		s.streamMu.Unlock()
+		return func() {
+			<-s.streams
+			s.streamMu.Lock()
+			s.userStreams[userID]--
+			if s.userStreams[userID] <= 0 {
+				delete(s.userStreams, userID)
+			}
+			s.streamMu.Unlock()
+		}, true
+	default:
+		s.streamMu.Unlock()
+		return nil, false
+	}
+}
+
+// pacedReader aborts slow-drip upstreams via an idle-read timeout and a
+// minimum average throughput check (HYT-13).
+type pacedReader struct {
+	rc    io.ReadCloser
+	timer *time.Timer
+	start time.Time
+	total int64
+}
+
+func newPacedReader(rc io.ReadCloser) *pacedReader {
+	pr := &pacedReader{rc: rc, start: time.Now()}
+	pr.timer = time.AfterFunc(streamIdleTimeout, func() { _ = rc.Close() })
+	return pr
+}
+
+func (p *pacedReader) Read(b []byte) (int, error) {
+	p.timer.Reset(streamIdleTimeout)
+	n, err := p.rc.Read(b)
+	p.total += int64(n)
+	if elapsed := time.Since(p.start); elapsed > streamGraceWindow {
+		if float64(p.total)/elapsed.Seconds() < streamMinBPS {
+			_ = p.rc.Close()
+			return n, errors.New("upstream too slow")
+		}
+	}
+	return n, err
+}
+
+func (p *pacedReader) Close() error {
+	p.timer.Stop()
+	return p.rc.Close()
 }
 
 var imageTypes = map[string]bool{
@@ -245,11 +347,11 @@ var rangeRE = regexp.MustCompile(`^bytes=\d*-\d*$`)
 // ServeProxy streams a signed media URL: raster images and video files only,
 // with Range passthrough so video can seek.
 func (s *Service) ServeProxy(w http.ResponseWriter, r *http.Request, userID int64) {
-	raw := r.URL.Query().Get("u")
-	if !hmac.Equal([]byte(r.URL.Query().Get("s")), []byte(s.sig(raw))) {
+	if !s.verifyProxy(r.URL.Query(), userID) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
+	raw := r.URL.Query().Get("u")
 	u, err := s.Fetch.ParseURL(raw)
 	if err != nil {
 		http.Error(w, "forbidden", http.StatusForbidden)
@@ -259,24 +361,27 @@ func (s *Service) ServeProxy(w http.ResponseWriter, r *http.Request, userID int6
 		http.Error(w, ErrRateLimited.Error(), http.StatusTooManyRequests)
 		return
 	}
-	select {
-	case s.streams <- struct{}{}:
-		defer func() { <-s.streams }()
-	default:
+	release, ok := s.acquireStream(userID)
+	if !ok {
 		http.Error(w, "busy", http.StatusServiceUnavailable)
 		return
 	}
+	defer release()
+
+	ctx, cancel := context.WithTimeout(r.Context(), streamMaxDuration)
+	defer cancel()
 
 	hdr := http.Header{}
 	if rg := r.Header.Get("Range"); rg != "" && rangeRE.MatchString(rg) {
 		hdr.Set("Range", rg)
 	}
-	resp, err := s.Fetch.get(r.Context(), s.Fetch.media, u, "image/*,video/*;q=0.9", hdr)
+	resp, err := s.Fetch.get(ctx, s.Fetch.media, u, "image/*,video/*;q=0.9", hdr)
 	if err != nil {
 		http.Error(w, "upstream unavailable", http.StatusBadGateway)
 		return
 	}
-	defer resp.Body.Close()
+	paced := newPacedReader(resp.Body)
+	defer paced.Close()
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 		http.Error(w, "upstream error", http.StatusBadGateway)
 		return
@@ -318,7 +423,7 @@ func (s *Service) ServeProxy(w http.ResponseWriter, r *http.Request, userID int6
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
-	if _, err := io.Copy(w, io.LimitReader(resp.Body, limit)); err != nil && r.Context().Err() == nil {
+	if _, err := io.Copy(w, io.LimitReader(paced, limit)); err != nil && r.Context().Err() == nil {
 		log.Printf("media proxy: %v", err)
 	}
 }

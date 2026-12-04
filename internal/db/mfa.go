@@ -519,10 +519,67 @@ func (d *DB) ResetMFA(userID int64) error {
 		`DELETE FROM totp WHERE user_id = ?`,
 		`DELETE FROM recovery_codes WHERE user_id = ?`,
 		`DELETE FROM sessions WHERE user_id = ?`,
+		`UPDATE users SET mfa_failures = 0, mfa_locked_until = 0 WHERE id = ?`,
 	} {
 		if _, err := tx.Exec(q, userID); err != nil {
 			return err
 		}
 	}
 	return tx.Commit()
+}
+
+// MFALockedUntil returns the unix timestamp until which userID's MFA checks
+// are locked out, or 0 if not locked (HYT-04).
+func (d *DB) MFALockedUntil(userID int64) (int64, error) {
+	var until int64
+	err := d.sql.QueryRow(`SELECT mfa_locked_until FROM users WHERE id = ?`, userID).Scan(&until)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, ErrNotFound
+	}
+	return until, err
+}
+
+// RecordMFAFailure increments userID's persistent MFA failure counter and
+// applies exponential lockout (5 fails → 1m, 10+ fails → 15m) (HYT-04).
+func (d *DB) RecordMFAFailure(userID int64) (failures int, lockedUntil int64, err error) {
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return 0, 0, err
+	}
+	defer tx.Rollback()
+	if err := tx.QueryRow(`SELECT mfa_failures FROM users WHERE id = ?`, userID).Scan(&failures); err != nil {
+		return 0, 0, err
+	}
+	failures++
+	now := time.Now().Unix()
+	switch {
+	case failures >= 10:
+		lockedUntil = now + 15*60
+	case failures >= 5:
+		lockedUntil = now + 60
+	}
+	if _, err := tx.Exec(`UPDATE users SET mfa_failures = ?, mfa_locked_until = ? WHERE id = ?`, failures, lockedUntil, userID); err != nil {
+		return 0, 0, err
+	}
+	return failures, lockedUntil, tx.Commit()
+}
+
+// ResetMFAFailures clears userID's persistent MFA failure counter after a
+// successful second-factor check (HYT-04).
+func (d *DB) ResetMFAFailures(userID int64) error {
+	_, err := d.sql.Exec(`UPDATE users SET mfa_failures = 0, mfa_locked_until = 0 WHERE id = ?`, userID)
+	return err
+}
+
+// UserActive reports whether userID still exists and is neither disabled nor deleted.
+func (d *DB) UserActive(userID int64) (bool, error) {
+	var disabled, deleted int
+	err := d.sql.QueryRow(`SELECT disabled, deleted FROM users WHERE id = ?`, userID).Scan(&disabled, &deleted)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return disabled == 0 && deleted == 0, nil
 }

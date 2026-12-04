@@ -21,6 +21,7 @@ import (
 const (
 	mfaChallengeTTL = 5 * time.Minute
 	maxMFAAttempts  = 5
+	maxMFAStoreSize = 10000
 )
 
 // prfSaltBytes is the fixed domain-separated 32-byte input for WebAuthn PRF
@@ -39,8 +40,9 @@ type mfaTicket struct {
 }
 
 type totpPending struct {
-	secret  string
-	expires time.Time
+	secret   string
+	expires  time.Time
+	attempts int
 }
 
 type waPending struct {
@@ -94,6 +96,15 @@ func (m *mfaStore) newTicket(u db.User) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.pruneLocked(now)
+	// Allow at most one active MFA ticket per user (HYT-04).
+	for k, t := range m.tickets {
+		if t.user.ID == u.ID {
+			delete(m.tickets, k)
+		}
+	}
+	if len(m.tickets) >= maxMFAStoreSize {
+		return "", errors.New("too many pending MFA challenges")
+	}
 	m.tickets[tok] = &mfaTicket{user: u, expires: now.Add(mfaChallengeTTL)}
 	return tok, nil
 }
@@ -110,6 +121,22 @@ func (m *mfaStore) peekTicket(tok string) (db.User, bool) {
 	return t.user, true
 }
 
+// beginAttempt atomically checks the ticket and reserves one attempt under
+// m.mu so concurrent requests cannot race past maxMFAAttempts (HYT-04).
+func (m *mfaStore) beginAttempt(tok string) (db.User, bool) {
+	now := time.Now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.pruneLocked(now)
+	t, ok := m.tickets[tok]
+	if !ok || t.attempts >= maxMFAAttempts {
+		delete(m.tickets, tok)
+		return db.User{}, false
+	}
+	t.attempts++
+	return t.user, true
+}
+
 func (m *mfaStore) failTicket(tok string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -117,7 +144,6 @@ func (m *mfaStore) failTicket(tok string) {
 	if !ok {
 		return
 	}
-	t.attempts++
 	if t.attempts >= maxMFAAttempts {
 		delete(m.tickets, tok)
 	}
@@ -136,6 +162,27 @@ func (m *mfaStore) consumeTicket(tok string) (db.User, bool) {
 	return t.user, true
 }
 
+// purgeUser removes all in-memory MFA tickets and pending challenges for
+// userID on security events such as disable, delete, reset-mfa, or setup (HYT-07, HYT-16).
+func (m *mfaStore) purgeUser(userID int64) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for k, t := range m.tickets {
+		if t.user.ID == userID {
+			delete(m.tickets, k)
+		}
+	}
+	delete(m.totp, userID)
+	for k, w := range m.wa {
+		if w.userID == userID {
+			delete(m.wa, k)
+		}
+	}
+}
+
 func (m *mfaStore) putTOTP(userID int64, secret string) {
 	now := time.Now()
 	m.mu.Lock()
@@ -144,13 +191,19 @@ func (m *mfaStore) putTOTP(userID int64, secret string) {
 	m.totp[userID] = totpPending{secret: secret, expires: now.Add(mfaChallengeTTL)}
 }
 
-func (m *mfaStore) getTOTP(userID int64) (string, bool) {
+func (m *mfaStore) beginTOTPAttempt(userID int64) (string, bool) {
 	now := time.Now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.pruneLocked(now)
 	t, ok := m.totp[userID]
-	return t.secret, ok
+	if !ok || t.attempts >= maxMFAAttempts {
+		delete(m.totp, userID)
+		return "", false
+	}
+	t.attempts++
+	m.totp[userID] = t
+	return t.secret, true
 }
 
 func (m *mfaStore) clearTOTP(userID int64) {
@@ -300,6 +353,9 @@ func qrSVG(text string) (string, error) {
 // ── Login MFA & passkey ceremonies ──────────────────────────────────────────
 
 func (a *authHandlers) loginTOTP(w http.ResponseWriter, r *http.Request) {
+	if !a.rateLimitIP(w, r, "mfa", 30, 15) {
+		return
+	}
 	var in struct {
 		MFAToken string `json:"mfaToken"`
 		Code     string `json:"code"`
@@ -307,9 +363,18 @@ func (a *authHandlers) loginTOTP(w http.ResponseWriter, r *http.Request) {
 	if !preLogin(w, r, &in) {
 		return
 	}
-	u, ok := a.mfa.peekTicket(in.MFAToken)
+	u, ok := a.mfa.beginAttempt(in.MFAToken)
 	if !ok {
 		jsonError(w, http.StatusUnauthorized, "login session expired — enter your password again")
+		return
+	}
+	if active, err := a.db.UserActive(u.ID); err != nil || !active {
+		a.mfa.purgeUser(u.ID)
+		jsonError(w, http.StatusUnauthorized, "account is disabled")
+		return
+	}
+	if until, err := a.db.MFALockedUntil(u.ID); err == nil && until > time.Now().Unix() {
+		jsonError(w, http.StatusTooManyRequests, "too many failed 2FA attempts — try again later")
 		return
 	}
 	matched, err := a.db.UseTOTP(u.ID, in.Code, time.Now())
@@ -323,6 +388,11 @@ func (a *authHandlers) loginTOTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if !matched {
 		a.mfa.failTicket(in.MFAToken)
+		if _, lockedUntil, err := a.db.RecordMFAFailure(u.ID); err == nil && lockedUntil > time.Now().Unix() {
+			a.mfa.consumeTicket(in.MFAToken)
+			jsonError(w, http.StatusTooManyRequests, "too many failed 2FA attempts — try again later")
+			return
+		}
 		jsonError(w, http.StatusUnauthorized, "invalid authentication code")
 		return
 	}
@@ -330,6 +400,7 @@ func (a *authHandlers) loginTOTP(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusUnauthorized, "login session expired — enter your password again")
 		return
 	}
+	_ = a.db.ResetMFAFailures(u.ID)
 	a.startSession(w, r, u)
 }
 
@@ -370,8 +441,15 @@ func (a *authHandlers) loginWebAuthnBegin(w http.ResponseWriter, r *http.Request
 }
 
 func (a *authHandlers) loginWebAuthnFinish(w http.ResponseWriter, r *http.Request) {
+	if !a.rateLimitIP(w, r, "mfa", 30, 15) {
+		return
+	}
 	if !sameOrigin(r) {
 		jsonError(w, http.StatusForbidden, "cross-origin request rejected")
+		return
+	}
+	if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+		jsonError(w, http.StatusUnsupportedMediaType, "expected application/json")
 		return
 	}
 	p, ok := a.mfa.takeWA(r.URL.Query().Get("cid"), "mfa")
@@ -379,9 +457,18 @@ func (a *authHandlers) loginWebAuthnFinish(w http.ResponseWriter, r *http.Reques
 		jsonError(w, http.StatusUnauthorized, "challenge expired — try again")
 		return
 	}
-	u, ok := a.mfa.peekTicket(p.mfaToken)
+	u, ok := a.mfa.beginAttempt(p.mfaToken)
 	if !ok || u.ID != p.userID {
 		jsonError(w, http.StatusUnauthorized, "login session expired — enter your password again")
+		return
+	}
+	if active, err := a.db.UserActive(u.ID); err != nil || !active {
+		a.mfa.purgeUser(u.ID)
+		jsonError(w, http.StatusUnauthorized, "account is disabled")
+		return
+	}
+	if until, err := a.db.MFALockedUntil(u.ID); err == nil && until > time.Now().Unix() {
+		jsonError(w, http.StatusTooManyRequests, "too many failed 2FA attempts — try again later")
 		return
 	}
 	wa, err := a.webAuthnFor(r)
@@ -398,13 +485,21 @@ func (a *authHandlers) loginWebAuthnFinish(w http.ResponseWriter, r *http.Reques
 	cred, err := wa.FinishLogin(wu, p.session, r)
 	if err != nil {
 		a.mfa.failTicket(p.mfaToken)
+		_, _, _ = a.db.RecordMFAFailure(u.ID)
 		jsonError(w, http.StatusUnauthorized, "security key verification failed")
+		return
+	}
+	if cred.Authenticator.CloneWarning {
+		log.Printf("SECURITY: WebAuthn CloneWarning for user %q during MFA login", u.Username)
+		a.mfa.consumeTicket(p.mfaToken)
+		jsonError(w, http.StatusUnauthorized, "authenticator clone detected — sign in with another method and contact your admin")
 		return
 	}
 	if _, ok := a.mfa.consumeTicket(p.mfaToken); !ok {
 		jsonError(w, http.StatusUnauthorized, "login session expired — enter your password again")
 		return
 	}
+	_ = a.db.ResetMFAFailures(u.ID)
 	if _, err := a.db.WebAuthnKeyUsed(u.ID, cred); err != nil {
 		log.Printf("Updating WebAuthn key usage: %v", err)
 	}
@@ -443,6 +538,10 @@ func (a *authHandlers) passkeyFinish(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusForbidden, "cross-origin request rejected")
 		return
 	}
+	if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+		jsonError(w, http.StatusUnsupportedMediaType, "expected application/json")
+		return
+	}
 	p, ok := a.mfa.takeWA(r.URL.Query().Get("cid"), "passkey")
 	if !ok {
 		jsonError(w, http.StatusUnauthorized, "challenge expired — try again")
@@ -468,9 +567,17 @@ func (a *authHandlers) passkeyFinish(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusUnauthorized, "passkey sign-in failed")
 		return
 	}
+	if cred.Authenticator.CloneWarning {
+		log.Printf("SECURITY: WebAuthn CloneWarning for user %q during passkey login", resolved.Username)
+		jsonError(w, http.StatusUnauthorized, "authenticator clone detected — sign in with password and contact your admin")
+		return
+	}
 	prfBundle, err := a.db.WebAuthnKeyUsed(resolved.ID, cred)
 	if err != nil {
 		log.Printf("Updating passkey usage for %s: %v", resolved.Username, err)
+	}
+	if c, err := r.Cookie(sessionCookie); err == nil && c.Value != "" {
+		_ = a.db.DeleteSession(c.Value)
 	}
 	token, err := a.db.CreateSession(resolved.ID)
 	if err != nil {
@@ -521,9 +628,22 @@ func (a *authHandlers) mfaStatus(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (a *authHandlers) stepUp(w http.ResponseWriter, userID int64, authKey string) bool {
+func (a *authHandlers) stepUp(w http.ResponseWriter, r *http.Request, userID int64, authKey string) bool {
+	if !a.rateLimitIP(w, r, "stepup", 20, 10) {
+		return false
+	}
+	key := fmt.Sprintf("stepup:%d", userID)
+	if !a.checkBackoff(w, key) {
+		return false
+	}
+	release, ok := a.acquireBcrypt(w, r)
+	if !ok {
+		return false
+	}
 	err := a.db.VerifyAuth(userID, authKey)
+	release()
 	if errors.Is(err, db.ErrBadCredentials) {
+		a.limiter.recordFail(key)
 		jsonError(w, http.StatusBadRequest, "password is wrong")
 		return false
 	}
@@ -532,6 +652,7 @@ func (a *authHandlers) stepUp(w http.ResponseWriter, userID int64, authKey strin
 		jsonError(w, http.StatusInternalServerError, "verification failed")
 		return false
 	}
+	a.limiter.resetFail(key)
 	return true
 }
 
@@ -543,7 +664,7 @@ func (a *authHandlers) totpBegin(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Auth string `json:"auth"`
 	}
-	if !readJSON(w, r, &in) || !a.stepUp(w, s.ID, in.Auth) {
+	if !readJSON(w, r, &in) || !a.stepUp(w, r, s.ID, in.Auth) {
 		return
 	}
 	secret, err := db.NewTOTPSecret()
@@ -566,7 +687,7 @@ func (a *authHandlers) totpBegin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *authHandlers) totpFinish(w http.ResponseWriter, r *http.Request) {
-	s, _, ok := a.session(w, r)
+	s, token, ok := a.session(w, r)
 	if !ok {
 		return
 	}
@@ -576,7 +697,7 @@ func (a *authHandlers) totpFinish(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &in) {
 		return
 	}
-	secret, ok := a.mfa.getTOTP(s.ID)
+	secret, ok := a.mfa.beginTOTPAttempt(s.ID)
 	if !ok {
 		jsonError(w, http.StatusBadRequest, "setup expired — start again")
 		return
@@ -597,6 +718,7 @@ func (a *authHandlers) totpFinish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.mfa.clearTOTP(s.ID)
+	a.revokeOtherAccess(s.ID, token)
 	var codes []string
 	if !prev.Enabled() || prev.RecoveryLeft == 0 {
 		codes, _ = a.db.NewMFARecoveryCodes(s.ID)
@@ -605,14 +727,14 @@ func (a *authHandlers) totpFinish(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *authHandlers) totpDelete(w http.ResponseWriter, r *http.Request) {
-	s, _, ok := a.session(w, r)
+	s, token, ok := a.session(w, r)
 	if !ok {
 		return
 	}
 	var in struct {
 		Auth string `json:"auth"`
 	}
-	if !readJSON(w, r, &in) || !a.stepUp(w, s.ID, in.Auth) {
+	if !readJSON(w, r, &in) || !a.stepUp(w, r, s.ID, in.Auth) {
 		return
 	}
 	if err := a.db.DeleteTOTP(s.ID); err != nil {
@@ -620,6 +742,7 @@ func (a *authHandlers) totpDelete(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusInternalServerError, "removing authenticator failed")
 		return
 	}
+	a.revokeOtherAccess(s.ID, token)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -631,7 +754,7 @@ func (a *authHandlers) regenBackupCodes(w http.ResponseWriter, r *http.Request) 
 	var in struct {
 		Auth string `json:"auth"`
 	}
-	if !readJSON(w, r, &in) || !a.stepUp(w, s.ID, in.Auth) {
+	if !readJSON(w, r, &in) || !a.stepUp(w, r, s.ID, in.Auth) {
 		return
 	}
 	st, err := a.db.MFA(s.ID)
@@ -656,7 +779,7 @@ func (a *authHandlers) webAuthnRegBegin(w http.ResponseWriter, r *http.Request) 
 		Auth string `json:"auth"`
 		Name string `json:"name"`
 	}
-	if !readJSON(w, r, &in) || !a.stepUp(w, s.ID, in.Auth) {
+	if !readJSON(w, r, &in) || !a.stepUp(w, r, s.ID, in.Auth) {
 		return
 	}
 	wa, err := a.webAuthnFor(r)
@@ -699,7 +822,7 @@ func (a *authHandlers) webAuthnRegBegin(w http.ResponseWriter, r *http.Request) 
 }
 
 func (a *authHandlers) webAuthnRegFinish(w http.ResponseWriter, r *http.Request) {
-	s, _, ok := a.session(w, r)
+	s, token, ok := a.session(w, r)
 	if !ok {
 		return
 	}
@@ -741,6 +864,7 @@ func (a *authHandlers) webAuthnRegFinish(w http.ResponseWriter, r *http.Request)
 		jsonError(w, http.StatusInternalServerError, "saving key failed")
 		return
 	}
+	a.revokeOtherAccess(s.ID, token)
 	var codes []string
 	if !prev.Enabled() || prev.RecoveryLeft == 0 {
 		codes, _ = a.db.NewMFARecoveryCodes(s.ID)
@@ -770,7 +894,7 @@ func (a *authHandlers) webAuthnSetPRF(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *authHandlers) webAuthnDelete(w http.ResponseWriter, r *http.Request) {
-	s, _, ok := a.session(w, r)
+	s, token, ok := a.session(w, r)
 	if !ok {
 		return
 	}
@@ -778,7 +902,7 @@ func (a *authHandlers) webAuthnDelete(w http.ResponseWriter, r *http.Request) {
 		Auth string `json:"auth"`
 		ID   int64  `json:"id"`
 	}
-	if !readJSON(w, r, &in) || !a.stepUp(w, s.ID, in.Auth) {
+	if !readJSON(w, r, &in) || !a.stepUp(w, r, s.ID, in.Auth) {
 		return
 	}
 	if err := a.db.DeleteWebAuthnKey(s.ID, in.ID); err != nil {
@@ -790,5 +914,6 @@ func (a *authHandlers) webAuthnDelete(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusInternalServerError, "removing key failed")
 		return
 	}
+	a.revokeOtherAccess(s.ID, token)
 	w.WriteHeader(http.StatusNoContent)
 }

@@ -44,7 +44,9 @@ type PageData struct {
 	MaxUpload         int64
 	// MFARequired: the server requires MFA and this user has none yet; the
 	// app shows only the setup (D10.3 "require MFA").
-	MFARequired bool
+	MFARequired   bool
+	SetupNoticeAt int64
+	SetupNoticeBy string
 }
 
 // uploadNameRE matches stored upload names (db.RandomToken).
@@ -98,6 +100,7 @@ type Config struct {
 	Domain           string
 	Tunnel           bool
 	TunnelToken      string
+	TrustProxy       bool
 
 	TLS         bool
 	CertFile    string
@@ -150,9 +153,10 @@ func ResetMFA(cfg Config, username string) error {
 // passphrase channels) can't be converted: db.Open sets it aside, and the
 // uploads next to it (stored unencrypted back then) go with it.
 func openDB(cfg Config) (*db.DB, error) {
-	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
+	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return nil, fmt.Errorf("creating data directory: %w", err)
 	}
+	_ = os.Chmod(cfg.DataDir, 0o700)
 	database, replaced, err := db.OpenReport(cfg.dbPath())
 	if err != nil {
 		return nil, fmt.Errorf("opening database: %w", err)
@@ -173,14 +177,20 @@ func openDB(cfg Config) (*db.DB, error) {
 
 // Run serves hytte until the server fails.
 func Run(cfg Config) error {
+	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
+		return fmt.Errorf("creating data directory: %w", err)
+	}
+	_ = os.Chmod(cfg.DataDir, 0o700)
 	uploadDir := filepath.Join(cfg.DataDir, "uploads")
-	if err := os.MkdirAll(uploadDir, 0o755); err != nil {
+	if err := os.MkdirAll(uploadDir, 0o700); err != nil {
 		return fmt.Errorf("creating upload directory: %w", err)
 	}
+	_ = os.Chmod(uploadDir, 0o700)
 	avatarDir := filepath.Join(cfg.DataDir, "avatars")
-	if err := os.MkdirAll(avatarDir, 0o755); err != nil {
+	if err := os.MkdirAll(avatarDir, 0o700); err != nil {
 		return fmt.Errorf("creating avatar directory: %w", err)
 	}
+	_ = os.Chmod(avatarDir, 0o700)
 
 	database, err := openDB(cfg)
 	if err != nil {
@@ -222,10 +232,11 @@ func Run(cfg Config) error {
 		db:             database,
 		tmpl:           mustTemplate("login", "static/templates/login.html"),
 		settings:       settings,
-		secureCookies:  cfg.TLS,
+		secureCookies:  cfg.TLS || cfg.Tunnel || (cfg.Domain != "" && cfg.Domain != "localhost"),
 		domain:         cfg.Domain,
 		quickTunnel:    cfg.Tunnel && cfg.TunnelToken == "" && cfg.Domain == "",
 		mfa:            newMFAStore(),
+		limiter:        newAuthLimiter(cfg.Tunnel || cfg.TrustProxy),
 		disconnectUser: hub.DisconnectUser,
 		userChanged:    hub.UserChanged,
 	}
@@ -254,13 +265,17 @@ func Run(cfg Config) error {
 		return err
 	}
 	adminRoutes(mux, &adminHandlers{
-		auth: auth, db: database, chat: ch, hub: hub, settings: settings, avatarDir: avatarDir,
+		auth: auth, db: database, chat: ch, hub: hub, notify: notify, settings: settings, avatarDir: avatarDir, uploadDir: uploadDir,
 		setupURL: func(r *http.Request, token string) string {
 			scheme := "http"
 			if auth.secure(r) {
 				scheme = "https"
 			}
-			return scheme + "://" + r.Host + "/auth/setup#" + token
+			host := r.Host
+			if cfg.Domain != "" {
+				host = cfg.Domain
+			}
+			return scheme + "://" + host + "/auth/setup#" + token
 		},
 	})
 
@@ -281,6 +296,7 @@ func Run(cfg Config) error {
 	mux.HandleFunc("POST /auth/recovery", auth.setRecovery)
 	mux.HandleFunc("POST /auth/logout", auth.logout)
 	mux.HandleFunc("POST /auth/change-password", auth.changePassword)
+	mux.HandleFunc("POST /auth/dismiss-setup-notice", auth.dismissSetupNotice)
 	mux.HandleFunc("GET /auth/mfa", auth.requireAuth(auth.mfaStatus, false))
 	mux.HandleFunc("POST /auth/mfa/totp/begin", auth.totpBegin)
 	mux.HandleFunc("POST /auth/mfa/totp/finish", auth.totpFinish)
@@ -294,7 +310,7 @@ func Run(cfg Config) error {
 	// WebSocket
 	mux.HandleFunc("GET /ws", auth.requireAuth(auth.requireMFASetUp(func(w http.ResponseWriter, r *http.Request) {
 		s, _ := sessionFrom(r)
-		ws.ServeWS(hub, w, r, s.ID, s.Username)
+		ws.ServeWS(hub, w, r, s.ID, s.Username, time.Unix(s.ExpiresAt, 0))
 	}), false))
 
 	// Chat download: one channel, access-checked, as stored (ciphertext).
@@ -321,16 +337,46 @@ func Run(cfg Config) error {
 		w.Write(content)
 	}), false))
 
-	// Chat upload
+	// Chat upload (HYT-08c: hard ceiling, per-user rate limit & storage quota).
+	const (
+		hardMaxUpload      = 250 << 20 // 250 MiB hard cap even if --max-upload 0
+		defaultUploadQuota = 500 << 20 // 500 MiB per user
+	)
 	mux.HandleFunc("POST /chat/upload", auth.requireAuth(auth.requireMFASetUp(func(w http.ResponseWriter, r *http.Request) {
 		s, _ := sessionFrom(r)
 		if r.Header.Get("X-CSRF-Token") == "" || !checkCSRF(r, s) {
 			http.Error(w, "invalid CSRF token", http.StatusForbidden)
 			return
 		}
+		if !auth.limiter.allow(fmt.Sprintf("upload:%d", s.ID), 20, 10) {
+			http.Error(w, "uploading too quickly — slow down", http.StatusTooManyRequests)
+			return
+		}
 
-		if cfg.MaxUpload > 0 {
-			r.Body = http.MaxBytesReader(w, r.Body, cfg.MaxUpload)
+		maxUp := cfg.MaxUpload
+		if maxUp <= 0 || maxUp > hardMaxUpload {
+			maxUp = hardMaxUpload
+		}
+		used, err := database.UserUploadBytes(s.ID)
+		if err != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		if used >= defaultUploadQuota {
+			http.Error(w, "upload storage quota exceeded", http.StatusRequestEntityTooLarge)
+			return
+		}
+		rem := defaultUploadQuota - used
+		if rem < maxUp {
+			maxUp = rem
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxUp)
+
+		var chanID int64
+		if cid, err := strconv.ParseInt(strings.TrimSpace(r.Header.Get("X-Channel-ID")), 10, 64); err == nil && cid > 0 {
+			if _, err := ch.Channel(cid, s.ID); err == nil {
+				chanID = cid
+			}
 		}
 
 		reader, err := r.MultipartReader()
@@ -362,23 +408,27 @@ func Run(cfg Config) error {
 			}
 			finalPath := filepath.Join(uploadDir, stored)
 
-			dst, err := os.Create(finalPath)
+			dst, err := os.OpenFile(finalPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 			if err != nil {
 				http.Error(w, err.Error(), http.StatusInternalServerError)
 				return
 			}
-			if _, err := io.Copy(dst, part); err != nil {
+			written, err := io.Copy(dst, part)
+			if err != nil {
 				dst.Close()
 				os.Remove(finalPath)
 				var maxErr *http.MaxBytesError
 				if errors.As(err, &maxErr) {
-					http.Error(w, fmt.Sprintf("upload exceeds size limit (%d bytes)", cfg.MaxUpload), http.StatusRequestEntityTooLarge)
+					http.Error(w, fmt.Sprintf("upload exceeds size or quota limit (%d bytes)", maxUp), http.StatusRequestEntityTooLarge)
 				} else {
 					http.Error(w, fmt.Sprintf("writing upload: %v", err), http.StatusInternalServerError)
 				}
 				return
 			}
 			dst.Close()
+			if err := database.RecordUpload(stored, s.ID, chanID, written); err != nil {
+				log.Printf("Recording upload metadata: %v", err)
+			}
 
 			w.Header().Set("Content-Type", "application/json")
 			json.NewEncoder(w).Encode(map[string]any{"url": "/uploads/" + url.PathEscape(stored)})
@@ -410,6 +460,7 @@ func Run(cfg Config) error {
 	// Index page
 	mux.HandleFunc("GET /{$}", auth.requireAuth(func(w http.ResponseWriter, r *http.Request) {
 		s, _ := sessionFrom(r)
+		noticeAt, noticeBy, _ := database.SetupNotice(s.ID)
 		data := PageData{
 			CSRFToken:         s.CSRFToken,
 			Username:          s.Username,
@@ -420,6 +471,8 @@ func Run(cfg Config) error {
 			AppVersion:        cfg.Version,
 			MaxUpload:         cfg.MaxUpload,
 			MFARequired:       auth.mfaMissing(s.ID),
+			SetupNoticeAt:     noticeAt,
+			SetupNoticeBy:     noticeBy,
 		}
 
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -430,9 +483,10 @@ func Run(cfg Config) error {
 	}, true))
 
 	addr := fmt.Sprintf("%s:%d", cfg.Bind, cfg.Port)
+	hsts := cfg.TLS || cfg.Tunnel || (cfg.Domain != "" && cfg.Domain != "localhost")
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           securityHeaders(mux),
+		Handler:           securityHeaders(hsts, mux),
 		ReadHeaderTimeout: 10 * time.Second,
 		// Browsers reject a self-signed certificate until the user trusts
 		// it, and each rejected handshake would otherwise be logged.

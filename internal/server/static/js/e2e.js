@@ -317,52 +317,71 @@ function msgAAD(channel, epoch, parent, senderKey) {
   return "hytte/msg/v1|" + channel + "|" + epoch + "|" + (parent || 0) + "|" + senderKey;
 }
 
+// msgAADv2 binds a client-generated message UUID and monotonic edit counter
+// so a malicious server cannot replay, duplicate, or roll back edits (HYT-19).
+function msgAADv2(channel, epoch, parent, senderKey, uuid, seq) {
+  return "hytte/msg/v2|" + channel + "|" + epoch + "|" + (parent || 0) + "|" + senderKey + "|" + uuid + "|" + (seq || 0);
+}
+
+function newUUID() {
+  if (root.crypto && typeof root.crypto.randomUUID === "function") return root.crypto.randomUUID();
+  var b = random(16);
+  var hex = "";
+  for (var i = 0; i < b.length; i++) hex += (b[i] < 16 ? "0" : "") + b[i].toString(16);
+  return hex;
+}
+
 function signed(aad, iv, ct) { return concat(te.encode(aad), new Uint8Array([0]), iv, ct); }
 
 // encryptMessage(o) -> "E2:..." with o = { key (channelKey), signKey, channel,
-// epoch, parent, senderKey, payload (object) }
+// epoch, parent, senderKey, payload (object), uuid? (edit), seq? (edit) }
 function encryptMessage(o) {
-  var aad = msgAAD(o.channel, o.epoch, o.parent, o.senderKey);
+  var uuid = o.uuid || newUUID();
+  var seq = o.seq || 0;
+  var aad = msgAADv2(o.channel, o.epoch, o.parent, o.senderKey, uuid, seq);
   var iv = random(12);
   return subtle.encrypt({ name: "AES-GCM", iv: iv, additionalData: te.encode(aad) }, o.key.aes,
     te.encode(JSON.stringify(o.payload))).then(function (ctBuf) {
     var ct = new Uint8Array(ctBuf);
     return subtle.sign({ name: "Ed25519" }, o.signKey, signed(aad, iv, ct)).then(function (sig) {
-      var env = { v: 2, e: o.epoch, k: o.senderKey, iv: b64(iv), ct: b64(ct), sig: b64(sig) };
+      var env = { v: 3, e: o.epoch, k: o.senderKey, u: uuid, q: seq, iv: b64(iv), ct: b64(ct), sig: b64(sig) };
       return PREFIX + b64(te.encode(JSON.stringify(env)));
     });
   });
 }
 
-// parseEnvelope(content) -> { e, k, iv, ct, sig } or null
+// parseEnvelope(content) -> { v, e, k, u?, q?, iv, ct, sig } or null
 function parseEnvelope(content) {
   if (typeof content !== "string" || content.indexOf(PREFIX) !== 0) return null;
   try {
     var env = JSON.parse(td.decode(unb64(content.slice(PREFIX.length))));
-    if (env.v !== 2 || !(env.e >= 1) || !(env.k >= 1) || !env.iv || !env.ct || !env.sig) return null;
+    if ((env.v !== 2 && env.v !== 3) || !(env.e >= 1) || !(env.k >= 1) || !env.iv || !env.ct || !env.sig) return null;
+    if (env.v === 3 && (typeof env.u !== "string" || !env.u || env.u.length > 64 || !Number.isInteger(env.q) || env.q < 0)) return null;
     return env;
   } catch (_) {
     return null;
   }
 }
 
-// decryptMessage(o) -> { payload, verified } with o = { content, key
+// decryptMessage(o) -> { payload, verified, uuid, seq } with o = { content, key
 // (channelKey of the envelope's epoch), channel, parent, signPub (base64
 // Ed25519 public key of the envelope's sender key, or null if unknown) }.
-// Rejects if the ciphertext doesn't open; verified is false for a missing
-// or bad signature.
+// Supports both v2 (historical) and v3 (UUID + editSeq bound, HYT-19).
 function decryptMessage(o) {
   var env = parseEnvelope(o.content);
   if (!env) return Promise.reject(new Error("not an encrypted message"));
-  var aad = msgAAD(o.channel, env.e, o.parent, env.k);
+  var aad = env.v === 3
+    ? msgAADv2(o.channel, env.e, o.parent, env.k, env.u, env.q)
+    : msgAAD(o.channel, env.e, o.parent, env.k);
   var iv = unb64(env.iv), ct = unb64(env.ct);
   return subtle.decrypt({ name: "AES-GCM", iv: iv, additionalData: te.encode(aad) }, o.key.aes, ct).then(function (pt) {
     var payload = JSON.parse(td.decode(pt));
-    if (!o.signPub) return { payload: payload, verified: false };
+    var meta = { uuid: env.u || "", seq: env.q || 0 };
+    if (!o.signPub) return { payload: payload, verified: false, uuid: meta.uuid, seq: meta.seq };
     return subtle.importKey("raw", unb64(o.signPub), { name: "Ed25519" }, false, ["verify"]).then(function (pub) {
       return subtle.verify({ name: "Ed25519" }, pub, unb64(env.sig), signed(aad, iv, ct));
-    }).then(function (ok) { return { payload: payload, verified: ok }; }, function () {
-      return { payload: payload, verified: false };
+    }).then(function (ok) { return { payload: payload, verified: ok, uuid: meta.uuid, seq: meta.seq }; }, function () {
+      return { payload: payload, verified: false, uuid: meta.uuid, seq: meta.seq };
     });
   });
 }
@@ -427,6 +446,13 @@ function safetyNumber(a, b) {
   });
 }
 
+// signSetupPoP proves possession of the existing Ed25519 identity key during
+// recovery-key account setup (HYT-07).
+function signSetupPoP(signPriv, token) {
+  return subtle.sign("Ed25519", signPriv, te.encode("hytte/setup-pop/v1|" + token))
+    .then(function (sig) { return b64(new Uint8Array(sig)); });
+}
+
 var api = {
   supported: !!(subtle && root.crypto.getRandomValues),
   DEFAULT_KDF: DEFAULT_KDF,
@@ -440,6 +466,7 @@ var api = {
   importIdentity: importIdentity,
   publicOf: publicOf,
   accountFor: accountFor,
+  signSetupPoP: signSetupPoP,
   newRecoveryKey: newRecoveryKey,
   parseRecoveryKey: parseRecoveryKey,
   recoveryWrapKey: recoveryWrapKey,

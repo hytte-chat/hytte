@@ -10,6 +10,8 @@
     <meta name="chat-username" content="{{.Username}}">
     <meta name="giphy-enabled" content="{{if .Giphy}}true{{end}}">
     <meta name="mfa-required" content="{{if .MFARequired}}true{{end}}">
+    <meta name="setup-notice-at" content="{{if .SetupNoticeAt}}{{.SetupNoticeAt}}{{end}}">
+    <meta name="setup-notice-by" content="{{.SetupNoticeBy}}">
     <meta name="theme-color" content="#2e3440">
     <link rel="stylesheet" href="/static/css/style.css?v={{.V}}">
     <link rel="icon" href="/static/images/favicon.svg?v={{.V}}" type="image/svg+xml">
@@ -65,6 +67,7 @@
     </header>
 
     <div class="offline-banner" id="offline-banner" role="status" hidden></div>
+    <div class="security-banner" id="setup-notice-banner" role="alert" hidden></div>
 
     <div class="app" id="app">
         <aside class="sidebar" id="sidebar" aria-label="Conversations">
@@ -101,6 +104,7 @@
                     </div>
                 </div>
             </div>
+            <div class="security-banner" id="key-approval-banner" role="status" hidden></div>
             <div class="conv-body" id="conv-body">
                 <div class="panes" id="panes"></div>
                 <div class="conv-pills">

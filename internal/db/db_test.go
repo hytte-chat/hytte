@@ -2,6 +2,8 @@ package db
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
 	"database/sql"
 	"encoding/base64"
 	"errors"
@@ -145,7 +147,13 @@ func TestSetupLinks(t *testing.T) {
 	if _, err := d.SetupInfo("bogus"); !errors.Is(err, ErrBadSetupToken) {
 		t.Errorf("bogus token: %v", err)
 	}
+	// Create a user with a real Ed25519 signing key so we can test SetupPoP (HYT-07).
+	pubSign, privSign, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
 	acc := account(100)
+	acc.PubSign = base64.StdEncoding.EncodeToString(pubSign)
 	if _, err := d.CompleteSetup(token, acc); err != nil {
 		t.Fatal(err)
 	}
@@ -156,22 +164,28 @@ func TestSetupLinks(t *testing.T) {
 	d.SetRecovery(u.ID, "rec")
 	sess, _ := d.CreateSession(u.ID)
 
-	// Reset restoring the same identity (recovery key): keys and sessions stay.
+	// HYT-07: reusing the same public keys without Ed25519 proof of possession is rejected.
 	token, _ = d.NewSetupToken(u.ID)
 	if info, _ := d.SetupInfo(token); !info.HasKeys || info.Recovery != "rec" {
 		t.Errorf("reset info = %+v", info)
 	}
 	same := acc
 	same.Auth = account(110).Auth
+	if _, err := d.CompleteSetup(token, same); !errors.Is(err, ErrBadAccount) {
+		t.Fatalf("same-key setup without PoP = %v, want ErrBadAccount", err)
+	}
+	// With valid Ed25519 PoP: identity stays, but existing sessions are always revoked (HYT-07).
+	same.SetupPoP = base64.StdEncoding.EncodeToString(ed25519.Sign(privSign, []byte("hytte/setup-pop/v1|"+token)))
 	if _, err := d.CompleteSetup(token, same); err != nil {
 		t.Fatal(err)
 	}
 	if k, _ := d.Keys(u.ID); k.KeyID != first.KeyID || !k.HasRecovery {
 		t.Errorf("restored keys = %+v", k)
 	}
-	if _, err := d.ValidateSession(sess); err != nil {
-		t.Errorf("session lost on restore: %v", err)
+	if _, err := d.ValidateSession(sess); !errors.Is(err, ErrNotFound) {
+		t.Errorf("session survived recovery setup: %v", err)
 	}
+	sess2, _ := d.CreateSession(u.ID)
 
 	// Reset with new keys: a new identity, recovery and sessions gone.
 	token, _ = d.NewSetupToken(u.ID)
@@ -182,7 +196,7 @@ func TestSetupLinks(t *testing.T) {
 	if k.KeyID == first.KeyID || k.HasRecovery {
 		t.Errorf("new identity = %+v", k)
 	}
-	if _, err := d.ValidateSession(sess); !errors.Is(err, ErrNotFound) {
+	if _, err := d.ValidateSession(sess2); !errors.Is(err, ErrNotFound) {
 		t.Errorf("session survived a new identity: %v", err)
 	}
 	info, _ := d.User(u.ID)
@@ -225,47 +239,68 @@ func TestChannelKeys(t *testing.T) {
 		t.Errorf("rotation by non-member: %v", err)
 	}
 
-	// Alice makes epoch 1 for herself only: bob gets a key request.
-	if e, err := d.Rotate(ch, ka, 0, []WrappedKey{{Recipient: ka, Wrapped: wrapped(1)}}); err != nil || e != 1 {
-		t.Fatalf("rotate = %d, %v", e, err)
-	}
-	// A racing rotation from the same epoch loses.
-	if _, err := d.Rotate(ch, kb, 0, []WrappedKey{{Recipient: kb, Wrapped: wrapped(2)}}); !errors.Is(err, ErrStaleEpoch) {
-		t.Errorf("stale rotation: %v", err)
-	}
-	if r, _ := d.KeyRequestsFor(a.ID); len(r) != 1 || r[0].Key != kb || r[0].Channel != ch.ID {
-		t.Errorf("alice sees requests %v", r)
-	}
-	if r, _ := d.KeyRequestsFor(b.ID); len(r) != 0 {
-		t.Errorf("bob sees his own request: %v", r)
-	}
-	if r, _ := d.KeyRequestsFor(c.ID); len(r) != 0 {
-		t.Errorf("carol sees a private channel's requests: %v", r)
+	// HYT-05a: partial rotation (missing bob) is rejected.
+	if _, err := d.Rotate(ch, ka, 0, []WrappedKey{{Recipient: ka, Wrapped: wrapped(1)}}); !errors.Is(err, ErrBadKeys) {
+		t.Fatalf("partial rotation = %v, want ErrBadKeys", err)
 	}
 
-	// Alice shares the key with bob; sharing again adds nothing.
-	ch, _ = d.GetChannel(ch.ID)
-	added, err := d.ShareKeys(ch, ka, []WrappedKey{{Epoch: 1, Recipient: kb, Wrapped: wrapped(3)}})
-	if err != nil || len(added) != 1 || added[0].Sender != ka {
-		t.Fatalf("share = %v, %v", added, err)
+	// Alice makes epoch 1 for all members (alice + bob).
+	if e, err := d.Rotate(ch, ka, 0, []WrappedKey{
+		{Recipient: ka, Wrapped: wrapped(1)},
+		{Recipient: kb, Wrapped: wrapped(2)},
+	}); err != nil || e != 1 {
+		t.Fatalf("rotate = %d, %v", e, err)
 	}
-	if added, _ := d.ShareKeys(ch, ka, []WrappedKey{{Epoch: 1, Recipient: kb, Wrapped: wrapped(4)}}); len(added) != 0 {
+	// A racing rotation from the same epoch loses with ErrStaleEpoch.
+	ch, _ = d.GetChannel(ch.ID)
+	if _, err := d.Rotate(ch, kb, 0, []WrappedKey{{Recipient: ka, Wrapped: wrapped(2)}, {Recipient: kb, Wrapped: wrapped(2)}}); !errors.Is(err, ErrStaleEpoch) {
+		t.Errorf("stale rotation: %v", err)
+	}
+	// HYT-05a: unsolicited rotation when rotate_pending=0 and no key requests is rejected.
+	if _, err := d.Rotate(ch, kb, 1, []WrappedKey{{Recipient: ka, Wrapped: wrapped(2)}, {Recipient: kb, Wrapped: wrapped(2)}}); !errors.Is(err, ErrBadKeys) {
+		t.Errorf("unsolicited rotation: %v, want ErrBadKeys", err)
+	}
+
+	// Invite carol -> carol lacks epoch 1 and gets a key request.
+	if err := d.AddMembers(ch.ID, []int64{c.ID}); err != nil {
+		t.Fatal(err)
+	}
+	ch, _ = d.GetChannel(ch.ID)
+	if r, _ := d.KeyRequestsFor(a.ID); len(r) != 1 || r[0].Key != kc || r[0].Channel != ch.ID {
+		t.Errorf("alice sees requests %v", r)
+	}
+	if r, _ := d.KeyRequestsFor(c.ID); len(r) != 0 {
+		t.Errorf("carol sees her own request: %v", r)
+	}
+
+	// HYT-05b: bob poisons carol's key share; carol rejects it, bob is blocked, alice replaces it.
+	if added, err := d.ShareKeys(ch, kb, []WrappedKey{{Epoch: 1, Recipient: kc, Wrapped: wrapped(9)}}); err != nil || len(added) != 1 {
+		t.Fatalf("poison share = %v, %v", added, err)
+	}
+	if ok, err := d.RejectKeyShare(ch, kc, 1, kb); err != nil || !ok {
+		t.Fatalf("RejectKeyShare = %v, %v", ok, err)
+	}
+	if added, err := d.ShareKeys(ch, kb, []WrappedKey{{Epoch: 1, Recipient: kc, Wrapped: wrapped(9)}}); err != nil || len(added) != 0 {
+		t.Fatalf("rejected sender re-shared = %v, %v", added, err)
+	}
+	added, err := d.ShareKeys(ch, ka, []WrappedKey{{Epoch: 1, Recipient: kc, Wrapped: wrapped(3)}})
+	if err != nil || len(added) != 1 || added[0].Sender != ka {
+		t.Fatalf("honest share after reject = %v, %v", added, err)
+	}
+	if added, _ := d.ShareKeys(ch, ka, []WrappedKey{{Epoch: 1, Recipient: kc, Wrapped: wrapped(4)}}); len(added) != 0 {
 		t.Errorf("duplicate share added %v", added)
 	}
-	if _, err := d.ShareKeys(ch, ka, []WrappedKey{{Epoch: 2, Recipient: kb, Wrapped: wrapped(4)}}); !errors.Is(err, ErrBadKeys) {
+	if _, err := d.ShareKeys(ch, ka, []WrappedKey{{Epoch: 2, Recipient: kc, Wrapped: wrapped(4)}}); !errors.Is(err, ErrBadKeys) {
 		t.Errorf("share of a future epoch: %v", err)
 	}
 	if r, _ := d.KeyRequestsFor(a.ID); len(r) != 0 {
 		t.Errorf("request survived sharing: %v", r)
 	}
-	if k, _ := d.KeysFor(b.ID, ch.ID); len(k) != 1 || k[0].Wrapped != wrapped(3) {
+	if k, _ := d.KeysFor(b.ID, ch.ID); len(k) != 1 || k[0].Wrapped != wrapped(2) {
 		t.Errorf("bob's keys = %v", k)
 	}
-
-	// Inviting carol requests keys for her.
-	d.AddMembers(ch.ID, []int64{c.ID})
-	if r, _ := d.KeyRequestsFor(b.ID); len(r) != 1 || r[0].Key != kc {
-		t.Errorf("after invite: %v", r)
+	if k, _ := d.KeysFor(c.ID, ch.ID); len(k) != 1 || k[0].Wrapped != wrapped(3) {
+		t.Errorf("carol's keys = %v", k)
 	}
 
 	// Leaving marks the channel for rotation; the next key excludes bob.

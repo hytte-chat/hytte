@@ -218,6 +218,30 @@ func (d *DB) PushTargets(ch Channel, authorID int64) ([]PushTarget, error) {
 	return out, rows.Err()
 }
 
+// UserPushTargets lists all live push subscriptions for a single user,
+// ignoring chat notification level (used for security alerts such as HYT-01c).
+func (d *DB) UserPushTargets(userID int64) ([]PushTarget, error) {
+	rows, err := d.sql.Query(`
+		SELECT p.id, p.user_id, p.endpoint, p.p256dh, p.auth
+		FROM push_subscriptions p
+		JOIN sessions s ON s.token_hash = p.session_hash AND s.expires_at > ?
+		WHERE p.user_id = ?
+		ORDER BY p.id`, time.Now().Unix(), userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []PushTarget
+	for rows.Next() {
+		var t PushTarget
+		if err := rows.Scan(&t.ID, &t.UserID, &t.Endpoint, &t.P256dh, &t.Auth); err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
 // IsRead reports whether userID has read message id (a reply of parent, or
 // a root when parent is 0).
 func (d *DB) IsRead(userID, channelID int64, id, parent int) (bool, error) {

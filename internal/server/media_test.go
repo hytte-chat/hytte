@@ -64,7 +64,7 @@ func TestMediaRoutesAndSecurityHeaders(t *testing.T) {
 	auth := &authHandlers{db: database}
 	mediaRoutes(mux, auth, svc)
 	mux.HandleFunc("GET /ping", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(200) })
-	h := securityHeaders(mux)
+	h := securityHeaders(false, mux)
 
 	// Security headers on every response.
 	w := httptest.NewRecorder()

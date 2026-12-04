@@ -69,6 +69,21 @@ func (n *notifier) posted(authorID int64, m chat.Message, ch chat.Channel) {
 	go n.dispatch(authorID, m, ch)
 }
 
+// securityAlert sends an immediate Web Push alert to all active subscriptions
+// of userID (e.g. when an admin issues a setup link, HYT-01c).
+func (n *notifier) securityAlert(userID int64, text string) {
+	if n == nil {
+		return
+	}
+	go func() {
+		subs, err := n.db.UserPushTargets(userID)
+		if err != nil || len(subs) == 0 {
+			return
+		}
+		n.sendAll(subs, map[string]any{"type": "security", "text": text})
+	}()
+}
+
 func (n *notifier) dispatch(authorID int64, m chat.Message, ch chat.Channel) {
 	targets, err := n.db.PushTargets(ch, authorID)
 	if err != nil {
@@ -122,7 +137,7 @@ func (n *notifier) stop() {
 	n.timers = map[*time.Timer]bool{}
 }
 
-func (n *notifier) sendAll(subs []db.PushTarget, wake push.WakeUp) {
+func (n *notifier) sendAll(subs []db.PushTarget, payload any) {
 	for _, t := range subs {
 		n.slots <- struct{}{}
 		var sub push.Subscription
@@ -130,7 +145,7 @@ func (n *notifier) sendAll(subs []db.PushTarget, wake push.WakeUp) {
 		sub.Keys.P256dh = t.P256dh
 		sub.Keys.Auth = t.Auth
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		err := n.send(ctx, sub, wake)
+		err := n.send(ctx, sub, payload)
 		cancel()
 		<-n.slots
 		switch {

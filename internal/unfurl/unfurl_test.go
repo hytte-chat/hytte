@@ -300,8 +300,13 @@ func TestUnfurl(t *testing.T) {
 	if err != nil || p.Kind != "card" || p.Title != "An article" || p.URL != srv.URL+"/redirect" {
 		t.Fatalf("card = %+v, %v", p, err)
 	}
-	if want := s.ProxyURL(srv.URL + "/img.png"); p.Image != want {
-		t.Errorf("image = %q, want signed %q", p.Image, want)
+	// HYT-10: unfurl image URL is short-lived and bound to requesting user (uid=1).
+	pu, err := url.Parse(p.Image)
+	if err != nil || pu.Path != ProxyPath || !s.verifyProxy(pu.Query(), 1) {
+		t.Errorf("image = %q, want valid user-bound v2 proxy URL for uid 1", p.Image)
+	}
+	if s.verifyProxy(pu.Query(), 2) {
+		t.Errorf("user-bound v2 proxy URL must not validate for another user")
 	}
 	if _, err := s.Unfurl(ctx, 1, srv.URL+"/redirect"); err != nil || *hits != 1 {
 		t.Errorf("cached unfurl: hits=%d %v", *hits, err)

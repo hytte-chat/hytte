@@ -1,6 +1,7 @@
 package db
 
 import (
+	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -65,12 +66,13 @@ func (k KDF) valid() bool {
 // password itself. Bundle is the user's private keys wrapped by a key
 // derived from the same password, opaque to the server.
 type Account struct {
-	Salt    string `json:"salt"`
-	KDF     KDF    `json:"kdf"`
-	Auth    string `json:"auth"`
-	Bundle  string `json:"bundle"`
-	PubDH   string `json:"pubDH"`
-	PubSign string `json:"pubSign"`
+	Salt     string `json:"salt"`
+	KDF      KDF    `json:"kdf"`
+	Auth     string `json:"auth"`
+	Bundle   string `json:"bundle"`
+	PubDH    string `json:"pubDH"`
+	PubSign  string `json:"pubSign"`
+	SetupPoP string `json:"setupPop,omitempty"` // Ed25519 signature over "hytte/setup-pop/v1|<token>" when reusing keys (HYT-07)
 }
 
 func decodeLen(b64 string, n int) bool {
@@ -189,8 +191,8 @@ func insertUser(tx *sql.Tx, username string) (User, error) {
 	if err != nil {
 		return User{}, err
 	}
-	// The server's first account is its admin (D10.1).
-	if _, err := tx.Exec(`UPDATE users SET is_admin = 1 WHERE id = ? AND NOT EXISTS (SELECT 1 FROM users WHERE is_admin = 1)`, id); err != nil {
+	// The server's first account is its admin and owner (D10.1, HYT-14).
+	if _, err := tx.Exec(`UPDATE users SET is_admin = 1, is_owner = 1 WHERE id = ? AND NOT EXISTS (SELECT 1 FROM users WHERE is_admin = 1)`, id); err != nil {
 		return User{}, err
 	}
 	// A new user starts with every public channel read, not with "99+".
@@ -399,18 +401,25 @@ func (d *DB) SetRecovery(userID int64, bundle string) error {
 	return err
 }
 
-// NewSetupToken creates a one-time setup link token for userID.
+// NewSetupToken creates a one-time setup link token for userID, replacing any
+// earlier unused setup tokens for that user (HYT-16).
 func (d *DB) NewSetupToken(userID int64) (string, error) {
 	token, err := randomHex(32)
 	if err != nil {
 		return "", err
 	}
-	if _, err := d.sql.Exec(`DELETE FROM setup_tokens WHERE expires_at < ?`, time.Now().Unix()); err != nil {
+	if _, err := d.sql.Exec(`DELETE FROM setup_tokens WHERE expires_at < ? OR user_id = ?`, time.Now().Unix(), userID); err != nil {
 		return "", err
 	}
 	_, err = d.sql.Exec(`INSERT INTO setup_tokens (token_hash, user_id, expires_at) VALUES (?, ?, ?)`,
 		hashToken(token), userID, time.Now().Add(SetupTTL).Unix())
 	return token, err
+}
+
+// DeleteSetupTokens revokes all pending setup tokens for userID (HYT-16).
+func (d *DB) DeleteSetupTokens(userID int64) error {
+	_, err := d.sql.Exec(`DELETE FROM setup_tokens WHERE user_id = ?`, userID)
+	return err
 }
 
 // SetupInfo is what the setup page shows before the password is chosen.
@@ -460,6 +469,17 @@ func (d *DB) CompleteSetup(token string, a Account) (User, error) {
 		return User{}, err
 	}
 	same := d.checkSameKeys(uid, a) == nil
+	if same {
+		// HYT-07: require Ed25519 proof of possession before keeping the
+		// existing identity (otherwise anyone holding a setup link could
+		// copy the public keys and silently overwrite the victim's bundle).
+		pub, err1 := base64.StdEncoding.DecodeString(a.PubSign)
+		sig, err2 := base64.StdEncoding.DecodeString(a.SetupPoP)
+		if err1 != nil || err2 != nil || len(pub) != ed25519.PublicKeySize || len(sig) != ed25519.SignatureSize ||
+			!ed25519.Verify(ed25519.PublicKey(pub), []byte("hytte/setup-pop/v1|"+token), sig) {
+			return User{}, ErrBadAccount
+		}
+	}
 	hash, err := hashAuth(a.Auth)
 	if err != nil {
 		return User{}, err
@@ -475,12 +495,12 @@ func (d *DB) CompleteSetup(token string, a Account) (User, error) {
 	if _, err := tx.Exec(`DELETE FROM setup_tokens WHERE user_id = ?`, uid); err != nil {
 		return User{}, err
 	}
+	// HYT-07: always revoke all existing sessions on account setup/recovery.
+	if _, err := tx.Exec(`DELETE FROM sessions WHERE user_id = ?`, uid); err != nil {
+		return User{}, err
+	}
 	if !same {
-		// A new identity can't use the old one's sessions' cached keys or
-		// passkey PRF-wrapped bundles.
-		if _, err := tx.Exec(`DELETE FROM sessions WHERE user_id = ?`, uid); err != nil {
-			return User{}, err
-		}
+		// A new identity can't use the old one's passkey PRF-wrapped bundles.
 		if _, err := tx.Exec(`UPDATE webauthn_credentials SET prf_bundle = '' WHERE user_id = ?`, uid); err != nil {
 			return User{}, err
 		}
@@ -493,6 +513,29 @@ func (d *DB) CompleteSetup(token string, a Account) (User, error) {
 		return User{}, err
 	}
 	return u, d.SyncAllKeyRequests()
+}
+
+// RecordSetupNotice marks that an admin generated a setup link for userID,
+// so the user is alerted on active sessions and at next login (HYT-01c).
+func (d *DB) RecordSetupNotice(userID int64, actor string) (int64, error) {
+	now := time.Now().Unix()
+	_, err := d.sql.Exec(`UPDATE users SET setup_notice_at = ?, setup_notice_by = ? WHERE id = ?`, now, actor, userID)
+	return now, err
+}
+
+// SetupNotice returns the pending setup-link security notice for userID, if any.
+func (d *DB) SetupNotice(userID int64) (ts int64, actor string, err error) {
+	err = d.sql.QueryRow(`SELECT setup_notice_at, setup_notice_by FROM users WHERE id = ?`, userID).Scan(&ts, &actor)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, "", nil
+	}
+	return ts, actor, err
+}
+
+// ClearSetupNotice dismisses the pending setup-link security notice for userID.
+func (d *DB) ClearSetupNotice(userID int64) error {
+	_, err := d.sql.Exec(`UPDATE users SET setup_notice_at = 0, setup_notice_by = '' WHERE id = ?`, userID)
+	return err
 }
 
 // UserByName returns the user with that name (case-insensitive).
@@ -563,16 +606,20 @@ func (d *DB) CurrentKeyID(userID int64) (int64, error) {
 	return kid.Int64, err
 }
 
-// UserIDs resolves usernames (case-insensitive) to IDs. Any unknown name
-// makes it fail with ErrNotFound.
+// UserIDs resolves active usernames (case-insensitive) to IDs. Disabled,
+// deleted, or unknown names fail with ErrNotFound (HYT-17).
 func (d *DB) UserIDs(names []string) ([]int64, error) {
 	out := make([]int64, 0, len(names))
 	for _, n := range names {
-		u, err := d.UserByName(n)
+		var id int64
+		err := d.sql.QueryRow(`SELECT id FROM users WHERE LOWER(username) = LOWER(?) AND disabled = 0 AND deleted = 0`, n).Scan(&id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, u.ID)
+		out = append(out, id)
 	}
 	return out, nil
 }

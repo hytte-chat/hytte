@@ -285,6 +285,34 @@ var migrations = []string{
 		resolved_by  TEXT    NOT NULL DEFAULT '',
 		resolution   TEXT    NOT NULL DEFAULT ''
 	 );`,
+	// 10: security notice when an admin issues a setup link (HYT-01c).
+	`ALTER TABLE users ADD COLUMN setup_notice_at INTEGER NOT NULL DEFAULT 0;
+	 ALTER TABLE users ADD COLUMN setup_notice_by TEXT    NOT NULL DEFAULT '';`,
+	// 11: persistent MFA failure lockout (HYT-04) and rejected key shares (HYT-05b).
+	`ALTER TABLE users ADD COLUMN mfa_failures     INTEGER NOT NULL DEFAULT 0;
+	 ALTER TABLE users ADD COLUMN mfa_locked_until INTEGER NOT NULL DEFAULT 0;
+	 CREATE TABLE rejected_key_shares (
+		channel_id       INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+		epoch            INTEGER NOT NULL,
+		recipient_key_id INTEGER NOT NULL,
+		sender_key_id    INTEGER NOT NULL,
+		PRIMARY KEY (channel_id, epoch, recipient_key_id, sender_key_id)
+	 );`,
+	// 12: upload tracking for per-user storage quotas and channel-delete cleanup (HYT-08c).
+	`CREATE TABLE uploads (
+		name       TEXT    PRIMARY KEY,
+		user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		channel_id INTEGER REFERENCES channels(id) ON DELETE SET NULL,
+		size       INTEGER NOT NULL,
+		created_at INTEGER NOT NULL
+	 );
+	 CREATE INDEX uploads_user    ON uploads(user_id);
+	 CREATE INDEX uploads_channel ON uploads(channel_id);`,
+	// 13: owner role (HYT-14) and report encrypted envelope snapshot (HYT-15).
+	`ALTER TABLE users ADD COLUMN is_owner INTEGER NOT NULL DEFAULT 0;
+	 UPDATE users SET is_owner = 1 WHERE id = (SELECT MIN(id) FROM users WHERE is_admin = 1 AND deleted = 0);
+	 ALTER TABLE reports ADD COLUMN envelope  TEXT    NOT NULL DEFAULT '';
+	 ALTER TABLE reports ADD COLUMN parent_id INTEGER NOT NULL DEFAULT 0;`,
 }
 
 // LegacySuffix is appended to a pre-E2E-v2 database (and its uploads
@@ -324,12 +352,17 @@ func OpenReport(path string) (d *DB, replaced bool, err error) {
 	}
 	// The DB holds password hashes, wrapped keys and session hashes.
 	_ = os.Chmod(path, 0o600)
+	_ = os.Chmod(path+"-wal", 0o600)
+	_ = os.Chmod(path+"-shm", 0o600)
 
 	d = &DB{sql: sqlDB}
 	if err := d.migrate(); err != nil {
 		sqlDB.Close()
 		return nil, false, err
 	}
+	// Tighten WAL/SHM created during migration as well.
+	_ = os.Chmod(path+"-wal", 0o600)
+	_ = os.Chmod(path+"-shm", 0o600)
 	return d, replaced, nil
 }
 

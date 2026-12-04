@@ -46,6 +46,8 @@ func newMFAEnv(t *testing.T) *mfaEnv {
 	a := &authHandlers{db: database, mfa: newMFAStore()}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /auth/login", a.login)
+	mux.HandleFunc("POST /auth/setup", a.setup)
+	mux.HandleFunc("POST /auth/dismiss-setup-notice", a.dismissSetupNotice)
 	mux.HandleFunc("POST /auth/login/totp", a.loginTOTP)
 	mux.HandleFunc("POST /auth/login/webauthn/begin", a.loginWebAuthnBegin)
 	mux.HandleFunc("POST /auth/mfa/totp/begin", a.totpBegin)
@@ -176,15 +178,24 @@ func TestMFATicketAttempts(t *testing.T) {
 	e.db.SetTOTP(e.user.ID, secret, 0)
 	_, out := e.do("POST", "/auth/login", map[string]string{"username": "alice", "auth": e.acc.Auth}, "")
 	ticket := out["mfaToken"].(string)
-	for i := 0; i < maxMFAAttempts; i++ {
+	for i := 0; i < maxMFAAttempts-1; i++ {
 		if w, _ := e.do("POST", "/auth/login/totp", map[string]string{"mfaToken": ticket, "code": "000000"}, ""); w.Code != 401 {
 			t.Fatalf("attempt %d = %d", i, w.Code)
 		}
+	}
+	// 5th failure triggers persistent per-user MFA lockout (HYT-04).
+	if w, _ := e.do("POST", "/auth/login/totp", map[string]string{"mfaToken": ticket, "code": "000000"}, ""); w.Code != http.StatusTooManyRequests {
+		t.Fatalf("5th failure = %d, want 429", w.Code)
 	}
 	code, _ := db.TOTPCode(secret, time.Now())
 	w, out := e.do("POST", "/auth/login/totp", map[string]string{"mfaToken": ticket, "code": code}, "")
 	if w.Code != 401 || !strings.Contains(out["error"].(string), "expired") {
 		t.Fatalf("after too many attempts = %d %v", w.Code, out)
+	}
+	// Minting a fresh ticket via /auth/login still hits persistent MFA lockout (HYT-04).
+	_, out2 := e.do("POST", "/auth/login", map[string]string{"username": "alice", "auth": e.acc.Auth}, "")
+	if w, _ := e.do("POST", "/auth/login/totp", map[string]string{"mfaToken": out2["mfaToken"].(string), "code": code}, ""); w.Code != http.StatusTooManyRequests {
+		t.Fatalf("fresh ticket while locked out = %d, want 429", w.Code)
 	}
 	if w, _ := e.do("POST", "/auth/login/totp", map[string]string{"mfaToken": "bogus", "code": code}, ""); w.Code != 401 {
 		t.Fatalf("bogus ticket = %d", w.Code)
@@ -216,8 +227,8 @@ func TestPasskeysOnlyOnStableOrigins(t *testing.T) {
 	if !a.passkeysAvailable(req("Chat.Example.com:443")) || a.passkeysAvailable(req("localhost:8000")) || a.passkeysAvailable(req("evil.example.com")) {
 		t.Error("with --domain only that host has passkeys")
 	}
-	if a.cookieDomain(req("chat.example.com")) != "chat.example.com" || a.cookieDomain(req("10.0.0.5:8000")) != "" {
-		t.Error("cookie domain only on the configured host")
+	if a.cookieDomain(req("chat.example.com")) != "" || a.cookieDomain(req("10.0.0.5:8000")) != "" {
+		t.Error("session cookies must be host-only (no Domain attribute, HYT-18)")
 	}
 	wa, err := a.webAuthnFor(req("chat.example.com"))
 	if err != nil || wa.Config.RPID != "chat.example.com" {
@@ -229,5 +240,74 @@ func TestQRSVG(t *testing.T) {
 	svg, err := qrSVG("otpauth://totp/hytte:alice?secret=" + strings.Repeat("A", 32))
 	if err != nil || !strings.HasPrefix(svg, "<svg") || !strings.HasSuffix(svg, "</svg>") || strings.Contains(svg, "<script") {
 		t.Fatalf("qrSVG = %.80s %v", svg, err)
+	}
+}
+
+// HYT-01a: Completing a setup link for an MFA-enrolled user must not bypass MFA.
+func TestSetupLinkRequiresMFA(t *testing.T) {
+	e := newMFAEnv(t)
+	tok, _ := e.db.CreateSession(e.user.ID)
+	w, out := e.do("POST", "/auth/mfa/totp/begin", map[string]string{"auth": e.acc.Auth}, tok)
+	if w.Code != 200 {
+		t.Fatalf("totp begin = %d %v", w.Code, out)
+	}
+	secret := out["secret"].(string)
+	code, _ := db.TOTPCode(secret, time.Now())
+	w, out = e.do("POST", "/auth/mfa/totp/finish", map[string]string{"code": code}, tok)
+	if w.Code != 200 {
+		t.Fatalf("totp finish = %d %v", w.Code, out)
+	}
+	codes := out["recoveryCodes"].([]any)
+
+	setupTok, err := e.db.NewSetupToken(e.user.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acc := testAccount()
+	acc.PubDH = base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{9}, 32))
+	acc.PubSign = base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{8}, 32))
+
+	w, out = e.do("POST", "/auth/setup", map[string]any{
+		"token": setupTok, "salt": acc.Salt, "kdf": acc.KDF, "auth": acc.Auth,
+		"bundle": acc.Bundle, "pubDH": acc.PubDH, "pubSign": acc.PubSign,
+	}, "")
+	if w.Code != 200 || out["mfaRequired"] != true {
+		t.Fatalf("setup with MFA enrolled = %d %v, want 200 mfaRequired=true", w.Code, out)
+	}
+	if sessionSet(w) {
+		t.Fatal("setup with MFA enrolled must not issue a session cookie before MFA")
+	}
+	ticket, _ := out["mfaToken"].(string)
+	if ticket == "" {
+		t.Fatal("missing mfaToken in setup response")
+	}
+	w, out = e.do("POST", "/auth/login/totp", map[string]string{"mfaToken": ticket, "code": codes[0].(string)}, "")
+	if w.Code != 200 || !sessionSet(w) {
+		t.Fatalf("completing MFA after setup = %d %v (session=%v)", w.Code, out, sessionSet(w))
+	}
+}
+
+// HYT-01c: Setup notice is persisted and can be dismissed via POST /auth/dismiss-setup-notice.
+func TestSetupNoticeLifecycle(t *testing.T) {
+	e := newMFAEnv(t)
+	ts, err := e.db.RecordSetupNotice(e.user.ID, "boss")
+	if err != nil || ts == 0 {
+		t.Fatalf("RecordSetupNotice: ts=%d err=%v", ts, err)
+	}
+	gotTS, gotActor, err := e.db.SetupNotice(e.user.ID)
+	if err != nil || gotTS != ts || gotActor != "boss" {
+		t.Fatalf("SetupNotice = (%d, %q, %v), want (%d, \"boss\", nil)", gotTS, gotActor, err, ts)
+	}
+	tok, err := e.db.CreateSession(e.user.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, _ := e.do("POST", "/auth/dismiss-setup-notice", map[string]any{}, tok)
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("dismiss-setup-notice = %d, want 204", w.Code)
+	}
+	gotTS, gotActor, err = e.db.SetupNotice(e.user.ID)
+	if err != nil || gotTS != 0 || gotActor != "" {
+		t.Fatalf("after dismiss SetupNotice = (%d, %q, %v), want (0, \"\", nil)", gotTS, gotActor, err)
 	}
 }

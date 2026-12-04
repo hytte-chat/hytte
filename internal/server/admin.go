@@ -116,6 +116,27 @@ func MakeAdmin(cfg Config, username string) error {
 	return nil
 }
 
+// MakeOwner promotes username to instance owner (--make-owner, HYT-14).
+func MakeOwner(cfg Config, username string) error {
+	database, err := openDB(cfg)
+	if err != nil {
+		return err
+	}
+	defer database.Close()
+	u, err := database.UserByName(username)
+	if err != nil {
+		return fmt.Errorf("user %q: %w", username, err)
+	}
+	if err := database.SetOwner(u.ID); err != nil {
+		return err
+	}
+	if err := database.Audit("(command line)", "make-owner", u.Username, ""); err != nil {
+		return err
+	}
+	fmt.Printf("%q is now an owner.\n", u.Username)
+	return nil
+}
+
 // ── HTTP ────────────────────────────────────────────────────────────────────
 
 type adminHandlers struct {
@@ -123,8 +144,10 @@ type adminHandlers struct {
 	db        *db.DB
 	chat      *chat.Chat
 	hub       *ws.Hub
+	notify    *notifier
 	settings  *settingsStore
 	avatarDir string
+	uploadDir string
 	setupURL  func(r *http.Request, token string) string
 }
 
@@ -217,6 +240,7 @@ func (h *adminHandlers) user(w http.ResponseWriter, r *http.Request, s db.Sessio
 		ID     int64  `json:"id"`
 		Name   string `json:"name"` // action "create"
 		Action string `json:"action"`
+		Auth   string `json:"auth"` // step-up auth key for role changes & admin-on-admin actions (HYT-14)
 	}
 	if !readJSON(w, r, &in) {
 		return
@@ -243,6 +267,19 @@ func (h *adminHandlers) user(w http.ResponseWriter, r *http.Request, s db.Sessio
 		return
 	}
 	self := in.ID == s.ID
+	// HYT-14: regular admins cannot target an owner.
+	if targetOwner, _ := h.db.IsOwner(in.ID); targetOwner && !self {
+		if actorOwner, _ := h.db.IsOwner(s.ID); !actorOwner {
+			jsonError(w, http.StatusForbidden, "only an owner can manage an owner account")
+			return
+		}
+	}
+	// HYT-14: require password step-up for role changes and any action targeting an admin.
+	if in.Action == "promote" || in.Action == "demote" || target.Admin {
+		if h.auth != nil && !h.auth.stepUp(w, r, s.ID, in.Auth) {
+			return
+		}
+	}
 	switch in.Action {
 	case "promote", "demote":
 		if self && in.Action == "demote" {
@@ -266,13 +303,23 @@ func (h *adminHandlers) user(w http.ResponseWriter, r *http.Request, s db.Sessio
 			return
 		}
 		if in.Action == "disable" {
+			if h.auth != nil && h.auth.mfa != nil {
+				h.auth.mfa.purgeUser(in.ID)
+			}
 			h.hub.AccountRemoved(in.ID, nil, nil)
 		}
 
 	case "reset-mfa":
+		if self {
+			jsonError(w, http.StatusBadRequest, "use Settings → Two-factor authentication to manage your own 2FA")
+			return
+		}
 		if err := h.db.ResetMFA(in.ID); err != nil {
 			h.fail(w, "Resetting MFA", err)
 			return
+		}
+		if h.auth != nil && h.auth.mfa != nil {
+			h.auth.mfa.purgeUser(in.ID)
 		}
 		h.hub.DisconnectUser(in.ID)
 
@@ -283,6 +330,14 @@ func (h *adminHandlers) user(w http.ResponseWriter, r *http.Request, s db.Sessio
 		if err != nil {
 			h.fail(w, "Creating the setup link", err)
 			return
+		}
+		if ts, err := h.db.RecordSetupNotice(in.ID, s.Username); err != nil {
+			log.Printf("Recording setup notice for %s: %v", target.Name, err)
+		} else {
+			h.hub.SendUser(in.ID, setupNoticeEvent(ts, s.Username))
+		}
+		if h.notify != nil {
+			h.notify.securityAlert(in.ID, fmt.Sprintf("An admin (@%s) generated a password setup link for your account.", s.Username))
 		}
 		h.audit(s, in.Action, target.Name, "")
 		writeJSON(w, http.StatusOK, map[string]any{"link": h.setupURL(r, token)})
@@ -302,6 +357,9 @@ func (h *adminHandlers) user(w http.ResponseWriter, r *http.Request, s db.Sessio
 		if err != nil {
 			h.fail(w, "Deleting the user", err)
 			return
+		}
+		if h.auth != nil && h.auth.mfa != nil {
+			h.auth.mfa.purgeUser(in.ID)
 		}
 		if gone.Avatar != "" {
 			os.Remove(filepath.Join(h.avatarDir, filepath.Base(gone.Avatar)))
@@ -337,6 +395,14 @@ func roleEvent(admin bool) any {
 		Type  string `json:"type"`
 		Admin bool   `json:"admin"`
 	}{"role", admin}
+}
+
+func setupNoticeEvent(ts int64, actor string) any {
+	return struct {
+		Type  string `json:"type"`
+		TS    int64  `json:"ts"`
+		Actor string `json:"actor"`
+	}{"setupNotice", ts, actor}
 }
 
 func (h *adminHandlers) channel(w http.ResponseWriter, r *http.Request, s db.Session) {
@@ -393,10 +459,19 @@ func (h *adminHandlers) channel(w http.ResponseWriter, r *http.Request, s db.Ses
 			h.hub.ChannelUpdated(c)
 		}
 	case "delete":
+		uploads, _ := h.db.ChannelUploads(in.ID)
 		if err := h.db.DeleteChannel(in.ID); err != nil {
 			h.fail(w, "Deleting the channel", err)
 			return
 		}
+		if h.uploadDir != "" {
+			for _, name := range uploads {
+				if uploadNameRE.MatchString(name) {
+					_ = os.Remove(filepath.Join(h.uploadDir, name))
+				}
+			}
+		}
+		_ = h.db.DeleteChannelUploads(in.ID)
 		if before.ID != 0 {
 			h.hub.ChannelRemoved(before)
 		}
@@ -451,6 +526,10 @@ func (h *adminHandlers) report(w http.ResponseWriter, r *http.Request, s db.Sess
 	rep, err := h.db.GetReport(in.ID)
 	if err != nil {
 		h.fail(w, "Finding the report", err)
+		return
+	}
+	if rep.ResolvedAt != 0 {
+		jsonError(w, http.StatusConflict, "report is already resolved")
 		return
 	}
 	resolution := "dismissed"

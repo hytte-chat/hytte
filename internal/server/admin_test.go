@@ -48,14 +48,26 @@ func TestAdminUserActions(t *testing.T) {
 		w, _ := e.do("POST", "/admin/user", "alice", map[string]any{"id": id, "action": action})
 		return w.Code
 	}
-	if c := act(e.users["alice"].ID, "disable"); c != http.StatusBadRequest {
+	actAuth := func(actor string, id int64, action string) int {
+		w, _ := e.do("POST", "/admin/user", actor, map[string]any{"id": id, "action": action, "auth": testAccount().Auth})
+		return w.Code
+	}
+	if c := actAuth("alice", e.users["alice"].ID, "disable"); c != http.StatusBadRequest {
 		t.Errorf("disable self: %d", c)
 	}
-	if c := act(bob, "promote"); c != http.StatusNoContent {
+	// HYT-14: promote without step-up auth is rejected.
+	if c := act(bob, "promote"); c != http.StatusBadRequest {
+		t.Fatalf("promote without step-up = %d, want 400", c)
+	}
+	if c := actAuth("alice", bob, "promote"); c != http.StatusNoContent {
 		t.Fatalf("promote: %d", c)
 	}
 	if ok, _ := e.db.IsAdmin(bob); !ok {
 		t.Error("bob not admin")
+	}
+	// HYT-14: regular admin bob cannot target owner alice.
+	if c := actAuth("bob", e.users["alice"].ID, "demote"); c != http.StatusForbidden {
+		t.Errorf("regular admin demoting owner = %d, want 403", c)
 	}
 	if c := act(carol, "disable"); c != http.StatusNoContent {
 		t.Fatalf("disable: %d", c)
@@ -71,7 +83,8 @@ func TestAdminUserActions(t *testing.T) {
 	if w.Code != http.StatusOK || out["link"] == nil {
 		t.Errorf("create: %d %v", w.Code, out)
 	}
-	if c := act(bob, "delete"); c != http.StatusNoContent {
+	// bob is an admin, so deleting bob requires step-up auth (HYT-14).
+	if c := actAuth("alice", bob, "delete"); c != http.StatusNoContent {
 		t.Fatalf("delete: %d", c)
 	}
 	if c := act(bob, "enable"); c != http.StatusNotFound {

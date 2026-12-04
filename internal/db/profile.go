@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -28,9 +29,27 @@ func cleanField(label, s string, max int) (string, error) {
 	if !utf8.ValidString(s) {
 		return "", fmt.Errorf("%w: %s is not valid text", ErrBadProfile, label)
 	}
-	s = strings.Join(strings.FieldsFunc(s, func(r rune) bool {
-		return r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == '\f' || r == '\v' || r < 0x20 || r == 0x7f
-	}), " ")
+	// I-7: strip Unicode format (bidi overrides, zero-width chars) and control
+	// characters, and normalize all Unicode whitespace to single ASCII spaces.
+	var stripped strings.Builder
+	stripped.Grow(len(s))
+	for _, r := range s {
+		if unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Cc, r) {
+			if unicode.IsSpace(r) {
+				stripped.WriteByte(' ')
+			}
+			continue
+		}
+		if unicode.IsSpace(r) {
+			stripped.WriteByte(' ')
+			continue
+		}
+		stripped.WriteRune(r)
+	}
+	s = strings.Join(strings.Fields(stripped.String()), " ")
+	if strings.HasPrefix(strings.ToLower(s), DeletedPrefix) {
+		return "", fmt.Errorf("%w: %s uses a reserved prefix", ErrBadProfile, label)
+	}
 	if utf8.RuneCountInString(s) > max {
 		return "", fmt.Errorf("%w: %s must be at most %d characters", ErrBadProfile, label, max)
 	}

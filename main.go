@@ -32,8 +32,8 @@ const (
 
 func main() {
 	var cfg server.Config
-	var leDomains, newUser, resetMFA, makeAdmin, envFile string
-	var showVersion, doUpdate bool
+	var leDomains, newUser, resetMFA, makeAdmin, makeOwner, envFile string
+	var showVersion, doUpdate, allowInsecureEnv bool
 
 	flag.IntVar(&cfg.Port, "p", defaultPort, "")
 	flag.IntVar(&cfg.Port, "port", defaultPort, "")
@@ -47,6 +47,7 @@ func main() {
 	flag.BoolVar(&cfg.Tunnel, "t", false, "")
 	flag.BoolVar(&cfg.Tunnel, "tunnel", false, "")
 	flag.StringVar(&cfg.TunnelToken, "tunnel-token", "", "")
+	flag.BoolVar(&cfg.TrustProxy, "trust-proxy", false, "")
 
 	flag.BoolVar(&cfg.PersistImages, "i", false, "")
 	flag.BoolVar(&cfg.PersistImages, "persist-images", false, "")
@@ -59,6 +60,7 @@ func main() {
 	flag.StringVar(&newUser, "create-user", "", "")
 	flag.StringVar(&resetMFA, "reset-mfa", "", "")
 	flag.StringVar(&makeAdmin, "make-admin", "", "")
+	flag.StringVar(&makeOwner, "make-owner", "", "")
 	flag.BoolVar(&cfg.RequireMFA, "require-mfa", false, "")
 
 	flag.BoolVar(&cfg.TLS, "s", false, "")
@@ -74,6 +76,7 @@ func main() {
 	flag.BoolVar(&cfg.LEStaging, "le-staging", false, "")
 
 	flag.StringVar(&envFile, "env-file", "", "")
+	flag.BoolVar(&allowInsecureEnv, "allow-insecure-env", false, "")
 	flag.BoolVar(&showVersion, "v", false, "")
 	flag.BoolVar(&showVersion, "version", false, "")
 	flag.BoolVar(&doUpdate, "update", false, "")
@@ -109,6 +112,10 @@ func main() {
 		return
 	}
 
+	// Restrict default permissions for SQLite WAL/SHM and runtime files (HYT-11).
+	// Placed after --update so binary replacement preserves executable permissions.
+	restrictUmask()
+
 	envExplicit := setFlags["env-file"]
 	if !envExplicit {
 		if v, ok := os.LookupEnv("HYTTE_ENV_FILE"); ok {
@@ -116,7 +123,7 @@ func main() {
 			envExplicit = true
 		}
 	}
-	fileEnv, loadedEnvPath, err := loadEnvFile(envFile, envExplicit)
+	fileEnv, loadedEnvPath, err := loadEnvFile(envFile, envExplicit, allowInsecureEnv)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -144,6 +151,12 @@ func main() {
 	if cfg.Domain != "" && !validDomain(cfg.Domain) {
 		log.Fatal("--domain must be a hostname such as chat.example.com (no https://, path, or port)")
 	}
+	if setFlags["tunnel-token"] {
+		log.Printf("WARNING: --tunnel-token is deprecated and exposes the secret in ps/cmdline; use HYTTE_TUNNEL_TOKEN or ~/.config/hytte/env instead.")
+	}
+	if setFlags["g"] || setFlags["giphy-key"] {
+		log.Printf("WARNING: -g/--giphy-key is deprecated and exposes the secret in ps/cmdline; use HYTTE_GIPHY_KEY or ~/.config/hytte/env instead.")
+	}
 	cfg.TunnelToken = strings.TrimSpace(cfg.TunnelToken)
 	if strings.HasPrefix(cfg.TunnelToken, "-") {
 		log.Fatal("--tunnel-token expects a token value (or set HYTTE_TUNNEL_TOKEN in the environment)")
@@ -155,8 +168,14 @@ func main() {
 		}
 	}
 
-	if n := countSet(newUser, resetMFA, makeAdmin); n > 1 {
-		log.Fatal("--create-user, --reset-mfa and --make-admin cannot be used together")
+	if n := countSet(newUser, resetMFA, makeAdmin, makeOwner); n > 1 {
+		log.Fatal("--create-user, --reset-mfa, --make-admin and --make-owner cannot be used together")
+	}
+	if makeOwner != "" {
+		if err := server.MakeOwner(cfg, makeOwner); err != nil {
+			log.Fatalf("Failed to make owner: %v", err)
+		}
+		return
 	}
 	if makeAdmin != "" {
 		if err := server.MakeAdmin(cfg, makeAdmin); err != nil {
@@ -210,6 +229,7 @@ Server options:
                            cloudflared is installed (fast), else localhost.run (slow)
       --tunnel-token       Named Cloudflare tunnel token (implies --tunnel, needs --domain;
                            env: HYTTE_TUNNEL_TOKEN, kept out of ps)
+      --trust-proxy        Trust CF-Connecting-IP / X-Forwarded-For for client IP rate limiting
 
 Chat options:
   -i, --persist-images     Upload pasted images (encrypted) instead of inlining them
@@ -222,6 +242,7 @@ Account options:
                            (default: admin panel; the flag locks it)
   -u, --create-user NAME   Create a user, print a one-time setup link and exit
       --make-admin NAME    Make a user an admin and exit (the first account is one)
+      --make-owner NAME    Make a user an instance owner and exit (the first account is one)
       --reset-mfa NAME     Remove a user's MFA (TOTP, passkeys, backup codes) and exit
 
 TLS options:
@@ -238,6 +259,7 @@ TLS options:
 Misc options:
       --env-file           Env file to load                          (default: ~/.config/hytte/env,
                            or $XDG_CONFIG_HOME/hytte/env; env: HYTTE_ENV_FILE)
+      --allow-insecure-env Allow loading an env file with mode broader than 0600 or another owner
       --update             Update hytte to the latest release in place and exit
   -v, --version            Print the version and exit
   -h, --help               Show this help

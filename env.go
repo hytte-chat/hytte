@@ -32,7 +32,7 @@ func defaultEnvPath() string {
 // path disables loading, and any open/read error is returned.
 // When explicit is false, the default user env path is tried and missing or
 // inaccessible files (e.g. systemd ProtectHome=yes) are ignored.
-func loadEnvFile(path string, explicit bool) (map[string]string, string, error) {
+func loadEnvFile(path string, explicit, allowInsecure bool) (map[string]string, string, error) {
 	if explicit {
 		if path == "" {
 			return nil, "", nil
@@ -52,6 +52,12 @@ func loadEnvFile(path string, explicit bool) (map[string]string, string, error) 
 		return nil, "", fmt.Errorf("read env file %s: %w", path, err)
 	}
 	defer f.Close()
+
+	if !allowInsecure {
+		if err := checkEnvFilePerms(f, path); err != nil {
+			return nil, "", err
+		}
+	}
 
 	vals, err := parseEnv(f)
 	if err != nil {
@@ -89,7 +95,7 @@ func parseEnv(r io.Reader) (map[string]string, error) {
 		}
 		key = strings.TrimSpace(key)
 		if key == "" || strings.ContainsAny(key, " \t") {
-			return nil, fmt.Errorf("line %d: invalid key %q", lineNum, key)
+			return nil, fmt.Errorf("line %d: invalid key name", lineNum)
 		}
 
 		val, err := parseEnvValue(rawVal)
@@ -140,7 +146,7 @@ func parseEnvValue(raw string) (string, error) {
 			if c == '"' {
 				rest := strings.TrimSpace(s[i+1:])
 				if rest != "" && !strings.HasPrefix(rest, "#") {
-					return "", fmt.Errorf("unexpected trailing characters %q after closing quote", rest)
+					return "", fmt.Errorf("unexpected trailing characters after closing quote")
 				}
 				return b.String(), nil
 			}
@@ -284,6 +290,9 @@ func applyEnv(cfg *server.Config, leDomains *string, setFlags map[string]bool, e
 		return err
 	}
 	setStr(&cfg.TunnelToken, []string{"tunnel-token"}, "HYTTE_TUNNEL_TOKEN")
+	if _, err := setBool(&cfg.TrustProxy, []string{"trust-proxy"}, "HYTTE_TRUST_PROXY"); err != nil {
+		return err
+	}
 
 	if _, err := setBool(&cfg.PersistImages, []string{"i", "persist-images"}, "HYTTE_PERSIST_IMAGES"); err != nil {
 		return err

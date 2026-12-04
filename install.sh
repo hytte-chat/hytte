@@ -10,7 +10,16 @@
 #
 # The download is checked against the release's checksums.txt; if cosign is
 # installed, checksums.txt's signature is verified too.
+#   HYTTE_SKIP_VERIFY  set to 1 (or pass --skip-verify) to bypass cosign check
+#                      when cosign is not installed (not recommended)
 set -eu
+
+SKIP_VERIFY=${HYTTE_SKIP_VERIFY:-0}
+for arg in "$@"; do
+    case "$arg" in
+        --skip-verify) SKIP_VERIFY=1 ;;
+    esac
+done
 
 REPO="hytte-chat/hytte"
 
@@ -57,10 +66,14 @@ fetch "$base/checksums.txt" "$tmp/checksums.txt"
 if have cosign; then
     fetch "$base/checksums.txt.sigstore.json" "$tmp/checksums.txt.sigstore.json"
     cosign verify-blob --bundle "$tmp/checksums.txt.sigstore.json" \
-        --certificate-identity-regexp "^https://github.com/$REPO/" \
+        --certificate-identity-regexp "^https://github\\.com/$REPO/\\.github/workflows/release\\.yml@refs/tags/v.+" \
         --certificate-oidc-issuer https://token.actions.githubusercontent.com \
         "$tmp/checksums.txt" >/dev/null 2>&1 || die "signature check of checksums.txt failed"
     say "Signature OK (cosign)."
+elif [ "$SKIP_VERIFY" = "1" ]; then
+    say "WARNING: cosign not installed; skipping signature verification (--skip-verify)." >&2
+else
+    die "cosign is required to verify the release signature (install cosign, or pass --skip-verify to bypass)"
 fi
 
 want=$(awk -v f="$archive" '$2 == f { print $1 }' "$tmp/checksums.txt")

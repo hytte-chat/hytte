@@ -2452,6 +2452,24 @@ body.density-cards .preview {
     color: var(--bg0);
     background: var(--glow);
 }
+.security-banner {
+    flex-shrink: 0;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px 12px;
+    padding: 8px 14px;
+    font-size: 12.5px;
+    color: var(--fg0);
+    background: color-mix(in srgb, var(--warn) 18%, var(--bg1));
+    border-bottom: 1px solid color-mix(in srgb, var(--warn) 45%, transparent);
+}
+.security-banner-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
 .msg.touch-actions {
     background: var(--accent-dim);
 }

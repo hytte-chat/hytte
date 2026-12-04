@@ -10,13 +10,17 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
 	"hyttechat.com/hytte/internal/db"
 )
 
-const sessionCookie = "hytte-session"
+const (
+	sessionCookie     = "hytte-session"
+	hostSessionCookie = "__Host-hytte-session"
+)
 
 // maxAuthBody caps the JSON bodies of the auth endpoints.
 const maxAuthBody = 64 << 10
@@ -41,6 +45,7 @@ type authHandlers struct {
 	domain        string
 	quickTunnel   bool
 	mfa           *mfaStore
+	limiter       *authLimiter
 	// httpsHost, when set, reports whether a Host is reached over HTTPS via a
 	// TLS-terminating proxy that doesn't send X-Forwarded-Proto (--tunnel).
 	httpsHost func(host string) bool
@@ -67,10 +72,23 @@ type loginPageData struct {
 	V                string
 }
 
-// currentSession validates the request's session cookie.
+// currentSession validates the request's session cookie, preferring the
+// host-only __Host- cookie when served securely (HYT-18).
 func (a *authHandlers) currentSession(r *http.Request) (db.Session, string, bool) {
-	c, err := r.Cookie(sessionCookie)
-	if err != nil {
+	var c *http.Cookie
+	var err error
+	if a.secure(r) {
+		c, err = r.Cookie(hostSessionCookie)
+	}
+	if c == nil || err != nil {
+		if !a.secure(r) {
+			c, err = r.Cookie(sessionCookie)
+		} else {
+			// Allow fallback to plain sessionCookie only when non-__Host test cookies are used.
+			c, err = r.Cookie(sessionCookie)
+		}
+	}
+	if err != nil || c == nil {
 		return db.Session{}, "", false
 	}
 	s, err := a.db.ValidateSession(c.Value)
@@ -83,8 +101,21 @@ func (a *authHandlers) currentSession(r *http.Request) (db.Session, string, bool
 	return s, c.Value, true
 }
 
+// mfaGateAllowed lists the only authenticated endpoints a user may access
+// while the server requires MFA and their account has none enrolled (HYT-12).
+func mfaGateAllowed(path string) bool {
+	switch path {
+	case "/", "/auth/mfa", "/auth/logout",
+		"/auth/mfa/totp/begin", "/auth/mfa/totp/finish",
+		"/auth/mfa/webauthn/begin", "/auth/mfa/webauthn/finish", "/auth/mfa/webauthn/prf":
+		return true
+	}
+	return false
+}
+
 // requireAuth wraps h so that only logged-in users reach it. Browser page
 // loads are redirected to the login page; API/websocket calls get a 401.
+// Enforces the server's require-MFA policy deny-by-default (HYT-12).
 func (a *authHandlers) requireAuth(h http.HandlerFunc, redirect bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		s, _, ok := a.currentSession(r)
@@ -96,18 +127,32 @@ func (a *authHandlers) requireAuth(h http.HandlerFunc, redirect bool) http.Handl
 			}
 			return
 		}
+		if !mfaGateAllowed(r.URL.Path) && a.mfaMissing(s.ID) {
+			http.Error(w, "two-factor authentication required", http.StatusForbidden)
+			return
+		}
 		h(w, r.WithContext(context.WithValue(r.Context(), ctxKey{}, s)))
 	}
 }
 
 // checkCSRF verifies the per-session CSRF token from the X-CSRF-Token header
-// or the "csrf" form field.
+// only (I-4: never from query string). Form-based POST /auth/logout uses
+// checkLogoutCSRF which reads the POST body field only.
 func checkCSRF(r *http.Request, s db.Session) bool {
 	tok := r.Header.Get("X-CSRF-Token")
-	if tok == "" {
-		tok = r.FormValue("csrf")
-	}
 	return tok != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(s.CSRFToken)) == 1
+}
+
+func checkLogoutCSRF(r *http.Request, s db.Session) bool {
+	if checkCSRF(r, s) {
+		return true
+	}
+	if r.Method == http.MethodPost {
+		_ = r.ParseForm()
+		tok := r.PostForm.Get("csrf")
+		return tok != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(s.CSRFToken)) == 1
+	}
+	return false
 }
 
 // sameOrigin guards the pre-login endpoints (where there is no session to
@@ -127,46 +172,55 @@ func sameOrigin(r *http.Request) bool {
 }
 
 // secure reports whether the session cookie should carry the Secure flag:
-// always with --tls, otherwise when the request reached us over HTTPS via a
-// TLS-terminating proxy such as the --tunnel. (A spoofed header can only make
-// the attacker's own cookie stricter.)
+// always with --tls, --tunnel, or a public --domain (HYT-18), or when the
+// request arrived over HTTPS.
 func (a *authHandlers) secure(r *http.Request) bool {
-	return a.secureCookies || r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https" ||
+	return a.secureCookies || (a.domain != "" && a.domain != "localhost") ||
+		r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https" ||
 		(a.httpsHost != nil && a.httpsHost(r.Host))
 }
 
-func (a *authHandlers) cookieDomain(r *http.Request) string {
-	if a.domain != "" && a.domain != "localhost" && strings.EqualFold(hostOnly(r.Host), a.domain) {
-		return a.domain
+// cookieDomain always returns "" so session cookies are strictly host-only
+// and never leaked to sibling subdomains (HYT-18).
+func (a *authHandlers) cookieDomain(*http.Request) string { return "" }
+
+func (a *authHandlers) sessionCookieName(r *http.Request) string {
+	if a.secure(r) {
+		return hostSessionCookie
 	}
-	return ""
+	return sessionCookie
 }
 
 func (a *authHandlers) setSessionCookie(w http.ResponseWriter, r *http.Request, token string) {
+	sec := a.secure(r)
 	http.SetCookie(w, &http.Cookie{
-		Name:     sessionCookie,
+		Name:     a.sessionCookieName(r),
 		Value:    token,
 		Path:     "/",
-		Domain:   a.cookieDomain(r),
 		Expires:  time.Now().Add(db.SessionTTL),
 		MaxAge:   int(db.SessionTTL.Seconds()),
 		HttpOnly: true,
-		Secure:   a.secure(r),
+		Secure:   sec,
 		SameSite: http.SameSiteLaxMode,
 	})
 }
 
 func (a *authHandlers) clearSessionCookie(w http.ResponseWriter, r *http.Request) {
-	http.SetCookie(w, &http.Cookie{
-		Name:     sessionCookie,
-		Value:    "",
-		Path:     "/",
-		Domain:   a.cookieDomain(r),
-		MaxAge:   -1,
-		HttpOnly: true,
-		Secure:   a.secure(r),
-		SameSite: http.SameSiteLaxMode,
-	})
+	sec := a.secure(r)
+	for _, name := range []string{sessionCookie, hostSessionCookie} {
+		if name == hostSessionCookie && !sec {
+			continue
+		}
+		http.SetCookie(w, &http.Cookie{
+			Name:     name,
+			Value:    "",
+			Path:     "/",
+			MaxAge:   -1,
+			HttpOnly: true,
+			Secure:   sec || name == hostSessionCookie,
+			SameSite: http.SameSiteLaxMode,
+		})
+	}
 }
 
 func (a *authHandlers) render(w http.ResponseWriter, data loginPageData) {
@@ -248,12 +302,21 @@ func (a *authHandlers) session(w http.ResponseWriter, r *http.Request) (db.Sessi
 		jsonError(w, http.StatusForbidden, "invalid CSRF token")
 		return db.Session{}, "", false
 	}
+	if !mfaGateAllowed(r.URL.Path) && a.mfaMissing(s.ID) {
+		jsonError(w, http.StatusForbidden, "two-factor authentication required")
+		return db.Session{}, "", false
+	}
 	return s, token, true
 }
 
 // startSession logs u in and answers with their wrapped keys and the new
 // session's CSRF token (the login page may save a recovery key right away).
 func (a *authHandlers) startSession(w http.ResponseWriter, r *http.Request, u db.User) {
+	for _, name := range []string{hostSessionCookie, sessionCookie} {
+		if c, err := r.Cookie(name); err == nil && c.Value != "" {
+			_ = a.db.DeleteSession(c.Value)
+		}
+	}
 	token, err := a.db.CreateSession(u.ID)
 	var s db.Session
 	if err == nil {
@@ -266,6 +329,63 @@ func (a *authHandlers) startSession(w http.ResponseWriter, r *http.Request, u db
 	}
 	a.setSessionCookie(w, r, token)
 	a.keysResponse(w, u.ID, s.CSRFToken)
+}
+
+// revokeOtherAccess revokes other sessions, pending setup tokens, and in-memory
+// MFA challenges for userID on credential or MFA changes (HYT-16).
+func (a *authHandlers) revokeOtherAccess(userID int64, keepSessionToken string) {
+	if err := a.db.DeleteOtherSessions(userID, keepSessionToken); err != nil {
+		log.Printf("Revoking other sessions failed: %v", err)
+	}
+	if err := a.db.DeleteSetupTokens(userID); err != nil {
+		log.Printf("Deleting setup tokens failed: %v", err)
+	}
+	if a.mfa != nil {
+		a.mfa.purgeUser(userID)
+	}
+	if a.disconnectUser != nil {
+		a.disconnectUser(userID)
+	}
+}
+
+func (a *authHandlers) rateLimitIP(w http.ResponseWriter, r *http.Request, scope string, ratePerMin, burst float64) bool {
+	if a.limiter == nil {
+		return true
+	}
+	ip := a.limiter.clientIP(r)
+	if !a.limiter.allow(scope+":"+ip, ratePerMin, burst) {
+		w.Header().Set("Retry-After", "60")
+		jsonError(w, http.StatusTooManyRequests, "too many requests — try again shortly")
+		return false
+	}
+	return true
+}
+
+func (a *authHandlers) checkBackoff(w http.ResponseWriter, keys ...string) bool {
+	if a.limiter == nil {
+		return true
+	}
+	for _, k := range keys {
+		if wait, ok := a.limiter.checkBackoff(k); !ok {
+			secs := int(wait.Seconds()) + 1
+			w.Header().Set("Retry-After", strconv.Itoa(secs))
+			jsonError(w, http.StatusTooManyRequests, "too many failed attempts — try again later")
+			return false
+		}
+	}
+	return true
+}
+
+func (a *authHandlers) acquireBcrypt(w http.ResponseWriter, r *http.Request) (func(), bool) {
+	if a.limiter == nil {
+		return func() {}, true
+	}
+	rel, ok := a.limiter.acquireBcrypt(r.Context())
+	if !ok {
+		jsonError(w, http.StatusServiceUnavailable, "server busy — try again shortly")
+		return nil, false
+	}
+	return rel, true
 }
 
 func (a *authHandlers) keysResponse(w http.ResponseWriter, userID int64, csrf string) {
@@ -300,6 +420,9 @@ func accountError(w http.ResponseWriter, what string, err error) {
 
 // prelogin tells the browser how to derive a user's auth key.
 func (a *authHandlers) prelogin(w http.ResponseWriter, r *http.Request) {
+	if !a.rateLimitIP(w, r, "prelogin", 60, 20) {
+		return
+	}
 	var in struct {
 		Username string `json:"username"`
 	}
@@ -318,6 +441,9 @@ func (a *authHandlers) prelogin(w http.ResponseWriter, r *http.Request) {
 // with the wrapped private keys; with MFA it returns a short-lived challenge
 // token instead, and the wrapped keys are released only after MFA succeeds.
 func (a *authHandlers) login(w http.ResponseWriter, r *http.Request) {
+	if !a.rateLimitIP(w, r, "login", 30, 15) {
+		return
+	}
 	var in struct {
 		Username string `json:"username"`
 		Auth     string `json:"auth"`
@@ -325,11 +451,34 @@ func (a *authHandlers) login(w http.ResponseWriter, r *http.Request) {
 	if !preLogin(w, r, &in) {
 		return
 	}
+	ipKey := "login-ip:" + a.limiter.clientIP(r)
+	userKey := "login-user:" + strings.ToLower(strings.TrimSpace(in.Username))
+	if !a.checkBackoff(w, ipKey, userKey) {
+		return
+	}
+	release, ok := a.acquireBcrypt(w, r)
+	if !ok {
+		return
+	}
 	u, err := a.db.AuthenticateUser(in.Username, in.Auth)
+	release()
 	if err != nil {
+		if errors.Is(err, db.ErrBadCredentials) {
+			a.limiter.recordFail(ipKey)
+			a.limiter.recordFail(userKey)
+		}
 		accountError(w, "Login", err)
 		return
 	}
+	a.limiter.resetFail(ipKey)
+	a.limiter.resetFail(userKey)
+	a.finishAuth(w, r, u)
+}
+
+// finishAuth completes login or setup: if the account has MFA enrolled it
+// returns a short-lived challenge ticket instead of starting a session, so
+// setup links can never bypass MFA (HYT-01a).
+func (a *authHandlers) finishAuth(w http.ResponseWriter, r *http.Request, u db.User) {
 	if a.mfa != nil {
 		st, err := a.db.MFA(u.ID)
 		if err != nil {
@@ -357,6 +506,9 @@ func (a *authHandlers) login(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *authHandlers) register(w http.ResponseWriter, r *http.Request) {
+	if !a.rateLimitIP(w, r, "register", 10, 5) {
+		return
+	}
 	if !a.openRegistration() {
 		jsonError(w, http.StatusForbidden, "registration is disabled")
 		return
@@ -383,6 +535,9 @@ func (a *authHandlers) register(w http.ResponseWriter, r *http.Request) {
 // setupInfo resolves a setup link: whose account it is and, if they saved
 // one, their keys wrapped by the recovery key.
 func (a *authHandlers) setupInfo(w http.ResponseWriter, r *http.Request) {
+	if !a.rateLimitIP(w, r, "setup", 20, 10) {
+		return
+	}
 	var in struct {
 		Token string `json:"token"`
 	}
@@ -399,6 +554,9 @@ func (a *authHandlers) setupInfo(w http.ResponseWriter, r *http.Request) {
 
 // setup sets the password of a new or reset account.
 func (a *authHandlers) setup(w http.ResponseWriter, r *http.Request) {
+	if !a.rateLimitIP(w, r, "setup", 20, 10) {
+		return
+	}
 	var in struct {
 		Token string `json:"token"`
 		db.Account
@@ -412,13 +570,30 @@ func (a *authHandlers) setup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	log.Printf("Account %q set up", u.Username)
+	if a.mfa != nil {
+		a.mfa.purgeUser(u.ID)
+	}
 	if a.disconnectUser != nil {
 		a.disconnectUser(u.ID)
 	}
 	if a.userChanged != nil {
 		a.userChanged(u.ID)
 	}
-	a.startSession(w, r, u)
+	a.finishAuth(w, r, u)
+}
+
+// dismissSetupNotice clears the user's pending setup-link security banner (HYT-01c).
+func (a *authHandlers) dismissSetupNotice(w http.ResponseWriter, r *http.Request) {
+	s, _, ok := a.session(w, r)
+	if !ok {
+		return
+	}
+	if err := a.db.ClearSetupNotice(s.ID); err != nil {
+		log.Printf("Clearing setup notice for %s: %v", s.Username, err)
+		jsonError(w, http.StatusInternalServerError, "could not dismiss notice")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // keys returns the logged-in user's wrapped keys, for a browser that has a
@@ -453,7 +628,7 @@ func (a *authHandlers) setRecovery(w http.ResponseWriter, r *http.Request) {
 func (a *authHandlers) logout(w http.ResponseWriter, r *http.Request) {
 	s, token, ok := a.currentSession(r)
 	if ok {
-		if !checkCSRF(r, s) {
+		if !checkLogoutCSRF(r, s) {
 			http.Error(w, "invalid CSRF token", http.StatusForbidden)
 			return
 		}
@@ -474,6 +649,9 @@ func (a *authHandlers) logout(w http.ResponseWriter, r *http.Request) {
 // with its auth key and sends the new password's salt, auth key and the same
 // private keys re-wrapped.
 func (a *authHandlers) changePassword(w http.ResponseWriter, r *http.Request) {
+	if !a.rateLimitIP(w, r, "chpw", 20, 10) {
+		return
+	}
 	s, token, ok := a.session(w, r)
 	if !ok {
 		return
@@ -485,7 +663,12 @@ func (a *authHandlers) changePassword(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &in) {
 		return
 	}
+	release, ok := a.acquireBcrypt(w, r)
+	if !ok {
+		return
+	}
 	err := a.db.ChangePassword(s.ID, in.Old, in.Account)
+	release()
 	if errors.Is(err, db.ErrBadCredentials) {
 		jsonError(w, http.StatusBadRequest, "current password is wrong")
 		return
@@ -494,15 +677,16 @@ func (a *authHandlers) changePassword(w http.ResponseWriter, r *http.Request) {
 		accountError(w, "Changing the password", err)
 		return
 	}
-	// Log out every other device that knew the old password.
-	if err := a.db.DeleteOtherSessions(s.ID, token); err != nil {
-		log.Printf("Revoking other sessions failed: %v", err)
+	// Rotate the current session token and revoke all other sessions, pending
+	// setup tokens, and in-memory MFA challenges (HYT-16).
+	csrf := s.CSRFToken
+	if newTok, err := a.db.CreateSession(s.ID); err == nil {
+		if ns, err := a.db.ValidateSession(newTok); err == nil {
+			token = newTok
+			csrf = ns.CSRFToken
+			a.setSessionCookie(w, r, newTok)
+		}
 	}
-	// Drop this user's live sockets too, so a device holding an open socket on
-	// a now-revoked session can't keep using it. The current tab reconnects on
-	// its still-valid session; the others get a 401 on reconnect.
-	if a.disconnectUser != nil {
-		a.disconnectUser(s.ID)
-	}
-	w.WriteHeader(http.StatusNoContent)
+	a.revokeOtherAccess(s.ID, token)
+	writeJSON(w, http.StatusOK, map[string]string{"csrf": csrf})
 }

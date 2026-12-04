@@ -79,6 +79,28 @@ func (d *DB) SetAdmin(userID int64, on bool) error {
 	return nil
 }
 
+// IsOwner reports whether userID holds the instance owner role (HYT-14).
+func (d *DB) IsOwner(userID int64) (bool, error) {
+	var owner bool
+	err := d.sql.QueryRow(`SELECT is_owner FROM users WHERE id = ? AND deleted = 0`, userID).Scan(&owner)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, ErrNotFound
+	}
+	return owner, err
+}
+
+// SetOwner grants userID the owner (and admin) role (--make-owner, HYT-14).
+func (d *DB) SetOwner(userID int64) error {
+	res, err := d.sql.Exec(`UPDATE users SET is_owner = 1, is_admin = 1 WHERE id = ? AND deleted = 0`, userID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // keepAnAdmin fails if userID is the only active admin.
 func (d *DB) keepAnAdmin(userID int64) error {
 	var admin, disabled bool
@@ -124,13 +146,17 @@ func (d *DB) SetDisabled(userID int64, on bool) error {
 		for _, q := range []string{
 			`DELETE FROM sessions WHERE user_id = ?`,
 			`DELETE FROM setup_tokens WHERE user_id = ?`,
+			`UPDATE channels SET rotate_pending = 1 WHERE kind = 'channel' AND key_epoch > 0`,
 		} {
 			if _, err := tx.Exec(q, userID); err != nil {
 				return err
 			}
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	return d.SyncAllKeyRequests()
 }
 
 // DeletedUser is what DeleteUser removed, for the caller to tidy up.
@@ -217,18 +243,19 @@ func (d *DB) DeleteUser(userID int64) (DeletedUser, error) {
 	}
 	if _, err := tx.Exec(`
 		UPDATE users SET username = ?, auth_hash = '', salt = '', kdf = '', key_bundle = '', recovery_bundle = '',
-			full_name = '', nickname = '', avatar = '', webauthn_handle = NULL,
-			is_admin = 0, disabled = 1, deleted = 1
+			full_name = '', nickname = '', avatar = '', webauthn_handle = NULL, identity_key_id = NULL,
+			is_admin = 0, is_owner = 0, disabled = 1, deleted = 1
 		WHERE id = ?`, DeletedPrefix+strconv.FormatInt(userID, 10), userID); err != nil {
+		return DeletedUser{}, err
+	}
+	if _, err := tx.Exec(`UPDATE channels SET rotate_pending = 1 WHERE kind = 'channel' AND key_epoch > 0`); err != nil {
 		return DeletedUser{}, err
 	}
 	if err := tx.Commit(); err != nil {
 		return DeletedUser{}, err
 	}
-	for _, id := range out.Left {
-		if err := d.SyncKeyRequests(id); err != nil {
-			return out, err
-		}
+	if err := d.SyncAllKeyRequests(); err != nil {
+		return out, err
 	}
 	return out, nil
 }
@@ -240,6 +267,7 @@ type AdminUser struct {
 	FullName  string `json:"fullName,omitempty"`
 	Nickname  string `json:"nickname,omitempty"`
 	Admin     bool   `json:"admin"`
+	Owner     bool   `json:"owner,omitempty"`
 	Disabled  bool   `json:"disabled"`
 	Pending   bool   `json:"pending"` // hasn't set a password yet
 	MFA       bool   `json:"mfa"`
@@ -249,7 +277,7 @@ type AdminUser struct {
 // AdminUsers lists every account that isn't deleted.
 func (d *DB) AdminUsers() ([]AdminUser, error) {
 	rows, err := d.sql.Query(`
-		SELECT u.id, u.username, u.full_name, u.nickname, u.is_admin, u.disabled, u.auth_hash = '', u.created_at,
+		SELECT u.id, u.username, u.full_name, u.nickname, u.is_admin, u.is_owner, u.disabled, u.auth_hash = '', u.created_at,
 			EXISTS (SELECT 1 FROM totp t WHERE t.user_id = u.id) OR EXISTS (SELECT 1 FROM webauthn_credentials w WHERE w.user_id = u.id)
 		FROM users u WHERE u.deleted = 0 ORDER BY u.username COLLATE NOCASE`)
 	if err != nil {
@@ -259,7 +287,7 @@ func (d *DB) AdminUsers() ([]AdminUser, error) {
 	out := []AdminUser{}
 	for rows.Next() {
 		var u AdminUser
-		if err := rows.Scan(&u.ID, &u.Name, &u.FullName, &u.Nickname, &u.Admin, &u.Disabled, &u.Pending, &u.CreatedAt, &u.MFA); err != nil {
+		if err := rows.Scan(&u.ID, &u.Name, &u.FullName, &u.Nickname, &u.Admin, &u.Owner, &u.Disabled, &u.Pending, &u.CreatedAt, &u.MFA); err != nil {
 			return nil, err
 		}
 		out = append(out, u)
@@ -416,6 +444,8 @@ type Report struct {
 	Author      string `json:"author"`
 	Reason      string `json:"reason"`
 	Content     string `json:"content"`
+	Envelope    string `json:"envelope,omitempty"` // original ciphertext snapshot for channel-member verification (HYT-15)
+	ParentID    int    `json:"parentId,omitempty"`
 	CreatedAt   int64  `json:"createdAt"`
 	ResolvedAt  int64  `json:"resolvedAt,omitempty"`
 	ResolvedBy  string `json:"resolvedBy,omitempty"`
@@ -434,9 +464,9 @@ func (d *DB) AddReport(reporter string, m Message, ch Channel, reason, content s
 		name = "(direct message)"
 	}
 	r := Report{MessageID: m.ID, ChannelID: ch.ID, ChannelName: name, Reporter: reporter, Author: m.Author,
-		Reason: reason, Content: content, CreatedAt: time.Now().Unix()}
-	res, err := d.sql.Exec(`INSERT INTO reports (message_id, channel_id, channel_name, reporter, author, reason, content, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, m.ID, ch.ID, r.ChannelName, reporter, m.Author, reason, content, r.CreatedAt)
+		Reason: reason, Content: content, Envelope: m.Content, ParentID: m.Parent, CreatedAt: time.Now().Unix()}
+	res, err := d.sql.Exec(`INSERT INTO reports (message_id, channel_id, channel_name, reporter, author, reason, content, envelope, parent_id, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, m.ID, ch.ID, r.ChannelName, reporter, m.Author, reason, content, m.Content, m.Parent, r.CreatedAt)
 	if err != nil {
 		return Report{}, err
 	}
@@ -449,12 +479,12 @@ func (d *DB) Reports(resolved int) ([]Report, error) {
 	rows, err := d.sql.Query(`
 		SELECT * FROM (
 			SELECT id, COALESCE(message_id, 0), COALESCE(channel_id, 0), channel_name, reporter, author, reason, content,
-				created_at, COALESCE(resolved_at, 0), resolved_by, resolution
+				envelope, parent_id, created_at, COALESCE(resolved_at, 0), resolved_by, resolution
 			FROM reports WHERE resolved_at IS NULL ORDER BY id DESC)
 		UNION ALL
 		SELECT * FROM (
 			SELECT id, COALESCE(message_id, 0), COALESCE(channel_id, 0), channel_name, reporter, author, reason, content,
-				created_at, COALESCE(resolved_at, 0), resolved_by, resolution
+				envelope, parent_id, created_at, COALESCE(resolved_at, 0), resolved_by, resolution
 			FROM reports WHERE resolved_at IS NOT NULL ORDER BY resolved_at DESC LIMIT ?)`, resolved)
 	if err != nil {
 		return nil, err
@@ -464,7 +494,7 @@ func (d *DB) Reports(resolved int) ([]Report, error) {
 	for rows.Next() {
 		var r Report
 		if err := rows.Scan(&r.ID, &r.MessageID, &r.ChannelID, &r.ChannelName, &r.Reporter, &r.Author, &r.Reason, &r.Content,
-			&r.CreatedAt, &r.ResolvedAt, &r.ResolvedBy, &r.Resolution); err != nil {
+			&r.Envelope, &r.ParentID, &r.CreatedAt, &r.ResolvedAt, &r.ResolvedBy, &r.Resolution); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -477,9 +507,9 @@ func (d *DB) GetReport(id int64) (Report, error) {
 	var r Report
 	err := d.sql.QueryRow(`
 		SELECT id, COALESCE(message_id, 0), COALESCE(channel_id, 0), channel_name, reporter, author, reason, content,
-			created_at, COALESCE(resolved_at, 0), resolved_by, resolution
+			envelope, parent_id, created_at, COALESCE(resolved_at, 0), resolved_by, resolution
 		FROM reports WHERE id = ?`, id).Scan(&r.ID, &r.MessageID, &r.ChannelID, &r.ChannelName, &r.Reporter, &r.Author,
-		&r.Reason, &r.Content, &r.CreatedAt, &r.ResolvedAt, &r.ResolvedBy, &r.Resolution)
+		&r.Reason, &r.Content, &r.Envelope, &r.ParentID, &r.CreatedAt, &r.ResolvedAt, &r.ResolvedBy, &r.Resolution)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Report{}, ErrNotFound
 	}

@@ -88,7 +88,10 @@ test("messages are encrypted, signed and bound to channel, thread and sender", a
   assert.equal(env.k, 5);
 
   const ok = await E2E.decryptMessage({ content, key, channel: 3, parent: 0, signPub: a.id.pubSign });
-  assert.deepEqual(ok, { payload: { t: "hello @bob" }, verified: true });
+  assert.deepEqual(ok.payload, { t: "hello @bob" });
+  assert.equal(ok.verified, true);
+  assert.ok(typeof ok.uuid === "string" && ok.uuid.length > 0);
+  assert.equal(ok.seq, 0);
 
   // Moved to another channel or into a thread: won't open.
   await assert.rejects(E2E.decryptMessage({ content, key, channel: 4, parent: 0, signPub: a.id.pubSign }));

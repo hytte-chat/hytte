@@ -325,9 +325,13 @@ var S = {
   keyOwner: new Map(), // identity key id -> { name, dh, sign }
   wrapped: new Map(),  // channel id -> Map(epoch -> wrapped key row)
   keyCache: new Map(), // "channel:epoch" -> Promise<channel key | null>
+  seenUUIDs: new Map(), // msgUUID -> { id, seq } replay/rollback guard (HYT-19)
   requests: [],        // [{ channel, key }] we could fulfil
   pins: {},            // username -> { keys: [ids], verified: id, changed: id }
+  pinsReady: false,    // true once IndexedDB pins are loaded (HYT-01b)
   hasRecovery: true,
+  setupNoticeAt: Number(metaContent("setup-notice-at") || 0),
+  setupNoticeBy: metaContent("setup-notice-by") || "",
   // Admin & moderation (Phase 10)
   admin: false,
   policy: { channelCreation: "everyone", broadcast: "everyone" },
@@ -448,6 +452,7 @@ var HANDLERS = {
   prefs: onPrefs,
   notifySettings: applyNotify,
   role: onRole,
+  setupNotice: onSetupNotice,
   settings: onPolicy,
   reports: onReports,
   reported: function () { toast("Reported. Thank you: the admins will take a look.", "success"); },
@@ -751,6 +756,7 @@ function renderHeader() {
   }
   var mem = $("conv-members");
   mem.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><path d="M17 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 00-3-3.87"/><path d="M16 3.13a4 4 0 010 7.75"/></svg> ' + memberCount(ch);
+  renderKeyApprovalBanner();
 }
 
 // dmPeer is the other person of a 1:1 DM, null otherwise.
@@ -953,12 +959,23 @@ function openMessage(msg, ch) {
     return E2E.decryptMessage({ content: msg.content, key: key, channel: ch.id, parent: msg.parent || 0, signPub: signPub })
       .then(function (r) {
         var p = r.payload || {};
+        var verified = r.verified;
+        if (r.uuid) {
+          var prev = S.seenUUIDs.get(r.uuid);
+          if (prev && (prev.id !== msg.id || r.seq < prev.seq)) {
+            verified = false;
+          } else if (!prev || r.seq >= prev.seq) {
+            S.seenUUIDs.set(r.uuid, { id: msg.id, seq: r.seq });
+          }
+        }
         return {
           text: typeof p.t === "string" ? p.t : "",
           att: Array.isArray(p.a) ? p.a : [],
           prev: Array.isArray(p.p) ? p.p.slice(0, Media.MAX_PREVIEWS) : [],
           imgs: p.i && typeof p.i === "object" && !Array.isArray(p.i) ? p.i : {},
-          verified: r.verified,
+          verified: verified,
+          uuid: r.uuid || "",
+          seq: r.seq || 0,
         };
       }, function () { return { error: "bad" }; });
   });
@@ -1001,6 +1018,8 @@ function renderBody(bodyEl, ch) {
     bodyEl._att = r.att;
     bodyEl._prev = r.prev;
     bodyEl._imgs = r.imgs;
+    bodyEl._uuid = r.uuid;
+    bodyEl._seq = r.seq;
     if (warn) warn.hidden = r.verified;
     renderMarkdown(bodyEl, r.text, r.imgs);
     renderFiles(bodyEl, r.att);
@@ -1009,11 +1028,38 @@ function renderBody(bodyEl, ch) {
   });
 }
 
+// Strict allowlist for message Markdown HTML (HYT-02, HYT-10).
+// Interactive form/media elements, data-* attributes, id/name/style, and
+// arbitrary classes are stripped so messages can never trigger UI actions,
+// clobber DOM IDs, or cause automatic network fetches.
+var MSG_PURIFY_CONFIG = {
+  ALLOWED_TAGS: [
+    "p", "br", "strong", "b", "em", "i", "del", "s",
+    "code", "pre", "blockquote", "ul", "ol", "li",
+    "a", "img", "h1", "h2", "h3", "h4", "h5", "h6",
+    "hr", "table", "thead", "tbody", "tr", "th", "td", "span",
+  ],
+  ALLOWED_ATTR: ["href", "title", "alt", "src", "class"],
+  ALLOW_DATA_ATTR: false,
+  SANITIZE_NAMED_PROPS: true,
+};
+
 // External images never load from their own site (that would tell it who
 // reads the message): the sender captured them into the encrypted message
 // (payload "i"), and the src is parked in data-ext-src before the browser
-// can request it.
+// can request it. Also restrict class to hljs language-* on <code> only.
 DOMPurify.addHook("afterSanitizeAttributes", function (node) {
+  if (node.hasAttribute && node.hasAttribute("class")) {
+    if (node.tagName === "CODE") {
+      var kept = (node.getAttribute("class") || "").split(/\s+/).filter(function (c) {
+        return /^language-[a-z0-9_+-]+$/i.test(c);
+      });
+      if (kept.length) node.setAttribute("class", kept.join(" "));
+      else node.removeAttribute("class");
+    } else {
+      node.removeAttribute("class");
+    }
+  }
   if (node.tagName !== "IMG") return;
   var src = node.getAttribute("src") || "";
   if (/^(data:image\/|blob:)/i.test(src)) return;
@@ -1023,7 +1069,7 @@ DOMPurify.addHook("afterSanitizeAttributes", function (node) {
 });
 
 function renderMarkdown(bodyEl, raw, imgs) {
-  bodyEl.innerHTML = DOMPurify.sanitize(marked.parse(applyEmoji(raw)));
+  bodyEl.innerHTML = DOMPurify.sanitize(marked.parse(applyEmoji(raw)), MSG_PURIFY_CONFIG);
   bodyEl.querySelectorAll("pre code").forEach(function (code) { hljs.highlightElement(code); });
   collapseLongCode(bodyEl);
   decorateMentions(bodyEl);
@@ -1156,9 +1202,13 @@ function decorateMentions(root) {
       var me = BROADCAST.indexOf(who) >= 0 || (S.me && who.toLowerCase() === S.me.toLowerCase());
       if (me) span.classList.add("me");
       if (BROADCAST.indexOf(who) < 0) {
-        span.dataset.act = "user-card";
-        span.dataset.user = who;
         span.setAttribute("role", "button");
+        (function (targetUser) {
+          span.addEventListener("click", function (ev) {
+            ev.preventDefault();
+            showUserCard(targetUser);
+          });
+        })(who);
       }
       span.textContent = "@" + (BROADCAST.indexOf(who) >= 0 ? who : who);
       frag.appendChild(span);
@@ -1222,7 +1272,7 @@ function renderReactions(card, reactions) {
     bar.classList.remove("has-reactions");
     return;
   }
-  Promise.all(tags.map(function (tag) { return reactionEmoji(ch, env.e, id, reactions[tag].enc); })).then(function (emojis) {
+  Promise.all(tags.map(function (tag) { return reactionEmoji(ch, env.e, id, reactions[tag].enc, tag); })).then(function (emojis) {
     if (bar._seq !== seq) return;
     bar.innerHTML = "";
     tags.forEach(function (tag, i) {
@@ -1252,13 +1302,20 @@ function renderReactions(card, reactions) {
 
 // reactionEmoji decrypts a reaction with the message's epoch key (or, after
 // an edit under a newer key, any other epoch this device holds).
-function reactionEmoji(ch, epoch, msgId, enc) {
+function reactionEmoji(ch, epoch, msgId, enc, expectedTag) {
   var epochs = [epoch].concat(Array.from((S.wrapped.get(ch.id) || new Map()).keys()).filter(function (e) { return e !== epoch; }));
   var attempt = function (i) {
     if (i >= epochs.length) return Promise.resolve(null);
     return keyFor(ch.id, epochs[i]).then(function (key) {
       if (!key) return attempt(i + 1);
-      return E2E.decryptReaction(key, msgId, enc).catch(function () { return attempt(i + 1); });
+      return E2E.decryptReaction(key, msgId, enc).then(function (emoji) {
+        // I-8: reject spoofed or malformed reactions whose HMAC tag does not match.
+        if (typeof emoji !== "string" || !emoji || emoji.length > 32 || /[\x00-\x1f\x7f]/.test(emoji)) return null;
+        if (!expectedTag) return emoji;
+        return E2E.reactionTag(key, msgId, emoji).then(function (actualTag) {
+          return actualTag === expectedTag ? emoji : null;
+        });
+      }, function () { return attempt(i + 1); });
     });
   };
   return attempt(0);
@@ -2480,15 +2537,21 @@ function buildPreview(e, key, collapsed) {
       p.replaceWith(f);
     }));
     body.appendChild(link());
-  } else if (kind === "media" && typeof e.v === "string" && /^\/media\/p\?/.test(e.v)) {
+  } else if (kind === "media" && typeof e.v === "string" && (/^https?:\/\//i.test(e.v) || /^\/media\/p\?/.test(e.v))) {
     body.appendChild(player(function (p) {
-      var v = document.createElement("video");
-      v.className = "preview-video";
-      v.controls = true;
-      v.autoplay = true;
-      v.playsInline = true;
-      v.src = e.v;
-      p.replaceWith(v);
+      var mount = function (src) {
+        var v = document.createElement("video");
+        v.className = "preview-video";
+        v.controls = true;
+        v.autoplay = true;
+        v.playsInline = true;
+        v.src = src;
+        p.replaceWith(v);
+      };
+      if (/^\/media\/p\?/.test(e.v)) return mount(e.v);
+      apiPost("/media/sign", { url: e.v }).then(function (res) {
+        if (res && res.url) mount(res.url);
+      }).catch(function () { toast("Could not load video", "error"); });
     }));
     body.appendChild(link());
     if (desc) body.appendChild(el("p", "preview-desc", desc));
@@ -2746,12 +2809,13 @@ function handleComposerKey(comp, e) {
 
 // sealFor encrypts a payload for a channel (parent: thread root or 0) with
 // its current key, making the key first if the channel has none or needs a
-// new one after someone left.
-function sealFor(ch, parent, payload) {
+// new one after someone left. meta may supply { uuid, seq } for edits (HYT-19).
+function sealFor(ch, parent, payload, meta) {
   return readyKey(ch).then(function (r) {
     return E2E.encryptMessage({
       key: r.key, signKey: S.ident.sign, channel: ch.id, epoch: r.epoch,
       parent: parent || 0, senderKey: S.ident.keyId, payload: payload,
+      uuid: meta && meta.uuid, seq: meta && meta.seq,
     });
   });
 }
@@ -2810,7 +2874,8 @@ function send(comp) {
     comp.sending = true;
     payloadExtras(comp, txt, { imgs: origBody && origBody._imgs })
       .then(function (extra) {
-        return sealFor(t.ch, orig ? orig.parent || 0 : t.parent, Object.assign({ t: txt, a: (origBody && origBody._att) || [] }, extra));
+        var meta = origBody && origBody._uuid ? { uuid: origBody._uuid, seq: (origBody._seq || 0) + 1 } : null;
+        return sealFor(t.ch, orig ? orig.parent || 0 : t.parent, Object.assign({ t: txt, a: (origBody && origBody._att) || [] }, extra), meta);
       })
       .then(function (content) {
         wsSend("editMessage", { id: id, content: content });
@@ -2969,7 +3034,9 @@ function addWrapped(rows) {
 }
 
 // keyFor resolves a channel's key of one epoch; null if this device doesn't
-// have it (yet) or it doesn't open.
+// have it (yet) or it doesn't open. An unwrappable share is rejected so the
+// server drops the poisoned row and asks honest members to re-share (HYT-05b).
+var rejectedShares = new Set();
 function keyFor(chId, epoch) {
   var id = chId + ":" + epoch;
   if (S.keyCache.has(id)) return S.keyCache.get(id);
@@ -2979,16 +3046,36 @@ function keyFor(chId, epoch) {
   var p = E2E.unwrapChannelKey(S.ident.dh, sender.dh, row.wrapped,
     { channel: chId, epoch: epoch, sender: row.sender, recipient: row.recipient })
     .then(E2E.channelKey)
-    .catch(function () { return null; });
+    .catch(function () {
+      var rk = chId + ":" + epoch + ":" + row.sender;
+      if (!rejectedShares.has(rk)) {
+        rejectedShares.add(rk);
+        if (S.wrapped.has(chId) && S.wrapped.get(chId).get(epoch) === row) {
+          S.wrapped.get(chId).delete(epoch);
+          S.keyCache.delete(id);
+        }
+        wsSend("rejectKeyShare", { channel: chId, epoch: epoch, sender: row.sender });
+      }
+      return null;
+    });
   S.keyCache.set(id, p);
   return p;
 }
 
+function isChannelMember(ch, name) {
+  if (!ch || !name) return false;
+  if (ch.kind === "channel") return S.users.has(name);
+  return (ch.members || []).indexOf(name) >= 0;
+}
+
 // memberRecipients: the current identity of every member who set up their account.
-function memberRecipients(ch) {
+// Skips members whose identity key changed until explicitly approved (HYT-01b),
+// unless includeChanged is true.
+function memberRecipients(ch, includeChanged) {
   var names = ch.kind === "channel" ? Array.from(S.users.keys()) : (ch.members || []);
   var out = [];
   names.forEach(function (n) {
+    if (!includeChanged && n !== S.me && keyChanged(n)) return;
     var k = currentKeyOf(n);
     if (k) out.push({ name: n, id: k.id, dh: k.dh });
   });
@@ -3074,36 +3161,107 @@ function onChannelKeys(ev) {
 function onKeyRequests(ev) {
   S.requests = ev.requests || [];
   scheduleFulfil();
+  renderKeyApprovalBanner();
 }
 
-// scheduleFulfil shares the keys of our channels with members who asked for
-// them (new members, a reset account): every epoch this device holds,
-// wrapped for their identity. Members race; the server keeps one copy.
+// scheduleFulfil shares the keys of our channels with brand-new members who
+// asked for them: every epoch this device holds, wrapped for their identity.
+// Never auto-shares with a previously pinned user whose identity key changed
+// (HYT-01b) — those require explicit user approval in renderKeyApprovalBanner.
 var sharing = new Set();
 function scheduleFulfil() {
-  if (!S.ident) return;
+  if (!S.ident || !S.pinsReady) return;
   S.requests.forEach(function (r) {
     var id = r.channel + ":" + r.key;
+    var ch = S.channels.get(r.channel);
     var owner = S.keyOwner.get(r.key);
-    if (sharing.has(id) || !owner || !S.wrapped.has(r.channel)) return;
+    var cur = owner && currentKeyOf(owner.name);
+    if (sharing.has(id) || !ch || !owner || !cur || cur.id !== r.key || !S.wrapped.has(r.channel)) return;
+    if (!isChannelMember(ch, owner.name)) return;
+    if (owner.name !== S.me && keyChanged(owner.name)) return;
     sharing.add(id);
     setTimeout(function () {
       var still = S.requests.some(function (x) { return x.channel === r.channel && x.key === r.key; });
       var done = function () { setTimeout(function () { sharing.delete(id); }, 15000); };
       if (!still) { sharing.delete(id); return; }
-      var epochs = Array.from(S.wrapped.get(r.channel).keys());
-      Promise.all(epochs.map(function (e) {
-        return keyFor(r.channel, e).then(function (k) {
-          if (!k) return null;
-          return E2E.wrapChannelKey(S.ident.dh, owner.dh, k.raw, { channel: r.channel, epoch: e, sender: S.ident.keyId, recipient: r.key })
-            .then(function (w) { return { epoch: e, recipient: r.key, wrapped: w }; });
-        });
-      })).then(function (keys) {
-        keys = keys.filter(Boolean);
-        if (keys.length) wsSend("shareKeys", { channel: r.channel, keys: keys });
-      }).catch(function () {}).then(done);
+      if (owner.name !== S.me && keyChanged(owner.name)) { sharing.delete(id); return; }
+      shareHistoryFor(r.channel, r.key, owner).catch(function () {}).then(done);
     }, 200 + Math.random() * 1500);
   });
+}
+
+function shareHistoryFor(chId, keyId, owner) {
+  if (!S.ident || !S.wrapped.has(chId)) return Promise.resolve();
+  var epochs = Array.from(S.wrapped.get(chId).keys());
+  return Promise.all(epochs.map(function (e) {
+    return keyFor(chId, e).then(function (k) {
+      if (!k) return null;
+      return E2E.wrapChannelKey(S.ident.dh, owner.dh, k.raw, { channel: chId, epoch: e, sender: S.ident.keyId, recipient: keyId })
+        .then(function (w) { return { epoch: e, recipient: keyId, wrapped: w }; });
+    });
+  })).then(function (keys) {
+    keys = keys.filter(Boolean);
+    if (keys.length) wsSend("shareKeys", { channel: chId, keys: keys });
+  });
+}
+
+function acceptChangedPin(name) {
+  var p = S.pins[name];
+  if (p) {
+    delete p.changed;
+    S.pins[name] = p;
+    Keystore.savePins(S.me, S.pins);
+  }
+}
+
+function renderKeyApprovalBanner() {
+  var el = $("key-approval-banner");
+  if (!el) return;
+  var ch = currentChannel();
+  if (!ch || !S.pinsReady || !S.wrapped.has(ch.id)) { el.hidden = true; return; }
+  var pending = [];
+  var seen = new Set();
+  S.requests.forEach(function (r) {
+    if (r.channel !== ch.id) return;
+    var owner = S.keyOwner.get(r.key);
+    var cur = owner && currentKeyOf(owner.name);
+    if (!owner || !cur || cur.id !== r.key || owner.name === S.me) return;
+    if (!isChannelMember(ch, owner.name) || !keyChanged(owner.name)) return;
+    if (seen.has(owner.name)) return;
+    seen.add(owner.name);
+    pending.push({ channel: r.channel, key: r.key, name: owner.name });
+  });
+  if (!pending.length) { el.hidden = true; return; }
+  var p = pending[0];
+  var shown = displayName(p.name);
+  el.innerHTML =
+    '<span>' + WARN_SVG + ' <b>' + esc(shown) + '</b> (@' + esc(p.name) + ")'s security key changed. Keys are not shared automatically until you approve." +
+    (pending.length > 1 ? " (+" + (pending.length - 1) + " more)" : "") + '</span>' +
+    '<span class="security-banner-actions">' +
+    '<button type="button" class="btn btn-sm" data-act="verify-user" data-user="' + esc(p.name) + '">Compare safety number</button>' +
+    '<button type="button" class="btn btn-sm btn-accent" data-act="approve-key-new" data-channel="' + p.channel + '" data-key="' + p.key + '" data-user="' + esc(p.name) + '">Share new messages only</button>' +
+    '<button type="button" class="btn btn-sm" data-act="approve-key-history" data-channel="' + p.channel + '" data-key="' + p.key + '" data-user="' + esc(p.name) + '">Share full history</button>' +
+    '</span>';
+  el.hidden = false;
+}
+
+function onSetupNotice(ev) {
+  S.setupNoticeAt = ev.ts || Math.floor(Date.now() / 1000);
+  S.setupNoticeBy = ev.actor || "an admin";
+  renderSetupNotice();
+}
+
+function renderSetupNotice() {
+  var el = $("setup-notice-banner");
+  if (!el) return;
+  if (!S.setupNoticeAt) { el.hidden = true; return; }
+  var when = fmtFull(S.setupNoticeAt * 1000);
+  var by = S.setupNoticeBy ? "@" + S.setupNoticeBy : "an admin";
+  el.innerHTML =
+    '<span>' + WARN_SVG + ' <b>Security alert:</b> ' + esc(by) + ' generated a password setup link for your account on ' + esc(when) +
+    '. If you did not request this, change your password and review your 2FA settings.</span>' +
+    '<span class="security-banner-actions"><button type="button" class="btn btn-sm" data-act="dismiss-setup-notice">Dismiss</button></span>';
+  el.hidden = false;
 }
 
 function onUser(ev) {
@@ -3146,12 +3304,14 @@ function checkPins() {
       }
     });
     S.pins = pins;
+    S.pinsReady = true;
     Keystore.savePins(S.me, pins);
     changed.forEach(function (n) {
       toast(n + "'s security key changed. Compare safety numbers to be sure it's really them.", "warn");
     });
     renderSidebar();
     renderHeader();
+    scheduleFulfil();
   });
 }
 
@@ -4105,7 +4265,13 @@ function submitChangePassword(e) {
         return E2E.accountFor(S.me, next, { priv: u.priv, pubDH: pub.pubDH, pubSign: pub.pubSign });
       }).then(function (acc) { return apiPost("/auth/change-password", Object.assign({ old: u.auth }, acc)); });
     })
-    .then(function () {
+    .then(function (res) {
+      if (res && res.csrf) {
+        var m = document.querySelector('meta[name="csrf-token"]');
+        if (m) m.setAttribute("content", res.csrf);
+        var li = document.querySelector('#logout-form input[name="csrf"]');
+        if (li) li.value = res.csrf;
+      }
       closeModals();
       toast("Password changed", "success");
     })
@@ -4413,6 +4579,7 @@ function openAdmin(tab) {
     } else {
       dialog("Admin", html, null, "Close", "large");
     }
+    if (adminTab === "reports") verifyAdminReports(st.reports);
   }).catch(function (err) { toast(err.message, "error"); });
 }
 
@@ -4425,19 +4592,21 @@ var ADMIN_VIEWS = {
   users: function (st) {
     var rows = st.users.map(function (u) {
       var me = u.name === S.me;
-      var tags = (u.admin ? '<span class="admin-tag">admin</span>' : "") +
+      var tags = (u.owner ? '<span class="admin-tag">owner</span>' : "") +
+        (u.admin ? '<span class="admin-tag">admin</span>' : "") +
         (u.disabled ? '<span class="admin-tag warn">disabled</span>' : "") +
         (u.pending ? '<span class="admin-tag">not set up</span>' : "") +
         (u.mfa ? '<span class="admin-tag">2FA</span>' : "");
       var full = u.nickname || u.fullName;
+      var admFlag = u.admin ? "1" : "0";
       var acts = [];
-      if (!me) acts.push(adminBtn("admin-user", u.admin ? "Remove admin" : "Make admin", { id: u.id, op: u.admin ? "demote" : "promote", name: u.name }));
-      else if (!u.admin) acts.push(adminBtn("admin-user", "Make admin", { id: u.id, op: "promote", name: u.name }));
-      acts.push(adminBtn("admin-user", "Setup link", { id: u.id, op: "setup-link", name: u.name }));
-      if (u.mfa) acts.push(adminBtn("admin-user", "Reset 2FA", { id: u.id, op: "reset-mfa", name: u.name }));
+      if (!me) acts.push(adminBtn("admin-user", u.admin ? "Remove admin" : "Make admin", { id: u.id, op: u.admin ? "demote" : "promote", name: u.name, admin: admFlag }));
+      else if (!u.admin) acts.push(adminBtn("admin-user", "Make admin", { id: u.id, op: "promote", name: u.name, admin: admFlag }));
+      acts.push(adminBtn("admin-user", "Setup link", { id: u.id, op: "setup-link", name: u.name, admin: admFlag }));
+      if (u.mfa && !me) acts.push(adminBtn("admin-user", "Reset 2FA", { id: u.id, op: "reset-mfa", name: u.name, admin: admFlag }));
       if (!me) {
-        acts.push(adminBtn("admin-user", u.disabled ? "Enable" : "Disable", { id: u.id, op: u.disabled ? "enable" : "disable", name: u.name }));
-        acts.push(adminBtn("admin-user", "Delete", { id: u.id, op: "delete", name: u.name }, true));
+        acts.push(adminBtn("admin-user", u.disabled ? "Enable" : "Disable", { id: u.id, op: u.disabled ? "enable" : "disable", name: u.name, admin: admFlag }));
+        acts.push(adminBtn("admin-user", "Delete", { id: u.id, op: "delete", name: u.name, admin: admFlag }, true));
       }
       return '<div class="admin-row"><div class="admin-who">' + avatarHTML(u.name, "avatar-xs") +
         "<div><b>" + esc(full || u.name) + "</b>" + (full ? ' <small class="people-handle">@' + esc(u.name) + "</small>" : "") + (me ? " (you)" : "") +
@@ -4474,7 +4643,8 @@ var ADMIN_VIEWS = {
       var where = r.channelName.charAt(0) === "(" ? r.channelName : "#" + r.channelName;
       return '<div class="admin-report' + (open ? "" : " muted") + '">' +
         '<div class="admin-sub"><b>' + esc(displayName(r.author)) + "</b> in " + esc(where) + " · reported by " + esc(displayName(r.reporter)) +
-        " · " + esc(relTime(r.createdAt * 1000)) + "</div>" +
+        " · " + esc(relTime(r.createdAt * 1000)) +
+        ' <span class="admin-tag" data-report-verify="' + r.id + '">reporter-submitted (unverified)</span></div>' +
         '<blockquote class="report-quote">' + esc(r.content || "(no text)") + "</blockquote>" +
         '<div class="admin-sub">Reason: ' + esc(r.reason) + "</div>" +
         (open
@@ -4519,17 +4689,57 @@ var ADMIN_VIEWS = {
 var ADMIN_CONFIRM = {
   delete: ["Delete @%s?", "Their account, keys, profile and 1:1 conversations are removed. Their messages in channels and groups stay, shown as from a deleted user. This can't be undone.", "Delete"],
   disable: ["Disable @%s?", "They are logged out everywhere and can't sign in until an admin enables the account again.", "Disable"],
+  enable: ["Enable @%s?", "They will be able to sign in again.", "Enable"],
   "reset-mfa": ["Reset 2FA of @%s?", "Their authenticator app, security keys and backup codes are removed and they are logged out.", "Reset"],
+  promote: ["Make @%s an admin?", "They will gain access to the admin panel, user management and server settings.", "Promote"],
   demote: ["Remove admin role of @%s?", "They keep their account but lose access to this panel.", "Remove"],
+  "setup-link": ["Create setup link for @%s?", "Generates a one-time password setup link and notifies the user.", "Create link"],
 };
+
+function verifyAdminReports(reports) {
+  (reports || []).forEach(function (r) {
+    if (!r.envelope || !r.channelId) return;
+    var env = E2E.parseEnvelope(r.envelope);
+    if (!env || !hasWrapped(r.channelId, env.e)) return;
+    keyFor(r.channelId, env.e).then(function (key) {
+      if (!key) return;
+      var owner = S.keyOwner.get(env.k);
+      var signPub = owner && owner.name === r.author ? owner.sign : null;
+      return E2E.decryptMessage({ content: r.envelope, key: key, channel: r.channelId, parent: r.parentId || 0, signPub: signPub });
+    }).then(function (dec) {
+      if (!dec || !dec.payload) return;
+      var badge = document.querySelector('[data-report-verify="' + r.id + '"]');
+      if (!badge) return;
+      var actual = typeof dec.payload.t === "string" ? dec.payload.t : "";
+      if (dec.verified && actual === (r.content || "")) {
+        badge.textContent = "verified against channel ciphertext";
+        badge.className = "admin-tag";
+      } else {
+        badge.textContent = "mismatch with channel ciphertext!";
+        badge.className = "admin-tag warn";
+      }
+    }).catch(function () {});
+  });
+}
 
 function adminUser(el) {
   var op = el.dataset.op, name = el.dataset.name;
-  var c = ADMIN_CONFIRM[op];
-  var ask = c ? confirmDialog(c[0].replace("%s", name), c[1], c[2]) : Promise.resolve(true);
-  ask.then(function (ok) {
-    if (!ok) return openAdmin();
-    return apiPost("/admin/user", { id: Number(el.dataset.id), action: op }).then(function (res) {
+  var needStepUp = op === "promote" || op === "demote" || el.dataset.admin === "1";
+  var c = ADMIN_CONFIRM[op] || ["Confirm action on @%s?", "Proceed with " + op + "?", "Confirm"];
+  var ask = needStepUp
+    ? dialog(c[0].replace("%s", name),
+        '<p class="modal-text">' + esc(c[1]) + '</p>' +
+        '<label class="auth-field"><span>Your password (required)</span><input class="auth-input" type="password" name="pw" autocomplete="current-password" required></label>',
+        c[2]).then(function (f) {
+          if (!f) return null;
+          return apiPost("/auth/prelogin", { username: S.me })
+            .then(function (p) { return E2E.deriveAccount(f.pw.value, p.salt, p.kdf); })
+            .then(function (a) { return { auth: a.auth }; });
+        })
+    : confirmDialog(c[0].replace("%s", name), c[1], c[2]).then(function (ok) { return ok ? {} : null; });
+  ask.then(function (extra) {
+    if (!extra) return openAdmin();
+    return apiPost("/admin/user", Object.assign({ id: Number(el.dataset.id), action: op }, extra)).then(function (res) {
       if (res && res.link) return showSetupLink(name, res.link);
       toast("Done", "success");
       openAdmin();
@@ -4570,8 +4780,12 @@ function adminChannel(el) {
   } else if (op === "archive") {
     ask = confirmDialog("Archive #" + name + "?", "It disappears for everyone, messages included, until an admin restores it.", "Archive")
       .then(function (ok) { return ok ? {} : null; });
+  } else if (op === "restore") {
+    ask = confirmDialog("Restore #" + name + "?", "The channel and its messages become visible to members again.", "Restore")
+      .then(function (ok) { return ok ? {} : null; });
   } else {
-    ask = Promise.resolve({});
+    ask = confirmDialog("Confirm channel action?", "Run " + op + " on #" + name + "?", "Confirm")
+      .then(function (ok) { return ok ? {} : null; });
   }
   ask.then(function (extra) {
     if (!extra) return openAdmin();
@@ -4586,7 +4800,7 @@ function adminReport(el) {
   var op = el.dataset.op;
   var ask = op === "remove"
     ? confirmDialog("Remove this message?", "It is deleted for everyone (with its replies, if it starts a thread).", "Remove")
-    : Promise.resolve(true);
+    : confirmDialog("Dismiss this report?", "The message stays and the report is marked resolved.", "Dismiss");
   ask.then(function (ok) {
     if (!ok) return openAdmin();
     return apiPost("/admin/report", { id: Number(el.dataset.id), action: op }).then(function () { openAdmin(); });
@@ -4595,10 +4809,13 @@ function adminReport(el) {
 
 document.addEventListener("change", function (e) {
   var sel = e.target.closest && e.target.closest("[data-admin-setting]");
-  if (!sel) return;
-  apiPost("/admin/setting", { name: sel.dataset.adminSetting, value: sel.value })
-    .then(function () { toast("Saved", "success"); openAdmin(); })
-    .catch(function (err) { toast(err.message, "error"); openAdmin(); });
+  if (!sel || sel.closest(".msg-body")) return;
+  var name = sel.dataset.adminSetting, val = sel.value;
+  confirmDialog("Change server setting?", "Set \"" + name + "\" to \"" + val + "\"?", "Save").then(function (ok) {
+    if (!ok) return openAdmin();
+    return apiPost("/admin/setting", { name: name, value: val })
+      .then(function () { toast("Saved", "success"); openAdmin(); });
+  }).catch(function (err) { toast(err.message, "error"); openAdmin(); });
 });
 
 // mfaGate: the server requires MFA and this account has none. Only setting
@@ -5104,6 +5321,41 @@ var ACTIONS = {
   profile: openProfile,
   "verify-dm": function () { var p = dmPeer(currentChannel()); if (p) verifyUser(p); },
   "verify-user": function (el) { closeModals(); verifyUser(el.dataset.user); },
+  "approve-key-new": function (el) {
+    var chId = Number(el.dataset.channel), name = el.dataset.user;
+    var ch = S.channels.get(chId);
+    if (!ch) return;
+    confirmDialog("Share new messages with @" + name + "?",
+      "This accepts @" + name + "'s new security key and starts a fresh key epoch so they can read new messages only (past history stays unread for this new key).",
+      "Share new messages").then(function (ok) {
+      if (!ok) return;
+      acceptChangedPin(name);
+      renderHeader();
+      renderSidebar();
+      return rotate(ch).then(function () { toast("New epoch shared with @" + name, "success"); });
+    }).catch(function (err) { toast(err.message || "Could not rotate key", "error"); });
+  },
+  "approve-key-history": function (el) {
+    var chId = Number(el.dataset.channel), keyId = Number(el.dataset.key), name = el.dataset.user;
+    var owner = S.keyOwner.get(keyId);
+    if (!owner) return;
+    confirmDialog("Share full history with @" + name + "?",
+      "This accepts @" + name + "'s new security key and shares all historical keys for this conversation. Only do this after verifying their safety number.",
+      "Share full history").then(function (ok) {
+      if (!ok) return;
+      acceptChangedPin(name);
+      renderHeader();
+      renderSidebar();
+      return shareHistoryFor(chId, keyId, owner).then(function () { toast("History keys shared with @" + name, "success"); });
+    }).catch(function (err) { toast(err.message || "Could not share keys", "error"); });
+  },
+  "dismiss-setup-notice": function () {
+    apiPost("/auth/dismiss-setup-notice", {}).then(function () {
+      S.setupNoticeAt = 0;
+      S.setupNoticeBy = "";
+      renderSetupNotice();
+    }).catch(function (err) { toast(err.message || "Could not dismiss notice", "error"); });
+  },
   "toggle-verify": function (el) {
     var u = el.dataset.user;
     if (u) {
@@ -5166,7 +5418,7 @@ var ACTIONS = {
 
 document.addEventListener("click", function (e) {
   var el = e.target.closest("[data-act]");
-  if (!el) {
+  if (!el || el.closest(".msg-body")) {
     if (!e.target.closest(".menu-wrap")) closeMenus();
     return;
   }
@@ -5218,6 +5470,7 @@ document.addEventListener("DOMContentLoaded", function () {
     return;
   }
   if (S.mfaRequired) return mfaGate();
+  renderSetupNotice();
   loadEmojiData().then(function () {
     S.channels.forEach(function (ch) { if (ch.loaded) rerenderChannel(ch); });
   });

@@ -121,7 +121,14 @@ func RunNamed(token, domain string, onURL func(string)) error {
 
 func cloudflaredNamedOnce(bin, token, domain string, onURL func(string)) error {
 	cmd := exec.Command(bin, "tunnel", "--no-autoupdate", "run")
-	cmd.Env = append(os.Environ(), "TUNNEL_TOKEN="+token)
+	// I-2: pass a minimal environment so HYTTE_* secrets are not inherited by cloudflared.
+	env := []string{"TUNNEL_TOKEN=" + token}
+	for _, k := range []string{"PATH", "HOME", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"} {
+		if v, ok := os.LookupEnv(k); ok {
+			env = append(env, k+"="+v)
+		}
+	}
+	cmd.Env = env
 	out, err := cmd.StderrPipe()
 	if err != nil {
 		return err

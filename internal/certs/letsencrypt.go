@@ -164,7 +164,7 @@ func (m *LetsEncrypt) obtain(running bool) error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(m.keyFile(), res.PrivateKey, 0o600); err != nil {
+	if err := writeSecretFile(m.keyFile(), res.PrivateKey); err != nil {
 		return err
 	}
 	if err := os.WriteFile(m.certFile(), res.Certificate, 0o644); err != nil {
@@ -197,7 +197,7 @@ func (m *LetsEncrypt) accountKey() (crypto.PrivateKey, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der}), 0o600); err != nil {
+	if err := writeSecretFile(path, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der})); err != nil {
 		return nil, err
 	}
 	return key, nil

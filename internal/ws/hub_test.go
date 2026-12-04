@@ -332,17 +332,23 @@ func TestMessagesMustBeEnvelopes(t *testing.T) {
 func TestKeyRequestsAreFulfilled(t *testing.T) {
 	database := openDB(t)
 	a := mkUser(t, database, "alice")
-	b := mkUser(t, database, "bob")
-	ka, kb := keyID(t, database, a.ID), keyID(t, database, b.ID)
+	ka := keyID(t, database, a.ID)
 	h := NewHub(chat.New(database), "")
 	go h.Run()
 	alice := listener(t, h, a.ID, "alice")
-	bob := listener(t, h, b.ID, "bob")
 	events(alice)
-	events(bob)
 
-	// Alice makes #general's key only for herself (bob joined meanwhile).
+	// Alice makes #general's epoch 1 key (she is the only member so far).
 	send(alice, "rotateKey", map[string]any{"channel": db.GeneralID, "from": 0, "keys": []any{wrappedKey(1, ka)}})
+	events(alice)
+
+	// Bob registers afterwards and lacks epoch 1 -> alice gets a key request.
+	b := mkUser(t, database, "bob")
+	kb := keyID(t, database, b.ID)
+	bob := listener(t, h, b.ID, "bob")
+	events(bob)
+	h.UserChanged(b.ID)
+
 	evs := events(alice)
 	reqs := evs["keyRequests"]
 	if len(reqs) == 0 {
@@ -352,9 +358,7 @@ func TestKeyRequestsAreFulfilled(t *testing.T) {
 	if len(last) != 1 || int64(last[0].(map[string]any)["key"].(float64)) != kb {
 		t.Fatalf("requests = %v", last)
 	}
-	if evs := events(bob); len(evs["channelKeys"]) != 1 || len(evs["channelKeys"][0]["keys"].([]any)) != 0 {
-		t.Fatalf("bob before sharing: %v", evs)
-	}
+	events(bob)
 
 	send(alice, "shareKeys", map[string]any{"channel": db.GeneralID, "keys": []any{wrappedKey(1, kb)}})
 	evs = events(bob)

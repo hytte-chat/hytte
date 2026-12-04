@@ -184,6 +184,13 @@ function handle(wake) {
 self.addEventListener("push", function (e) {
   var wake = null;
   try { wake = e.data && e.data.json(); } catch (_) { /* ignore */ }
+  if (wake && wake.type === "security") {
+    e.waitUntil(self.registration.showNotification("hytte · Security alert", {
+      body: String(wake.text || "Security event on your account"),
+      tag: "hytte-security", icon: ICON, data: { url: "/" },
+    }));
+    return;
+  }
   e.waitUntil(wake && wake.c && wake.m ? handle(wake) : generic());
 });
 

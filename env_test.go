@@ -84,7 +84,7 @@ func TestLoadEnvFile(t *testing.T) {
 	}
 
 	t.Setenv("XDG_CONFIG_HOME", xdgDir)
-	vals, loaded, err := loadEnvFile("", false)
+	vals, loaded, err := loadEnvFile("", false, false)
 	if err != nil {
 		t.Fatalf("loadEnvFile default failed: %v", err)
 	}
@@ -97,21 +97,49 @@ func TestLoadEnvFile(t *testing.T) {
 
 	// Missing default file is ignored silently.
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "missing-xdg"))
-	vals, loaded, err = loadEnvFile("", false)
+	vals, loaded, err = loadEnvFile("", false, false)
 	if err != nil || loaded != "" || vals != nil {
 		t.Errorf("missing default: got (%v, %q, %v), want (nil, \"\", nil)", vals, loaded, err)
 	}
 
 	// Explicit empty path disables loading even if default exists.
 	t.Setenv("XDG_CONFIG_HOME", xdgDir)
-	vals, loaded, err = loadEnvFile("", true)
+	vals, loaded, err = loadEnvFile("", true, false)
 	if err != nil || loaded != "" || vals != nil {
 		t.Errorf("explicit empty: got (%v, %q, %v), want (nil, \"\", nil)", vals, loaded, err)
 	}
 
 	// Explicit missing file returns an error.
-	if _, _, err := loadEnvFile(filepath.Join(tmp, "nope"), true); err == nil {
+	if _, _, err := loadEnvFile(filepath.Join(tmp, "nope"), true, false); err == nil {
 		t.Error("expected error for explicit missing file, got nil")
+	}
+
+	// World-readable env file is rejected unless allowInsecure is true (HYT-06).
+	if err := os.Chmod(envPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := loadEnvFile(envPath, true, false); err == nil {
+		t.Error("expected error for 0644 env file, got nil")
+	}
+	if vals, _, err := loadEnvFile(envPath, true, true); err != nil || vals["HYTTE_DOMAIN"] != "chat.example.com" {
+		t.Errorf("allowInsecure 0644: got (%v, %v), want loaded values", vals, err)
+	}
+}
+
+func TestParseEnvDoesNotEchoSecrets(t *testing.T) {
+	_, err := parseEnv(strings.NewReader("HYTTE_TUNNEL_TOKEN=\"secret\" SUPER_SECRET_TRAIL\n"))
+	if err == nil {
+		t.Fatal("expected parse error")
+	}
+	if strings.Contains(err.Error(), "SUPER_SECRET_TRAIL") {
+		t.Errorf("parse error leaked line content: %v", err)
+	}
+	_, err = parseEnv(strings.NewReader("BAD SECRET_KEY=1\n"))
+	if err == nil {
+		t.Fatal("expected parse error")
+	}
+	if strings.Contains(err.Error(), "SECRET_KEY") {
+		t.Errorf("parse error leaked key content: %v", err)
 	}
 }
 

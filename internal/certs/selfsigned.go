@@ -47,7 +47,7 @@ func SelfSigned(dir, bindIP string) (tls.Certificate, error) {
 	if err != nil {
 		return tls.Certificate{}, err
 	}
-	if err := os.WriteFile(keyFile, keyPEM, 0o600); err != nil {
+	if err := writeSecretFile(keyFile, keyPEM); err != nil {
 		return tls.Certificate{}, err
 	}
 	if err := os.WriteFile(certFile, certPEM, 0o644); err != nil {
@@ -60,6 +60,36 @@ func SelfSigned(dir, bindIP string) (tls.Certificate, error) {
 	log.Printf("Generated self-signed certificate %s", certFile)
 	logFingerprint("self-signed", c.Leaf)
 	return c, nil
+}
+
+// writeSecretFile writes a TLS private key atomically with mode 0600,
+// tightening any pre-existing file (I-9).
+func writeSecretFile(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".key-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		os.Remove(tmpName)
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	return os.Chmod(path, 0o600)
 }
 
 // LoadPair loads a user-supplied certificate and key.

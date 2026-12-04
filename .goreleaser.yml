@@ -12,7 +12,7 @@ builds:
     flags:
       - -trimpath
     ldflags:
-      - -s -w -X main.version={{ .Tag }}
+      - -s -w -X main.version={{ .Tag }} -X hyttechat.com/hytte/internal/update.ReleasePubKeyHex={{ .Env.HYTTE_RELEASE_PUBKEY }}
     mod_timestamp: "{{ .CommitTimestamp }}"
     goos:
       - linux
@@ -60,13 +60,24 @@ checksum:
 #     --certificate-identity-regexp '^https://github.com/hytte-chat/hytte/' \
 #     --certificate-oidc-issuer https://token.actions.githubusercontent.com checksums.txt
 signs:
-  - cmd: cosign
+  - id: cosign
+    cmd: cosign
     signature: "${artifact}.sigstore.json"
     args:
       - sign-blob
       - "--bundle=${signature}"
       - "${artifact}"
       - "--yes"
+    artifacts: checksum
+    output: true
+  - id: ed25519
+    cmd: go
+    signature: "${artifact}.sig"
+    args:
+      - run
+      - ./cmd/signrelease
+      - "${artifact}"
+      - "${signature}"
     artifacts: checksum
     output: true
 

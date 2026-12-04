@@ -122,7 +122,7 @@ func TestProfileRoutes(t *testing.T) {
 			notified++
 		}
 	})
-	h := securityHeaders(mux)
+	h := securityHeaders(false, mux)
 
 	upload := func(imgBytes []byte) string {
 		t.Helper()

@@ -8,16 +8,20 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -29,8 +33,23 @@ const (
 	defaultLatestURL   = "https://api.github.com/repos/hytte-chat/hytte/releases/latest"
 	defaultReleasesURL = "https://api.github.com/repos/hytte-chat/hytte/releases?per_page=50"
 	checksumAsset      = "checksums.txt"
+	checksumSigAsset   = "checksums.txt.sig"
 	maxArchiveBytes    = 200 << 20 // 200 MiB
 )
+
+// ReleasePubKeyHex is the hex-encoded 32-byte Ed25519 public key used to verify
+// checksums.txt.sig on GitHub Releases (HYT-03). Can be overridden at build time
+// with -ldflags "-X hyttechat.com/hytte/internal/update.ReleasePubKeyHex=<64-hex>".
+var ReleasePubKeyHex = "9f9b346f628586ca3897eead99333c386d6b26e420ea8a9e8f575da208718f31"
+
+var allowedHosts = map[string]bool{
+	"api.github.com":                       true,
+	"github.com":                           true,
+	"objects.githubusercontent.com":        true,
+	"release-assets.githubusercontent.com": true,
+}
+
+var ansiRE = regexp.MustCompile(`\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])`)
 
 // Release is the subset of the GitHub Releases API response we use.
 type Release struct {
@@ -49,11 +68,27 @@ type Asset struct {
 
 // Client talks to GitHub Releases. Zero value uses the default GitHub API.
 type Client struct {
-	LatestURL   string
-	ReleasesURL string
-	HTTPClient  *http.Client
-	GOOS        string
-	GOARCH      string
+	LatestURL    string
+	ReleasesURL  string
+	HTTPClient   *http.Client
+	GOOS         string
+	GOARCH       string
+	PubKey       ed25519.PublicKey // overrides ReleasePubKeyHex (tests)
+	AllowAnyHost bool              // allows non-GitHub URLs (tests only)
+}
+
+func (c *Client) pubKey() (ed25519.PublicKey, error) {
+	if c != nil && len(c.PubKey) == ed25519.PublicKeySize {
+		return c.PubKey, nil
+	}
+	if ReleasePubKeyHex == "" {
+		return nil, errors.New("release signature verification key is not configured in this build")
+	}
+	b, err := hex.DecodeString(strings.TrimSpace(ReleasePubKeyHex))
+	if err != nil || len(b) != ed25519.PublicKeySize {
+		return nil, errors.New("invalid embedded release public key")
+	}
+	return ed25519.PublicKey(b), nil
 }
 
 func (c *Client) latestURL() string {
@@ -71,10 +106,42 @@ func (c *Client) releasesURL() string {
 }
 
 func (c *Client) httpClient(timeout time.Duration) *http.Client {
+	var base *http.Client
 	if c != nil && c.HTTPClient != nil {
-		return c.HTTPClient
+		cp := *c.HTTPClient
+		base = &cp
+	} else {
+		base = &http.Client{Timeout: timeout}
 	}
-	return &http.Client{Timeout: timeout}
+	if c == nil || !c.AllowAnyHost {
+		base.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("too many redirects")
+			}
+			return checkDownloadURL(req.URL.String())
+		}
+	}
+	return base
+}
+
+func checkDownloadURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || !allowedHosts[strings.ToLower(u.Hostname())] {
+		return fmt.Errorf("disallowed update download URL: %q", raw)
+	}
+	return nil
+}
+
+func sanitizeTerminal(s string) string {
+	s = ansiRE.ReplaceAllString(s, "")
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r == '\n' || r == '\t' || (r >= 0x20 && r != 0x7f && (r < 0x80 || r > 0x9f)) {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 func (c *Client) goos() string {
@@ -219,16 +286,16 @@ func (c *Client) changelogsBetween(ctx context.Context, current string, target *
 func printChangelogs(out io.Writer, current, target string, notes []Release) {
 	var parts []string
 	for _, n := range notes {
-		body := strings.TrimSpace(n.Body)
+		body := strings.TrimSpace(sanitizeTerminal(n.Body))
 		if body == "" {
 			continue
 		}
-		parts = append(parts, fmt.Sprintf("## %s\n%s", n.TagName, body))
+		parts = append(parts, fmt.Sprintf("## %s\n%s", sanitizeTerminal(n.TagName), body))
 	}
 	if len(parts) == 0 {
 		return
 	}
-	fmt.Fprintf(out, "\nChangelog %s → %s:\n\n%s\n", current, target, strings.Join(parts, "\n\n"))
+	fmt.Fprintf(out, "\nChangelog %s → %s:\n\n%s\n", sanitizeTerminal(current), sanitizeTerminal(target), strings.Join(parts, "\n\n"))
 }
 
 func (c *Client) fetchLatest(ctx context.Context, current string) (*Release, error) {
@@ -247,19 +314,36 @@ func (c *Client) fetchLatest(ctx context.Context, current string) (*Release, err
 }
 
 func (c *Client) fetchChecksum(ctx context.Context, assets []Asset, assetName, current string) ([]byte, error) {
-	var url string
+	pub, err := c.pubKey()
+	if err != nil {
+		return nil, err
+	}
+	var sumURL, sigURL string
 	for _, a := range assets {
-		if a.Name == checksumAsset {
-			url = a.BrowserDownloadURL
-			break
+		switch a.Name {
+		case checksumAsset:
+			sumURL = a.BrowserDownloadURL
+		case checksumSigAsset:
+			sigURL = a.BrowserDownloadURL
 		}
 	}
-	if url == "" {
+	if sumURL == "" {
 		return nil, fmt.Errorf("release has no %s", checksumAsset)
 	}
-	data, err := c.download(ctx, url, current, 30*time.Second, 256<<10)
+	if sigURL == "" {
+		return nil, fmt.Errorf("release has no %s signature", checksumSigAsset)
+	}
+	data, err := c.download(ctx, sumURL, current, 30*time.Second, 256<<10)
 	if err != nil {
 		return nil, fmt.Errorf("downloading %s: %w", checksumAsset, err)
+	}
+	sigRaw, err := c.download(ctx, sigURL, current, 30*time.Second, 4<<10)
+	if err != nil {
+		return nil, fmt.Errorf("downloading %s: %w", checksumSigAsset, err)
+	}
+	sig, err := decodeEd25519Sig(sigRaw)
+	if err != nil || !ed25519.Verify(pub, data, sig) {
+		return nil, fmt.Errorf("release signature verification failed for %s", checksumAsset)
 	}
 	for line := range strings.SplitSeq(string(data), "\n") {
 		fields := strings.Fields(line)
@@ -274,8 +358,27 @@ func (c *Client) fetchChecksum(ctx context.Context, assets []Asset, assetName, c
 	return nil, fmt.Errorf("no checksum for %s in %s", assetName, checksumAsset)
 }
 
-func (c *Client) download(ctx context.Context, url, current string, timeout time.Duration, limit int64) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+func decodeEd25519Sig(raw []byte) ([]byte, error) {
+	if len(raw) == ed25519.SignatureSize {
+		return raw, nil
+	}
+	s := strings.TrimSpace(string(raw))
+	if b, err := base64.StdEncoding.DecodeString(s); err == nil && len(b) == ed25519.SignatureSize {
+		return b, nil
+	}
+	if b, err := hex.DecodeString(s); err == nil && len(b) == ed25519.SignatureSize {
+		return b, nil
+	}
+	return nil, errors.New("invalid signature encoding")
+}
+
+func (c *Client) download(ctx context.Context, rawURL, current string, timeout time.Duration, limit int64) ([]byte, error) {
+	if c == nil || !c.AllowAnyHost {
+		if err := checkDownloadURL(rawURL); err != nil {
+			return nil, err
+		}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -287,14 +390,14 @@ func (c *Client) download(ctx context.Context, url, current string, timeout time
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("HTTP %d from %s", resp.StatusCode, url)
+		return nil, fmt.Errorf("HTTP %d from %s", resp.StatusCode, rawURL)
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
 		return nil, err
 	}
 	if int64(len(data)) > limit {
-		return nil, fmt.Errorf("response from %s exceeds %d bytes", url, limit)
+		return nil, fmt.Errorf("response from %s exceeds %d bytes", rawURL, limit)
 	}
 	return data, nil
 }
@@ -442,11 +545,12 @@ func parseSemver(s string) (semver, bool) {
 }
 
 // isNewer reports whether candidate is strictly newer than current.
+// Non-semver strings are refused (fail closed, HYT-03).
 func isNewer(candidate, current string) bool {
 	a, okA := parseSemver(candidate)
 	b, okB := parseSemver(current)
 	if !okA || !okB {
-		return candidate != "" && candidate != current
+		return false
 	}
 	if a.major != b.major {
 		return a.major > b.major

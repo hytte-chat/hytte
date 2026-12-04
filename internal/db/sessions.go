@@ -16,6 +16,7 @@ const SessionTTL = 30 * 24 * time.Hour
 type Session struct {
 	User
 	CSRFToken string
+	ExpiresAt int64
 }
 
 func randomHex(n int) (string, error) {
@@ -66,11 +67,11 @@ func (d *DB) ValidateSession(token string) (Session, error) {
 	}
 	var s Session
 	err := d.sql.QueryRow(`
-		SELECT u.id, u.username, s.csrf_token
+		SELECT u.id, u.username, s.csrf_token, s.expires_at
 		FROM sessions s JOIN users u ON u.id = s.user_id
 		WHERE s.token_hash = ? AND s.expires_at > ? AND u.disabled = 0`,
 		hashToken(token), time.Now().Unix(),
-	).Scan(&s.ID, &s.Username, &s.CSRFToken)
+	).Scan(&s.ID, &s.Username, &s.CSRFToken, &s.ExpiresAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Session{}, ErrNotFound
 	}
