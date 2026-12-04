@@ -3,15 +3,16 @@
 </p>
 
 <p align="center">
+  <a href="https://docs.hyttechat.com"><img alt="Docs" src="https://img.shields.io/badge/docs-docs.hyttechat.com-88c0d0?style=flat-square&labelColor=2e3440"></a>
   <a href="go.mod"><img alt="Go 1.26+" src="https://img.shields.io/badge/go-1.26%2B-88c0d0?style=flat-square&logo=go&logoColor=white&labelColor=2e3440"></a>
   <a href="LICENSE.md"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-a3be8c?style=flat-square&labelColor=2e3440"></a>
   <img alt="Single binary" src="https://img.shields.io/badge/deploy-one%20binary-ebcb8b?style=flat-square&labelColor=2e3440">
 </p>
 
-**hytte** (Norwegian for *cabin*) is a self-hosted team chat that fits in a single Go binary. No external database, no Docker setup, no account anywhere. Start it, share the link, and your team is chatting. 🏕️
+**hytte** (Norwegian for *cabin*) is a self-hosted, end-to-end encrypted team chat in a single Go binary. No external database, no runtime dependencies, no account anywhere. Start it, share the link, and your team is chatting.
 
 ```sh
-go run github.com/patrickhener/hytte@latest --tunnel
+go run hyttechat.com/hytte@latest --tunnel
 ```
 
 That one line builds hytte, starts it and prints a public `https://` URL your team can open right away.
@@ -19,86 +20,56 @@ That one line builds hytte, starts it and prints a public `https://` URL your te
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/screenshot-light.png">
-    <img src="docs/assets/screenshot-dark.png" alt="hytte chat with markdown, code, emoji and reactions" width="100%">
+    <img src="docs/assets/screenshot-dark.png" alt="hytte chat with channels, DMs, markdown, code and reactions" width="100%">
   </picture>
 </p>
 
-## ✨ Features
+## Highlights
 
-- 💬 **Real-time chat** over WebSockets, with Markdown, syntax-highlighted code, `:emoji:` shortcodes, reactions, and editing your last message with <kbd>↑</kbd>
-- 📎 **Files and images.** Paste images straight into the chat or attach files. Images open in a lightbox
-- 🔒 **End-to-end encryption** (`--e2e`). Messages are encrypted in the browser with a shared room passphrase (AES-GCM, PBKDF2), so the server only stores ciphertext
-- 🌍 **Public URL in one flag** (`--tunnel`), via a Cloudflare quick tunnel or localhost.run. No port forwarding, no account
-- 🔐 **HTTPS your way:** an automatic self-signed certificate, your own certificate, or Let's Encrypt with auto-renewal
-- 👥 **Accounts** with bcrypt passwords, CSRF-protected sessions, and open sign-up or invite-only
-- 🎞️ **`/giphy`** GIF search with your own API key
-- 🔔 **Desktop notifications**, 🌗 **dark and light theme**, 📤 **chat export** as JSON
-- 📦 **One binary** with all assets embedded and SQLite built in (pure Go, no CGO)
+- **End-to-end encrypted, always.** Every channel, private channel, DM and group conversation is encrypted and signed in the browser (X25519, Ed25519, AES-256-GCM, Argon2id). No passphrases to share — your login password unlocks your keys, and the server never sees either. Includes recovery keys and safety numbers. ([Security model](https://docs.hyttechat.com/security/model/))
+- **Team chat fundamentals.** Public and private channels, DMs and group DMs, threads, mentions, Markdown, syntax-highlighted code, reactions, encrypted file uploads, link previews and `/giphy`.
+- **Two-factor authentication.** Authenticator apps (TOTP), security keys, passwordless passkeys (with PRF key unwrap) and backup codes.
+- **Notifications and mobile.** Per-channel rules, encrypted keywords, Web Push decrypted in the service worker, and a responsive PWA you can install on your phone.
+- **On-device search.** Encrypted local index in IndexedDB with filters (`from:`, `in:`, `has:`, `before:`, `after:`, `is:thread`, `mentions:me`).
+- **Admin panel.** Invite-only or open sign-up, one-time setup links, roles, channel management, moderation reports and an audit log.
+- **One static binary.** Embedded web UI, fonts, icons and pure-Go SQLite (no CGO). Built-in self-signed TLS, Let's Encrypt, quick tunnels and named Cloudflare tunnels.
 
-## 🚀 Quickstart
+## Quick start
 
-You need [Go 1.26+](https://go.dev/dl/).
+**Install script** (Linux, macOS, FreeBSD — verifies checksums and cosign signatures):
 
 ```sh
-# Try it locally: http://localhost:8000, then create an account on the login page
-go run github.com/patrickhener/hytte@latest
-
-# Share it with the world: a public HTTPS URL plus end-to-end encryption
-go run github.com/patrickhener/hytte@latest -t --e2e
+curl -fsSL https://raw.githubusercontent.com/hytte-chat/hytte/main/install.sh | sh
+hytte --tunnel
 ```
 
-Or install it:
+**Or with Go 1.26+:**
 
 ```sh
-go install github.com/patrickhener/hytte@latest
-hytte -h
+go install hyttechat.com/hytte@latest
+hytte --tunnel
 ```
 
-## 🛠️ How it works
-
-```mermaid
-flowchart LR
-  B1["🧑‍💻 Browser"] <-- "HTTPS + WebSocket" --> T["🌍 Tunnel<br/>(optional)"]
-  B2["🧑‍💻 Browser"] <-- "HTTP(S) + WebSocket" --> H
-  T <--> H["🏕️ hytte<br/>single Go binary"]
-  H <--> D[("🗄️ SQLite<br/>.hytte/")]
-```
-
-hytte serves the web UI and a WebSocket hub from one process. Messages, users and sessions live in a SQLite database, and uploads are stored next to it in `.hytte/` (change it with `-d`). With `--e2e`, the browser encrypts each message before sending it, so neither the database nor the tunnel ever sees plaintext.
-
-With `--tunnel`, hytte uses [`cloudflared`](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) if it is installed (fast) and falls back to the built-in localhost.run client otherwise (no install needed, but slower).
-
-## ⚙️ Common setups
-
-| Goal | Command |
-|---|---|
-| 🏠 Local network chat | `hytte` |
-| 🌍 Public URL, encrypted | `hytte -t --e2e` |
-| 🔐 HTTPS, self-signed | `hytte --tls` |
-| 🔐 HTTPS, your certificate | `hytte --cert server.crt --key server.key` |
-| 🔐 HTTPS, Let's Encrypt | `hytte -p 443 --lets-encrypt --le-domains chat.example.com` |
-| 🚪 Invite-only | `hytte --open-registration=false`, then `hytte --create-user alice` |
-| 🎞️ GIFs | `GIPHY_API_KEY=… hytte` ([free key](https://developers.giphy.com)) |
-
-Run `hytte -h` for every option.
-
-### 🔐 HTTPS options
-
-- **`--tls`** creates a self-signed certificate once and keeps it in `<data-dir>/tls`, so browsers only ask you to trust it once. The SHA-256 fingerprint is printed at startup so you can check it against your browser.
-- **`--cert` / `--key`** use your own certificate.
-- **`--lets-encrypt`** gets a trusted certificate and renews it in the background. Ports 80 and 443 must reach `--le-http` / `--le-tls` (default 80/443) for the challenge. Use `--le-staging` to test first.
-
-`--tunnel` works with all of them. It connects to hytte over HTTPS and skips certificate checks, which is safe because that connection never leaves the machine.
-
-## 🧱 Building from source
+**Or Docker:**
 
 ```sh
-git clone https://github.com/hytte-chat/hytte && cd hytte
-go build -ldflags "-X main.version=v1.0.0"
+docker run -d --name hytte -p 8000:8000 -v hytte-data:/data ghcr.io/hytte-chat/hytte:latest
 ```
 
-`main.go` holds the CLI; everything else lives in `internal/`. The README banner is rendered from [`docs/assets/banner.svg`](docs/assets/banner.svg) by `docs/assets/render.sh`, and the screenshots come from `docs/assets/screenshots.mjs`.
+> **HTTPS note:** WebCrypto requires a secure origin (`https://` or `http://localhost`). Use `--tunnel`, `--tls`, `--lets-encrypt`, or a reverse proxy when serving over a network.
 
-## 📄 License
+## Documentation
 
-[MIT](LICENSE.md) © Patrick Hener
+Full guides and references live at **[docs.hyttechat.com](https://docs.hyttechat.com/)**:
+
+- [Quick start](https://docs.hyttechat.com/start/quick-start/) & [First steps](https://docs.hyttechat.com/start/first-steps/)
+- [Install](https://docs.hyttechat.com/install/binary/): binary, [Docker](https://docs.hyttechat.com/install/docker/), [Debian/RPM & systemd](https://docs.hyttechat.com/install/systemd/), [HTTPS](https://docs.hyttechat.com/install/https/), [reverse proxy](https://docs.hyttechat.com/install/reverse-proxy/), [Cloudflare tunnel](https://docs.hyttechat.com/install/cloudflare-tunnel/)
+- [Security model](https://docs.hyttechat.com/security/model/) & [How the encryption works](https://docs.hyttechat.com/security/encryption/)
+- [Admin panel](https://docs.hyttechat.com/admin/panel/) & [Operations](https://docs.hyttechat.com/operations/backups/)
+- [Development & testing](https://docs.hyttechat.com/project/development/)
+
+## Security & license
+
+Please report security issues privately — see [`SECURITY.md`](SECURITY.md).
+
+[MIT](LICENSE.md) © 2026 Patrick Hener
