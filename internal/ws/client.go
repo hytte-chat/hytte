@@ -499,16 +499,22 @@ func (c *Client) dispatchReadPump(packet Packet) {
 			return
 		}
 		go func(q string) {
-			gif, err := c.giphy(q)
+			items, err := c.giphyList(q)
 			if err != nil {
 				return
 			}
+			if c.hub.SignMedia != nil {
+				for i := range items {
+					items[i].ProxyURL = c.hub.SignMedia(c.UserID, items[i].Preview)
+				}
+			}
 			c.sendDirect(struct {
-				Type     string `json:"type"`
-				Query    string `json:"query"`
-				URL      string `json:"url"`
-				Markdown string `json:"markdown"`
-			}{"giphyResult", q, gif, giphyMarkdown(q, gif)})
+				Type     string      `json:"type"`
+				Query    string      `json:"query"`
+				URL      string      `json:"url"`
+				Markdown string      `json:"markdown"`
+				Items    []GiphyItem `json:"items"`
+			}{"giphyResult", q, items[0].URL, items[0].Markdown, items})
 		}(in.Query)
 
 	case "report":
@@ -579,23 +585,23 @@ func openEvent(id int64) any {
 	}{"openChannel", id}
 }
 
-// giphy resolves a /giphy query, reporting failures to the sender only.
-func (c *Client) giphy(query string) (string, error) {
+// giphyList resolves a /giphy query into a set of matching GIFs for the picker.
+func (c *Client) giphyList(query string) ([]GiphyItem, error) {
 	if c.hub.giphyKey == "" {
 		c.sendError("Giphy is not enabled on this server")
-		return "", errNoGif
+		return nil, errNoGif
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	gif, err := fetchGiphy(ctx, c.hub.giphyKey, query)
+	items, err := fetchGiphyResults(ctx, c.hub.giphyKey, query, defaultGiphyNum)
 	if err != nil {
 		if !errors.Is(err, errNoGif) {
 			log.Printf("Giphy lookup for %q failed: %v", query, err)
 		}
 		c.sendError("Giphy: " + err.Error())
-		return "", err
+		return nil, err
 	}
-	return gif, nil
+	return items, nil
 }
 
 // sendError shows an error toast to this client only.

@@ -2845,7 +2845,84 @@ function onGiphyResult(msg) {
   var p = pendingGiphy;
   pendingGiphy = null;
   clearTimeout(p.timer);
-  p.resolve(msg.markdown);
+  var items = Array.isArray(msg.items) && msg.items.length
+    ? msg.items
+    : (msg.markdown ? [{ url: msg.url, proxyUrl: msg.url, markdown: msg.markdown }] : []);
+  p.resolve(items);
+}
+
+// pickGiphy opens a modal grid of matching GIFs with full arrow-key navigation.
+// Resolves with the chosen item's markdown, or null if cancelled.
+function pickGiphy(query, items) {
+  if (!items || !items.length) return Promise.resolve(null);
+  if (items.length === 1) return Promise.resolve(items[0].markdown);
+  var html =
+    '<div class="giphy-grid" id="giphy-grid" role="listbox" aria-label="Matching GIFs">' +
+    items.map(function (it, i) {
+      var src = it.proxyUrl || it.preview || it.url;
+      return '<button type="button" class="giphy-tile' + (i === 0 ? " selected" : "") +
+        '" role="option" aria-selected="' + (i === 0 ? "true" : "false") +
+        '" data-idx="' + i + '" title="' + esc(it.title || query) + '">' +
+        '<img src="' + esc(src) + '" alt="' + esc(it.title || query) + '" loading="lazy"></button>';
+    }).join("") +
+    '</div><p class="modal-note giphy-foot">Arrow keys to browse · Enter to send · Esc to cancel · Powered by GIPHY</p>';
+
+  var p = dialog("GIFs for \"" + query + "\"", html, "Send", "Cancel", "large");
+  var grid = $("giphy-grid");
+  var tiles = grid ? Array.from(grid.querySelectorAll(".giphy-tile")) : [];
+  var idx = 0;
+
+  function gridCols() {
+    if (!grid) return 3;
+    var tpl = window.getComputedStyle(grid).gridTemplateColumns || "";
+    var n = tpl.trim().split(/\s+/).filter(Boolean).length;
+    return n > 0 ? n : 3;
+  }
+
+  function select(next) {
+    if (!tiles.length) return;
+    next = Math.max(0, Math.min(tiles.length - 1, next));
+    if (tiles[idx]) {
+      tiles[idx].classList.remove("selected");
+      tiles[idx].setAttribute("aria-selected", "false");
+    }
+    idx = next;
+    tiles[idx].classList.add("selected");
+    tiles[idx].setAttribute("aria-selected", "true");
+    tiles[idx].focus();
+    tiles[idx].scrollIntoView({ block: "nearest" });
+  }
+
+  function submitChoice() {
+    $("dialog-form").requestSubmit ? $("dialog-form").requestSubmit() : $("dialog-ok").click();
+  }
+
+  tiles.forEach(function (tile, i) {
+    tile.addEventListener("click", function () {
+      select(i);
+      submitChoice();
+    });
+  });
+
+  function onKey(e) {
+    if ($("dialog-modal").hidden || !grid || !grid.isConnected) return;
+    var cols = gridCols();
+    if (e.key === "ArrowRight") { e.preventDefault(); select(idx + 1); }
+    else if (e.key === "ArrowLeft") { e.preventDefault(); select(idx - 1); }
+    else if (e.key === "ArrowDown") { e.preventDefault(); select(idx + cols); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); select(idx - cols); }
+    else if (e.key === "Enter" && document.activeElement !== $("dialog-cancel")) {
+      e.preventDefault();
+      submitChoice();
+    }
+  }
+  document.addEventListener("keydown", onKey);
+  if (tiles[0]) tiles[0].focus();
+
+  return p.then(function (f) {
+    document.removeEventListener("keydown", onKey);
+    return f ? items[idx].markdown : null;
+  });
 }
 
 function send(comp) {
@@ -2905,14 +2982,18 @@ function send(comp) {
     var giphyQuery = !comp.pending.length ? giphyCommand(txt) : null;
     comp.sending = true;
     var ready = giphyQuery !== null
-      ? resolveGiphy(giphyQuery).then(function (md) { return { t: md, a: [] }; })
+      ? resolveGiphy(giphyQuery)
+          .then(function (items) { return pickGiphy(giphyQuery, items); })
+          .then(function (md) { return md ? { t: md, a: [] } : null; })
       : Promise.resolve(payload);
     ready
       .then(function (p) {
+        if (!p) return null;
         return payloadExtras(comp, p.t, { giphy: giphyQuery !== null }).then(function (extra) { return Object.assign(p, extra); });
       })
-      .then(function (p) { return sealFor(t.ch, t.parent, p); })
+      .then(function (p) { return p ? sealFor(t.ch, t.parent, p) : null; })
       .then(function (content) {
+        if (!content) { input.focus(); return; }
         wsSend("newMessage", { channel: t.ch.id, parent: t.parent, content: content });
         input.value = "";
         autosize(input);

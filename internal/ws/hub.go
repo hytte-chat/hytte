@@ -37,6 +37,9 @@ type Hub struct {
 	// OnPost, when set before Run, learns about every new message (push
 	// notifications). It must not block.
 	OnPost func(authorID int64, m chat.Message, ch chat.Channel)
+	// SignMedia, when set, signs a same-origin short-lived proxy URL for
+	// Giphy picker previews so browsers never fetch external images directly.
+	SignMedia func(userID int64, rawURL string) string
 }
 
 type userPresence struct {

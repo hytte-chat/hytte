@@ -258,7 +258,11 @@ func Run(cfg Config) error {
 	if err != nil {
 		return fmt.Errorf("media proxy key: %w", err)
 	}
-	mediaRoutes(mux, auth, unfurl.New(database, mediaKey))
+	unfurlSvc := unfurl.New(database, mediaKey)
+	hub.SignMedia = func(userID int64, rawURL string) string {
+		return unfurlSvc.ProxyURLFor(userID, rawURL, 5*time.Minute)
+	}
+	mediaRoutes(mux, auth, unfurlSvc)
 	profileRoutes(mux, auth, database, avatarDir, hub.ProfileChanged)
 	notifyRoutes(mux, &notifyHandlers{auth: auth, db: database, chat: ch, vapid: vapid, changed: hub.SendUser})
 	if err := pwaRoutes(mux, static.version); err != nil {

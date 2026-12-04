@@ -62,3 +62,29 @@ func TestGiphyMarkdown(t *testing.T) {
 		t.Errorf("giphyMarkdown = %q", md)
 	}
 }
+
+func TestFetchGiphyResults(t *testing.T) {
+	mockGiphy(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("limit") != "12" {
+			t.Errorf("limit = %q, want 12", r.URL.Query().Get("limit"))
+		}
+		fmt.Fprint(w, `{"data":[
+			{"title":"Cat 1","images":{"fixed_height":{"url":"https://media1.giphy.com/a.gif"},"fixed_height_small":{"url":"https://media1.giphy.com/a-sm.gif"}}},
+			{"title":"Bad","images":{"fixed_height":{"url":"https://evil.example/bad.gif"}}},
+			{"title":"Cat 2","images":{"fixed_height":{"url":"https://media2.giphy.com/b.gif"}}}
+		]}`)
+	})
+	items, err := fetchGiphyResults(context.Background(), "k", "cat", 12)
+	if err != nil {
+		t.Fatalf("fetchGiphyResults: %v", err)
+	}
+	if len(items) != 2 {
+		t.Fatalf("got %d items, want 2 (foreign URL should be filtered): %+v", len(items), items)
+	}
+	if items[0].URL != "https://media1.giphy.com/a.gif" || items[0].Preview != "https://media1.giphy.com/a-sm.gif" || items[0].Title != "Cat 1" {
+		t.Errorf("item[0] = %+v", items[0])
+	}
+	if items[1].URL != "https://media2.giphy.com/b.gif" || items[1].Preview != "https://media2.giphy.com/b.gif" {
+		t.Errorf("item[1] = %+v (preview should fall back to URL)", items[1])
+	}
+}
