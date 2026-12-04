@@ -1,7 +1,7 @@
 #!/bin/sh
 # Install hytte from the GitHub releases.
 #
-#   curl -fsSL https://raw.githubusercontent.com/hytte-chat/hytte/main/install.sh | sh
+#   curl -fsSL https://hyttechat.com/install.sh | sh
 #
 # Environment:
 #   HYTTE_VERSION      a release tag such as v0.1.0 (default: the latest release)

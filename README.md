@@ -39,7 +39,7 @@ That one line builds hytte, starts it and prints a public `https://` URL your te
 **Install script** (Linux, macOS, FreeBSD — verifies checksums and cosign signatures):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/hytte-chat/hytte/main/install.sh | sh
+curl -fsSL https://hyttechat.com/install.sh | sh
 hytte --tunnel
 ```
 
