@@ -8,9 +8,9 @@ automatically.
 
 ## [Unreleased]
 
-## [0.1.0]
+## [1.0.0] - 2026-12-04
 
-The first release.
+The first stable release.
 
 ### Chat
 - Public and private channels, direct messages and group DMs, threads with
@@ -59,7 +59,8 @@ The first release.
 - Public URL in one flag (`--tunnel`) via a Cloudflare quick tunnel or
   localhost.run, or a named Cloudflare tunnel with your domain.
 - Binaries for Linux, macOS, Windows and FreeBSD; deb/rpm packages with a
-  systemd service; a Docker image; an install script.
+  systemd service; a Docker image; an install script (`https://hyttechat.com/install.sh`).
+- Automatic startup version check and in-place self-updater (`--update`).
 
-[Unreleased]: https://github.com/hytte-chat/hytte/compare/v0.1.0...HEAD
-[0.1.0]: https://github.com/hytte-chat/hytte/releases/tag/v0.1.0
+[Unreleased]: https://github.com/hytte-chat/hytte/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/hytte-chat/hytte/releases/tag/v1.0.0
