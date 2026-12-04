@@ -40,6 +40,7 @@ type PageData struct {
 	PersistChatImages bool
 	Giphy             bool
 	V                 string // static asset version for cache busting
+	AppVersion        string // hytte release/build version shown in the UI
 	MaxUpload         int64
 	// MFARequired: the server requires MFA and this user has none yet; the
 	// app shows only the setup (D10.3 "require MFA").
@@ -82,6 +83,7 @@ func createUser(cfg Config, database *db.DB, username string) error {
 type Config struct {
 	Port             int
 	Bind             string
+	Version          string
 	DataDir          string
 	DBPath           string // default <DataDir>/hytte.db
 	OpenRegistration bool
@@ -415,6 +417,7 @@ func Run(cfg Config) error {
 			PersistChatImages: cfg.PersistImages,
 			Giphy:             cfg.GiphyKey != "",
 			V:                 static.version,
+			AppVersion:        cfg.Version,
 			MaxUpload:         cfg.MaxUpload,
 			MFARequired:       auth.mfaMissing(s.ID),
 		}

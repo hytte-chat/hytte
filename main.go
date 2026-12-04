@@ -160,6 +160,7 @@ func main() {
 	}
 
 	ver := buildVersion()
+	cfg.Version = ver
 	banner.Print(os.Stdout, ver, cfg)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
