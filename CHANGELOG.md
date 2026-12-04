@@ -8,6 +8,11 @@ automatically.
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-04
+
+### Changed
+- `hytte --update` now displays the full changelog for all intermediate releases between your current version and the latest release.
+
 ## [1.0.0] - 2026-12-04
 
 The first stable release.
@@ -62,5 +67,6 @@ The first stable release.
   systemd service; a Docker image; an install script (`https://hyttechat.com/install.sh`).
 - Automatic startup version check and in-place self-updater (`--update`).
 
-[Unreleased]: https://github.com/hytte-chat/hytte/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/hytte-chat/hytte/compare/v1.0.1...HEAD
+[1.0.1]: https://github.com/hytte-chat/hytte/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/hytte-chat/hytte/releases/tag/v1.0.0

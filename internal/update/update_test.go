@@ -106,12 +106,19 @@ func TestCheckAndUpdateTo(t *testing.T) {
 		switch r.URL.Path {
 		case "/latest":
 			_ = json.NewEncoder(w).Encode(Release{
-				TagName: "v1.0.0",
-				Body:    "- First stable release",
+				TagName: "v1.0.2",
+				Body:    "- Bug fixes in 1.0.2",
 				Assets: []Asset{
 					{Name: "hytte_1.0.0_linux_amd64.tar.gz", BrowserDownloadURL: srv.URL + "/archive"},
 					{Name: "checksums.txt", BrowserDownloadURL: srv.URL + "/checksums"},
 				},
+			})
+		case "/releases":
+			_ = json.NewEncoder(w).Encode([]Release{
+				{TagName: "v1.0.2", Body: "- Bug fixes in 1.0.2"},
+				{TagName: "v1.0.2-rc.1", Body: "- RC skipped", Prerelease: true},
+				{TagName: "v1.0.1", Body: "- Improvements in 1.0.1"},
+				{TagName: "v1.0.0", Body: "- Initial release"},
 			})
 		case "/archive":
 			w.Write(archive)
@@ -123,19 +130,25 @@ func TestCheckAndUpdateTo(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := &Client{LatestURL: srv.URL + "/latest", HTTPClient: srv.Client(), GOOS: "linux", GOARCH: "amd64"}
+	c := &Client{
+		LatestURL:   srv.URL + "/latest",
+		ReleasesURL: srv.URL + "/releases",
+		HTTPClient:  srv.Client(),
+		GOOS:        "linux",
+		GOARCH:      "amd64",
+	}
 
 	// Dev builds stay quiet on Check.
 	if got, err := c.Check(context.Background(), "dev-abc123"); err != nil || got != "" {
 		t.Fatalf("dev Check = (%q, %v), want empty", got, err)
 	}
-	// Older version sees v1.0.0.
-	if got, err := c.Check(context.Background(), "v0.1.0"); err != nil || got != "v1.0.0" {
-		t.Fatalf("Check(v0.1.0) = (%q, %v), want v1.0.0", got, err)
+	// Older version sees v1.0.2.
+	if got, err := c.Check(context.Background(), "v1.0.0"); err != nil || got != "v1.0.2" {
+		t.Fatalf("Check(v1.0.0) = (%q, %v), want v1.0.2", got, err)
 	}
 	// Same version sees nothing.
-	if got, err := c.Check(context.Background(), "v1.0.0"); err != nil || got != "" {
-		t.Fatalf("Check(v1.0.0) = (%q, %v), want empty", got, err)
+	if got, err := c.Check(context.Background(), "v1.0.2"); err != nil || got != "" {
+		t.Fatalf("Check(v1.0.2) = (%q, %v), want empty", got, err)
 	}
 
 	target := filepath.Join(t.TempDir(), "hytte")
@@ -144,7 +157,7 @@ func TestCheckAndUpdateTo(t *testing.T) {
 	}
 
 	var out bytes.Buffer
-	if err := c.UpdateTo(context.Background(), "v0.1.0", target, &out); err != nil {
+	if err := c.UpdateTo(context.Background(), "v1.0.0", target, &out); err != nil {
 		t.Fatalf("UpdateTo: %v", err)
 	}
 	got, err := os.ReadFile(target)
@@ -154,13 +167,19 @@ func TestCheckAndUpdateTo(t *testing.T) {
 	if !bytes.Equal(got, newBin) {
 		t.Fatalf("updated binary = %q, want %q", got, newBin)
 	}
-	if !strings.Contains(out.String(), "Updated hytte to v1.0.0") || !strings.Contains(out.String(), "First stable release") {
-		t.Errorf("unexpected output:\n%s", out.String())
+	s := out.String()
+	i1 := strings.Index(s, "## v1.0.1")
+	i2 := strings.Index(s, "## v1.0.2")
+	if i1 < 0 || i2 < 0 || i1 > i2 {
+		t.Errorf("expected v1.0.1 then v1.0.2 in changelog output:\n%s", s)
+	}
+	if strings.Contains(s, "Initial release") || strings.Contains(s, "RC skipped") {
+		t.Errorf("unexpected release in changelog output:\n%s", s)
 	}
 
 	// Tampered checksum must fail and leave target untouched.
 	checksums = strings.Repeat("0", 64) + "  hytte_1.0.0_linux_amd64.tar.gz\n"
-	if err := c.UpdateTo(context.Background(), "v0.1.0", target, &out); err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
+	if err := c.UpdateTo(context.Background(), "v1.0.0", target, &out); err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
 		t.Fatalf("expected checksum mismatch error, got %v", err)
 	}
 }

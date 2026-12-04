@@ -19,22 +19,26 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 )
 
 const (
-	defaultLatestURL = "https://api.github.com/repos/hytte-chat/hytte/releases/latest"
-	checksumAsset    = "checksums.txt"
-	maxArchiveBytes  = 200 << 20 // 200 MiB
+	defaultLatestURL   = "https://api.github.com/repos/hytte-chat/hytte/releases/latest"
+	defaultReleasesURL = "https://api.github.com/repos/hytte-chat/hytte/releases?per_page=50"
+	checksumAsset      = "checksums.txt"
+	maxArchiveBytes    = 200 << 20 // 200 MiB
 )
 
 // Release is the subset of the GitHub Releases API response we use.
 type Release struct {
-	TagName string  `json:"tag_name"`
-	Body    string  `json:"body"`
-	Assets  []Asset `json:"assets"`
+	TagName    string  `json:"tag_name"`
+	Body       string  `json:"body"`
+	Draft      bool    `json:"draft"`
+	Prerelease bool    `json:"prerelease"`
+	Assets     []Asset `json:"assets"`
 }
 
 // Asset is one downloadable file attached to a GitHub release.
@@ -45,10 +49,11 @@ type Asset struct {
 
 // Client talks to GitHub Releases. Zero value uses the default GitHub API.
 type Client struct {
-	LatestURL  string
-	HTTPClient *http.Client
-	GOOS       string
-	GOARCH     string
+	LatestURL   string
+	ReleasesURL string
+	HTTPClient  *http.Client
+	GOOS        string
+	GOARCH      string
 }
 
 func (c *Client) latestURL() string {
@@ -56,6 +61,13 @@ func (c *Client) latestURL() string {
 		return c.LatestURL
 	}
 	return defaultLatestURL
+}
+
+func (c *Client) releasesURL() string {
+	if c != nil && c.ReleasesURL != "" {
+		return c.ReleasesURL
+	}
+	return defaultReleasesURL
 }
 
 func (c *Client) httpClient(timeout time.Duration) *http.Client {
@@ -165,10 +177,58 @@ func (c *Client) UpdateTo(ctx context.Context, current, targetPath string, out i
 	}
 
 	fmt.Fprintf(out, "Updated hytte to %s.\n", rel.TagName)
-	if body := strings.TrimSpace(rel.Body); body != "" {
-		fmt.Fprintf(out, "\nRelease notes (%s):\n%s\n", rel.TagName, body)
-	}
+	notes := c.changelogsBetween(ctx, current, rel)
+	printChangelogs(out, current, rel.TagName, notes)
 	return nil
+}
+
+// changelogsBetween returns all non-draft, non-prerelease releases with
+// current < version <= target, ordered oldest to newest. Falls back to just
+// target if current is a dev build or the releases list can't be fetched.
+func (c *Client) changelogsBetween(ctx context.Context, current string, target *Release) []Release {
+	fallback := []Release{*target}
+	if isDev(current) {
+		return fallback
+	}
+	data, err := c.download(ctx, c.releasesURL(), current, 15*time.Second, 4<<20)
+	if err != nil {
+		return fallback
+	}
+	var all []Release
+	if err := json.Unmarshal(data, &all); err != nil {
+		return fallback
+	}
+	var between []Release
+	for _, r := range all {
+		if r.Draft || r.Prerelease || r.TagName == "" {
+			continue
+		}
+		if isNewer(r.TagName, current) && !isNewer(r.TagName, target.TagName) {
+			between = append(between, r)
+		}
+	}
+	if len(between) == 0 {
+		return fallback
+	}
+	sort.Slice(between, func(i, j int) bool {
+		return isNewer(between[j].TagName, between[i].TagName)
+	})
+	return between
+}
+
+func printChangelogs(out io.Writer, current, target string, notes []Release) {
+	var parts []string
+	for _, n := range notes {
+		body := strings.TrimSpace(n.Body)
+		if body == "" {
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("## %s\n%s", n.TagName, body))
+	}
+	if len(parts) == 0 {
+		return
+	}
+	fmt.Fprintf(out, "\nChangelog %s → %s:\n\n%s\n", current, target, strings.Join(parts, "\n\n"))
 }
 
 func (c *Client) fetchLatest(ctx context.Context, current string) (*Release, error) {
