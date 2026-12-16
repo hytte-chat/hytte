@@ -104,6 +104,11 @@ func (a *authHandlers) currentSession(r *http.Request) (db.Session, string, bool
 func mfaGateAllowed(path string) bool {
 	switch path {
 	case "/", "/auth/mfa", "/auth/logout",
+		// /auth/keys delivers the (already-login-delivered) wrapped key bundle
+		// the browser needs to derive the auth key for the step-up that guards
+		// MFA enrolment. Without it, a user who must set up MFA can never fetch
+		// their keys to do so — the gate would deadlock its own prerequisite.
+		"/auth/keys",
 		"/auth/mfa/totp/begin", "/auth/mfa/totp/finish",
 		"/auth/mfa/webauthn/begin", "/auth/mfa/webauthn/finish", "/auth/mfa/webauthn/prf":
 		return true
