@@ -8,6 +8,14 @@ automatically.
 
 ## [Unreleased]
 
+## [1.0.5] - 2026-12-16
+
+### Security
+- **Session cookie `__Host-` hardening (HYT-18):** On secure connections hytte now honours only the host-only `__Host-hytte-session` cookie. A dead code branch had let the plain `hytte-session` cookie authenticate over HTTPS too, re-opening session fixation from a sibling subdomain or a non-HTTPS origin — the exact vector the `__Host-` prefix exists to close.
+
+### Fixed
+- Enrolling two-factor authentication under `require_mfa` no longer deadlocks. The setup flow fetches the wrapped key bundle (`/auth/keys`) to derive the auth key for the password step-up, but that endpoint was blocked by the require-MFA gate for accounts that had not yet enrolled — so setting up an authenticator app or security key failed with "two-factor authentication required". `/auth/keys` is now reachable while enrolment is pending (it returns only the already-login-delivered wrapped bundle, behind a valid session and CSRF token).
+
 ## [1.0.4] - 2026-12-04
 
 ### Fixed
