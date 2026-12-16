@@ -116,6 +116,18 @@ func (h *Hub) SendUser(userID int64, v any) {
 	h.send(v, map[int64]bool{userID: true})
 }
 
+// BroadcastCustomEmoji announces the updated custom server emoji list to all
+// connected clients (Phase 2.3).
+func (h *Hub) BroadcastCustomEmoji(list []db.CustomEmoji) {
+	if list == nil {
+		list = []db.CustomEmoji{}
+	}
+	h.send(struct {
+		Type  string           `json:"type"`
+		Emoji []db.CustomEmoji `json:"emoji"`
+	}{"customEmoji", list}, nil)
+}
+
 // send queues an event for the given users (nil: everyone).
 func (h *Hub) send(v any, to map[int64]bool) {
 	data, err := json.Marshal(v)
@@ -268,14 +280,17 @@ func (h *Hub) updatePresence(uid int64, name string) {
 // userState is a user as the browser sees it: name, profile metadata,
 // presence and public identity keys (oldest first, the last one current).
 type userState struct {
-	Name     string           `json:"name"`
-	FullName string           `json:"fullName,omitempty"`
-	Nickname string           `json:"nickname,omitempty"`
-	Avatar   string           `json:"avatar,omitempty"`
-	Status   string           `json:"status"`
-	Keys     []db.IdentityKey `json:"keys"`
-	Admin    bool             `json:"admin,omitempty"`
-	Deleted  bool             `json:"deleted,omitempty"`
+	Name            string           `json:"name"`
+	FullName        string           `json:"fullName,omitempty"`
+	Nickname        string           `json:"nickname,omitempty"`
+	Avatar          string           `json:"avatar,omitempty"`
+	StatusEmoji     string           `json:"statusEmoji,omitempty"`
+	StatusText      string           `json:"statusText,omitempty"`
+	StatusExpiresAt int64            `json:"statusExpiresAt,omitempty"`
+	Status          string           `json:"status"`
+	Keys            []db.IdentityKey `json:"keys"`
+	Admin           bool             `json:"admin,omitempty"`
+	Deleted         bool             `json:"deleted,omitempty"`
 }
 
 func toUserState(u db.UserInfo, status string) userState {
@@ -287,14 +302,17 @@ func toUserState(u db.UserInfo, status string) userState {
 		av = "/avatars/" + u.Avatar
 	}
 	return userState{
-		Name:     u.Name,
-		FullName: u.FullName,
-		Nickname: u.Nickname,
-		Avatar:   av,
-		Status:   status,
-		Keys:     u.Keys,
-		Admin:    u.Admin,
-		Deleted:  u.Deleted,
+		Name:            u.Name,
+		FullName:        u.FullName,
+		Nickname:        u.Nickname,
+		Avatar:          av,
+		StatusEmoji:     u.StatusEmoji,
+		StatusText:      u.StatusText,
+		StatusExpiresAt: u.StatusExpiresAt,
+		Status:          status,
+		Keys:            u.Keys,
+		Admin:           u.Admin,
+		Deleted:         u.Deleted,
 	}
 }
 

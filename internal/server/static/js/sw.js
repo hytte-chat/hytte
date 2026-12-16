@@ -158,6 +158,7 @@ function handle(wake) {
     var ch = d.channel, msg = d.message;
     var url = "/" + hashFor(ch, msg.parent || 0);
     return open(d).then(function (r) {
+      if (NotifyRules.isMutedNow && NotifyRules.isMutedNow(d.settings)) return quiet(ch, d.me, url);
       var level = NotifyRules.effectiveLevel(d.settings.push, d.level);
       var text = r && r.payload && typeof r.payload.t === "string" ? r.payload.t : null;
       var kw = text !== null ? NotifyRules.keywordHit(text, r.keywords || []) : "";

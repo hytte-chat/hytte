@@ -53,6 +53,7 @@ type Channel struct {
 	ThreadUnread int `json:"threadUnread,omitempty"`
 	UnreadThread int `json:"unreadThread,omitempty"`
 	LastID       int `json:"lastId,omitempty"`
+	PinCount     int `json:"pinCount,omitempty"`
 
 	memberIDs []int64
 }
@@ -68,11 +69,13 @@ func (c Channel) HasMember(userID int64) bool {
 	return c.Public() || slices.Contains(c.memberIDs, userID)
 }
 
-const channelSelect = `SELECT id, name, kind, topic, key_epoch, rotate_pending FROM channels`
+const channelSelect = `SELECT id, name, kind, topic, key_epoch, rotate_pending,
+	(SELECT COUNT(*) FROM channel_pins cp WHERE cp.channel_id = channels.id)
+	FROM channels`
 
 func scanChannel(sc interface{ Scan(...any) error }) (Channel, error) {
 	var c Channel
-	err := sc.Scan(&c.ID, &c.Name, &c.Kind, &c.Topic, &c.Epoch, &c.Rotate)
+	err := sc.Scan(&c.ID, &c.Name, &c.Kind, &c.Topic, &c.Epoch, &c.Rotate, &c.PinCount)
 	return c, err
 }
 

@@ -94,6 +94,47 @@
       .slice(0, max || 140);
   }
 
+  function parseHHMM(s) {
+    if (typeof s !== "string" || s.length !== 5 || s.charAt(2) !== ":") return -1;
+    var h = Number(s.slice(0, 2)), m = Number(s.slice(3, 5));
+    if (!Number.isInteger(h) || !Number.isInteger(m) || h < 0 || h > 23 || m < 0 || m > 59) return -1;
+    return h * 60 + m;
+  }
+
+  function minutesInTZ(nowMs, tz) {
+    var d = new Date(nowMs);
+    if (tz) {
+      try {
+        var parts = new Intl.DateTimeFormat("en-GB", { timeZone: tz, hour: "2-digit", minute: "2-digit", hour12: false }).formatToParts(d);
+        var h = 0, m = 0;
+        for (var i = 0; i < parts.length; i++) {
+          if (parts[i].type === "hour") h = Number(parts[i].value) % 24;
+          if (parts[i].type === "minute") m = Number(parts[i].value);
+        }
+        return h * 60 + m;
+      } catch (_) { /* fall back to UTC/local below */ }
+    }
+    return d.getUTCHours() * 60 + d.getUTCMinutes();
+  }
+
+  // isMutedNow reports whether DND snooze or scheduled quiet hours suppress
+  // notifications at nowMs (defaults to Date.now()).
+  function isMutedNow(settings, nowMs) {
+    if (!settings) return false;
+    var now = nowMs != null ? Number(nowMs) : Date.now();
+    if (settings.dndUntil > 0 && now < settings.dndUntil) return true;
+    var qh = settings.quietHours;
+    if (qh && qh.enabled) {
+      var start = parseHHMM(qh.start);
+      var end = parseHHMM(qh.end);
+      if (start < 0 || end < 0 || start === end) return false;
+      var cur = minutesInTZ(now, qh.tz || "");
+      if (start < end) return cur >= start && cur < end;
+      return cur >= start || cur < end;
+    }
+    return false;
+  }
+
   return {
     LEVELS: LEVELS,
     effectiveLevel: effectiveLevel,
@@ -102,5 +143,6 @@
     keywordHit: keywordHit,
     decide: decide,
     preview: preview,
+    isMutedNow: isMutedNow,
   };
 });

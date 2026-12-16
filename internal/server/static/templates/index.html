@@ -33,7 +33,7 @@
         </div>
         <div class="search-box" role="search">
             <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-            <input class="search-input" id="search-input" type="search" placeholder="Search messages" aria-label="Search messages (Ctrl+K)" title="Search messages (Ctrl+K). Filters: from: in: has:file|link|image before: after: during: is:thread mentions:me" autocomplete="off" spellcheck="false" enterkeyhint="search">
+            <input class="search-input" id="search-input" type="search" placeholder="Search messages" aria-label="Search messages" title="Search messages (Ctrl+K to quick switch). Filters: from: in: has:file|link|image before: after: during: is:thread mentions:me" autocomplete="off" spellcheck="false" enterkeyhint="search">
             <div class="menu search-suggest" id="search-suggest" role="listbox" hidden></div>
         </div>
         <div class="topbar-right">
@@ -42,11 +42,15 @@
                 <button class="user-chip" data-act="user-menu" aria-haspopup="menu" title="Logged in as {{.Username}}">
                     <span class="avatar avatar-sm" data-avatar="{{.Username}}"></span>
                     <span class="user-chip-dot" id="user-chip-dot" title="Recovery key not saved" hidden></span>
+                    <span class="user-chip-dnd" id="user-chip-dnd" title="Notifications paused (Do Not Disturb)" hidden>🌙</span>
+                    <span class="user-chip-status" id="user-chip-status" hidden></span>
                     <span class="user-chip-name">{{.Username}}</span>
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="12" height="12"><polyline points="6 9 12 15 18 9"/></svg>
                 </button>
                 <div class="menu" id="user-menu" role="menu" hidden>
+                    <button role="menuitem" data-act="set-status" id="status-item"><span>Set status</span><b id="status-label"></b></button>
                     <button role="menuitem" data-act="profile"><span>Profile</span></button>
+                    <button role="menuitem" data-act="custom-emoji" id="emoji-item"><span>Custom emoji</span></button>
                     <button role="menuitem" data-act="admin" id="admin-item" hidden><span>Admin</span><b class="menu-badge" id="admin-badge"></b></button>
                     <hr>
                     <button role="menuitem" data-act="notify-level"><span>Notifications</span><b id="notify-level"></b></button>
@@ -71,6 +75,23 @@
 
     <div class="app" id="app">
         <aside class="sidebar" id="sidebar" aria-label="Conversations">
+            <nav class="side-views" aria-label="Shortcuts">
+                <button type="button" class="side-item" id="side-switcher-btn" data-act="open-switcher" title="Jump to conversation (Ctrl+K)">
+                    <span class="side-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg></span>
+                    <span class="side-name">Jump to…</span>
+                    <kbd class="side-kbd">⌘K</kbd>
+                </button>
+                <button type="button" class="side-item" id="side-activity-btn" data-act="open-activity" title="Unread DMs, followed threads &amp; mentions">
+                    <span class="side-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><path d="M18 8A6 6 0 006 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 01-3.46 0"/></svg></span>
+                    <span class="side-name">Activity</span>
+                    <span class="badge" id="side-activity-badge" hidden></span>
+                </button>
+                <button type="button" class="side-item" id="side-saved-btn" data-act="open-saved" title="Saved messages">
+                    <span class="side-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><path d="M19 21l-7-5-7 5V5a2 2 0 012-2h10a2 2 0 012 2z"/></svg></span>
+                    <span class="side-name">Saved</span>
+                    <span class="side-count-muted" id="side-saved-count" hidden></span>
+                </button>
+            </nav>
             <section class="side-section">
                 <div class="side-head"><span>Channels</span><button class="btn btn-sm btn-ghost" data-act="new-channel" id="new-channel-btn" title="New channel" aria-label="New channel">+</button></div>
                 <nav id="side-channels"></nav>
@@ -95,6 +116,7 @@
                     <span class="conv-topic" id="conv-topic"></span>
                 </div>
                 <div class="conv-actions">
+                    <button class="btn btn-sm btn-ghost" id="conv-pins" data-act="open-pins" title="Pinned messages"></button>
                     <button class="btn btn-sm btn-ghost" id="conv-members" data-act="members" title="Members"></button>
                     <div class="menu-wrap">
                         <button class="btn btn-sm btn-ghost" data-act="conv-menu" title="More" aria-label="More">
@@ -125,6 +147,34 @@
             </div>
             <p class="search-status" id="search-status"></p>
             <div class="search-results" id="search-results"></div>
+        </aside>
+        <aside class="thread side-drawer" id="pins-panel" hidden aria-label="Pinned messages">
+            <div class="thread-header">
+                <div class="conv-heading"><span class="conv-title">Pinned</span><span class="conv-topic" id="pins-where"></span></div>
+                <div class="conv-actions">
+                    <button class="btn btn-sm btn-ghost" data-act="close-drawer" title="Close" aria-label="Close">&#x2715;</button>
+                </div>
+            </div>
+            <div class="drawer-body" id="pins-list"></div>
+        </aside>
+        <aside class="thread side-drawer" id="saved-panel" hidden aria-label="Saved messages">
+            <div class="thread-header">
+                <div class="conv-heading"><span class="conv-title">Saved</span><span class="conv-topic">your bookmarks</span></div>
+                <div class="conv-actions">
+                    <button class="btn btn-sm btn-ghost" data-act="close-drawer" title="Close" aria-label="Close">&#x2715;</button>
+                </div>
+            </div>
+            <div class="drawer-body" id="saved-list"></div>
+        </aside>
+        <aside class="thread side-drawer" id="activity-panel" hidden aria-label="Activity">
+            <div class="thread-header">
+                <div class="conv-heading"><span class="conv-title">Activity</span><span class="conv-topic">unreads &amp; mentions</span></div>
+                <div class="conv-actions">
+                    <button class="btn btn-sm btn-ghost" data-act="refresh-activity" title="Refresh" aria-label="Refresh">&#x21BB;</button>
+                    <button class="btn btn-sm btn-ghost" data-act="close-drawer" title="Close" aria-label="Close">&#x2715;</button>
+                </div>
+            </div>
+            <div class="drawer-body" id="activity-list"></div>
         </aside>
         <aside class="thread" id="thread" hidden aria-label="Thread">
             <div class="thread-header">
@@ -268,6 +318,23 @@
         </form>
     </div>
 
+    <!-- Quick Switcher (Ctrl/Cmd+K) -->
+    <div class="modal-backdrop" id="switcher-modal" hidden>
+        <div class="modal switcher-modal" role="dialog" aria-label="Quick switcher">
+            <div class="switcher-input-wrap">
+                <svg class="switcher-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                <input class="switcher-input" id="switcher-input" type="text" placeholder="Jump to channel, DM, or person… (Tab to search messages)" autocomplete="off" spellcheck="false">
+                <kbd class="switcher-hint">Esc</kbd>
+            </div>
+            <div class="switcher-list" id="switcher-list" role="listbox"></div>
+            <div class="switcher-foot">
+                <span><kbd>&uarr;</kbd><kbd>&darr;</kbd> navigate</span>
+                <span><kbd>Enter</kbd> open</span>
+                <span><kbd>Tab</kbd> search messages</span>
+            </div>
+        </div>
+    </div>
+
     <!-- Generic: list of people (members) / invite / text prompt / confirm -->
     <div class="modal-backdrop" id="dialog-modal" hidden>
         <form class="modal" id="dialog-form">
@@ -294,6 +361,10 @@
     <script src="/static/js/notify-rules.js?v={{.V}}"></script>
     <script src="/static/js/sounds.js?v={{.V}}"></script>
     <script src="/static/js/media.js?v={{.V}}"></script>
+    <script src="/static/js/refs.js?v={{.V}}"></script>
+    <script src="/static/js/drafts.js?v={{.V}}"></script>
+    <script src="/static/js/switcher.js?v={{.V}}"></script>
+    <script src="/static/js/polls.js?v={{.V}}"></script>
     <script src="/static/js/app.js?v={{.V}}"></script>
 </body>
 </html>

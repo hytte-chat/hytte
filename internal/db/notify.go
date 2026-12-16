@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -23,16 +24,26 @@ const (
 	maxPushPerUser  = 20
 )
 
-// NotifySettings are a user's notification preferences (Phase 8). Keywords
-// are encrypted in the browser to the user's own identity key ("S1:…"), so
-// the server stores them without being able to read them.
+// QuietHours suppresses notifications during a daily window (Start..End in TZ).
+type QuietHours struct {
+	Enabled bool   `json:"enabled"`
+	Start   string `json:"start"` // "HH:MM" (24h)
+	End     string `json:"end"`   // "HH:MM" (24h)
+	TZ      string `json:"tz"`    // IANA timezone, e.g. "Europe/Berlin" (empty = UTC)
+}
+
+// NotifySettings are a user's notification preferences (Phase 8 + Phase 2.2).
+// Keywords are encrypted in the browser to the user's own identity key ("S1:…"),
+// so the server stores them without being able to read them.
 type NotifySettings struct {
-	Desktop   string `json:"desktop"`
-	Push      string `json:"push"`
-	Sound     bool   `json:"sound"`
-	SoundName string `json:"soundName"`
-	Volume    int    `json:"volume"` // 0–100
-	Keywords  string `json:"keywords,omitempty"`
+	Desktop    string      `json:"desktop"`
+	Push       string      `json:"push"`
+	Sound      bool        `json:"sound"`
+	SoundName  string      `json:"soundName"`
+	Volume     int         `json:"volume"` // 0–100
+	Keywords   string      `json:"keywords,omitempty"`
+	DNDUntil   int64       `json:"dndUntil,omitempty"` // unix ms; > now suppresses notifications
+	QuietHours *QuietHours `json:"quietHours,omitempty"`
 }
 
 // DefaultNotifySettings is what an account starts with.
@@ -42,6 +53,47 @@ func DefaultNotifySettings() NotifySettings {
 
 func validLevel(l string) bool { return l == NotifyAll || l == NotifyMentions || l == NotifyNothing }
 
+func parseHHMM(s string) (int, bool) {
+	if len(s) != 5 || s[2] != ':' {
+		return 0, false
+	}
+	h, err1 := strconv.Atoi(s[:2])
+	m, err2 := strconv.Atoi(s[3:])
+	if err1 != nil || err2 != nil || h < 0 || h > 23 || m < 0 || m > 59 {
+		return 0, false
+	}
+	return h*60 + m, true
+}
+
+// MutedAt reports whether notifications are suppressed at now due to a DND
+// snooze or scheduled quiet hours.
+func (s NotifySettings) MutedAt(now time.Time) bool {
+	if s.DNDUntil > 0 && now.UnixMilli() < s.DNDUntil {
+		return true
+	}
+	if s.QuietHours != nil && s.QuietHours.Enabled {
+		start, ok1 := parseHHMM(s.QuietHours.Start)
+		end, ok2 := parseHHMM(s.QuietHours.End)
+		if !ok1 || !ok2 || start == end {
+			return false
+		}
+		loc := time.UTC
+		if s.QuietHours.TZ != "" {
+			if l, err := time.LoadLocation(s.QuietHours.TZ); err == nil {
+				loc = l
+			}
+		}
+		local := now.In(loc)
+		cur := local.Hour()*60 + local.Minute()
+		if start < end {
+			return cur >= start && cur < end
+		}
+		// Overnight window (e.g. 22:00 -> 08:00).
+		return cur >= start || cur < end
+	}
+	return false
+}
+
 // Check validates s.
 func (s NotifySettings) Check() error {
 	if !validLevel(s.Desktop) || !validLevel(s.Push) || !notifySounds[s.SoundName] || s.Volume < 0 || s.Volume > 100 {
@@ -49,6 +101,32 @@ func (s NotifySettings) Check() error {
 	}
 	if s.Keywords != "" && (!strings.HasPrefix(s.Keywords, "S1:") || len(s.Keywords) > maxKeywordsBlob) {
 		return ErrBadProfile
+	}
+	if s.DNDUntil < 0 {
+		return ErrBadProfile
+	}
+	if s.QuietHours != nil {
+		if s.QuietHours.Start != "" {
+			if _, ok := parseHHMM(s.QuietHours.Start); !ok {
+				return ErrBadProfile
+			}
+		}
+		if s.QuietHours.End != "" {
+			if _, ok := parseHHMM(s.QuietHours.End); !ok {
+				return ErrBadProfile
+			}
+		}
+		if len(s.QuietHours.TZ) > 64 {
+			return ErrBadProfile
+		}
+		if s.QuietHours.TZ != "" {
+			if _, err := time.LoadLocation(s.QuietHours.TZ); err != nil {
+				return ErrBadProfile
+			}
+		}
+		if s.QuietHours.Enabled && (s.QuietHours.Start == "" || s.QuietHours.End == "") {
+			return ErrBadProfile
+		}
 	}
 	return nil
 }
@@ -200,6 +278,7 @@ func (d *DB) PushTargets(ch Channel, authorID int64) ([]PushTarget, error) {
 		return nil, err
 	}
 	defer rows.Close()
+	now := time.Now()
 	var out []PushTarget
 	for rows.Next() {
 		var t PushTarget
@@ -207,7 +286,11 @@ func (d *DB) PushTargets(ch Channel, authorID int64) ([]PushTarget, error) {
 		if err := rows.Scan(&t.ID, &t.UserID, &t.Endpoint, &t.P256dh, &t.Auth, &data, &override); err != nil {
 			return nil, err
 		}
-		t.Level = parseNotify(data).Push
+		ns := parseNotify(data)
+		if ns.MutedAt(now) {
+			continue
+		}
+		t.Level = ns.Push
 		if validLevel(override) {
 			t.Level = override
 		}

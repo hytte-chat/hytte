@@ -104,13 +104,16 @@ type IdentityKey struct {
 // public identities, oldest first; the last one is current. A user without
 // keys hasn't set up the account yet.
 type UserInfo struct {
-	ID       int64         `json:"-"`
-	Name     string        `json:"name"`
-	FullName string        `json:"fullName,omitempty"`
-	Nickname string        `json:"nickname,omitempty"`
-	Avatar   string        `json:"avatar,omitempty"`
-	Keys     []IdentityKey `json:"keys"`
-	Admin    bool          `json:"admin,omitempty"`
+	ID              int64         `json:"-"`
+	Name            string        `json:"name"`
+	FullName        string        `json:"fullName,omitempty"`
+	Nickname        string        `json:"nickname,omitempty"`
+	Avatar          string        `json:"avatar,omitempty"`
+	StatusEmoji     string        `json:"statusEmoji,omitempty"`
+	StatusText      string        `json:"statusText,omitempty"`
+	StatusExpiresAt int64         `json:"statusExpiresAt,omitempty"`
+	Keys            []IdentityKey `json:"keys"`
+	Admin           bool          `json:"admin,omitempty"`
 	// Deleted accounts stay listed (as "~deleted-<id>") so their old
 	// messages keep an author and verifiable signatures.
 	Deleted bool `json:"deleted,omitempty"`
@@ -729,26 +732,34 @@ func (d *DB) UserByName(name string) (User, error) {
 // Users lists every user with their profile and identity keys, sorted by name.
 func (d *DB) Users() ([]UserInfo, error) {
 	rows, err := d.sql.Query(`
-		SELECT u.id, u.username, u.full_name, u.nickname, u.avatar, u.is_admin, u.deleted, k.id, k.dh, k.sign
+		SELECT u.id, u.username, u.full_name, u.nickname, u.avatar,
+		       u.status_emoji, u.status_text, u.status_expires_at,
+		       u.is_admin, u.deleted, k.id, k.dh, k.sign
 		FROM users u LEFT JOIN identity_keys k ON k.user_id = u.id
 		ORDER BY u.username COLLATE NOCASE, k.id`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
+	nowMs := time.Now().UnixMilli()
 	var out []UserInfo
 	for rows.Next() {
 		var id int64
-		var name, fullName, nickname, avatar string
+		var name, fullName, nickname, avatar, stEmoji, stText string
+		var stExp int64
 		var admin, deleted bool
 		var kid sql.NullInt64
 		var dh, sign sql.NullString
-		if err := rows.Scan(&id, &name, &fullName, &nickname, &avatar, &admin, &deleted, &kid, &dh, &sign); err != nil {
+		if err := rows.Scan(&id, &name, &fullName, &nickname, &avatar, &stEmoji, &stText, &stExp, &admin, &deleted, &kid, &dh, &sign); err != nil {
 			return nil, err
+		}
+		if stExp > 0 && stExp <= nowMs {
+			stEmoji, stText, stExp = "", "", 0
 		}
 		if len(out) == 0 || out[len(out)-1].ID != id {
 			out = append(out, UserInfo{
 				ID: id, Name: name, FullName: fullName, Nickname: nickname, Avatar: avatar,
+				StatusEmoji: stEmoji, StatusText: stText, StatusExpiresAt: stExp,
 				Keys: []IdentityKey{}, Admin: admin, Deleted: deleted,
 			})
 		}

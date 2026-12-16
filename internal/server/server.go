@@ -195,6 +195,11 @@ func Run(cfg Config) error {
 		return fmt.Errorf("creating avatar directory: %w", err)
 	}
 	_ = os.Chmod(avatarDir, 0o700)
+	emojiDir := filepath.Join(cfg.DataDir, "emoji")
+	if err := os.MkdirAll(emojiDir, 0o700); err != nil {
+		return fmt.Errorf("creating emoji directory: %w", err)
+	}
+	_ = os.Chmod(emojiDir, 0o700)
 
 	database, err := openDB(cfg)
 	if err != nil {
@@ -282,6 +287,7 @@ func Run(cfg Config) error {
 	profileRoutes(mux, auth, database, mailer, avatarDir, hub.ProfileChanged, func(r *http.Request, token string) string {
 		return publicURL(r, "/auth/verify-email#"+token)
 	})
+	emojiRoutes(mux, auth, database, emojiDir, hub.BroadcastCustomEmoji)
 	notifyRoutes(mux, &notifyHandlers{auth: auth, db: database, chat: ch, vapid: vapid, changed: hub.SendUser})
 	if err := pwaRoutes(mux, static.version); err != nil {
 		return err
