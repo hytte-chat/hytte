@@ -365,5 +365,32 @@ func applyEnv(cfg *server.Config, leDomains *string, setFlags map[string]bool, e
 		cfg.SMTP.Enabled = true
 	}
 
+	if applied, err := setBool(&cfg.OIDC.Enabled, []string{"oidc-enabled"}, "HYTTE_OIDC_ENABLED"); err != nil {
+		return err
+	} else if applied {
+		cfg.OIDCEnabledSet = true
+	}
+	setStr(&cfg.OIDC.Issuer, []string{"oidc-issuer"}, "HYTTE_OIDC_ISSUER")
+	setStr(&cfg.OIDC.ClientID, []string{"oidc-client-id"}, "HYTTE_OIDC_CLIENT_ID")
+	setStr(&cfg.OIDC.ClientSecret, nil, "HYTTE_OIDC_CLIENT_SECRET")
+	setStr(&cfg.OIDC.Scopes, []string{"oidc-scopes"}, "HYTTE_OIDC_SCOPES")
+	setStr(&cfg.OIDC.ButtonLabel, []string{"oidc-button-label"}, "HYTTE_OIDC_BUTTON_LABEL")
+	if _, err := setBool(&cfg.OIDC.AutoRegister, []string{"oidc-auto-register"}, "HYTTE_OIDC_AUTO_REGISTER"); err != nil {
+		return err
+	}
+	setStr(&cfg.OIDC.AdminClaim, []string{"oidc-admin-claim"}, "HYTTE_OIDC_ADMIN_CLAIM")
+	setStr(&cfg.OIDC.AdminValue, []string{"oidc-admin-value"}, "HYTTE_OIDC_ADMIN_VALUE")
+	if _, err := setBool(&cfg.OIDC.TrustIdPMFA, []string{"oidc-trust-idp-mfa"}, "HYTTE_OIDC_TRUST_IDP_MFA"); err != nil {
+		return err
+	}
+	if _, err := setBool(&cfg.AllowLocalLogin, []string{"allow-local-login"}, "HYTTE_ALLOW_LOCAL_LOGIN"); err != nil {
+		return err
+	}
+	cfg.OIDC.Issuer = strings.TrimRight(strings.TrimSpace(cfg.OIDC.Issuer), "/")
+	cfg.OIDC.ClientID = strings.TrimSpace(cfg.OIDC.ClientID)
+	if !cfg.OIDCEnabledSet && cfg.OIDC.Issuer != "" && cfg.OIDC.ClientID != "" {
+		cfg.OIDC.Enabled = true
+	}
+
 	return nil
 }

@@ -34,8 +34,28 @@ func hashToken(token string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// SessionInfo describes one active login session for the device manager UI.
+type SessionInfo struct {
+	ID         string `json:"id"`
+	UserAgent  string `json:"userAgent"`
+	CreatedAt  int64  `json:"createdAt"`  // unix seconds
+	LastSeenAt int64  `json:"lastSeenAt"` // unix seconds
+	ExpiresAt  int64  `json:"expiresAt"`  // unix seconds
+	HasPush    bool   `json:"hasPush"`
+	Current    bool   `json:"current"`
+}
+
+// TokenHash returns the stored SHA-256 hex digest of a raw session token.
+func TokenHash(token string) string { return hashToken(token) }
+
 // CreateSession starts a session for userID and returns the cookie token.
 func (d *DB) CreateSession(userID int64) (token string, err error) {
+	return d.CreateSessionWithMeta(userID, "")
+}
+
+// CreateSessionWithMeta starts a session for userID recording its User-Agent
+// and timestamps for the Active Sessions UI (Phase 3.1).
+func (d *DB) CreateSessionWithMeta(userID int64, userAgent string) (token string, err error) {
 	token, err = randomHex(32)
 	if err != nil {
 		return "", err
@@ -44,19 +64,96 @@ func (d *DB) CreateSession(userID int64) (token string, err error) {
 	if err != nil {
 		return "", err
 	}
+	sid, err := randomHex(8)
+	if err != nil {
+		return "", err
+	}
+	if len(userAgent) > 256 {
+		userAgent = userAgent[:256]
+	}
 	now := time.Now()
+	nowUnix := now.Unix()
 	// Opportunistic cleanup of expired sessions.
-	if _, err := d.sql.Exec(`DELETE FROM sessions WHERE expires_at < ?`, now.Unix()); err != nil {
+	if _, err := d.sql.Exec(`DELETE FROM sessions WHERE expires_at < ?`, nowUnix); err != nil {
 		return "", err
 	}
 	_, err = d.sql.Exec(
-		`INSERT INTO sessions (token_hash, user_id, csrf_token, expires_at) VALUES (?, ?, ?, ?)`,
-		hashToken(token), userID, csrf, now.Add(SessionTTL).Unix(),
+		`INSERT INTO sessions (token_hash, user_id, csrf_token, expires_at, id, user_agent, created_at, last_seen_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		hashToken(token), userID, csrf, now.Add(SessionTTL).Unix(), sid, userAgent, nowUnix, nowUnix,
 	)
 	if err != nil {
 		return "", err
 	}
 	return token, nil
+}
+
+const sessionTouchInterval = 5 * 60 // 5 minutes
+
+// TouchSession updates last_seen_at (and User-Agent if empty) at most once
+// every 5 minutes to avoid SQLite write churn.
+func (d *DB) TouchSession(token, userAgent string) {
+	if token == "" {
+		return
+	}
+	if len(userAgent) > 256 {
+		userAgent = userAgent[:256]
+	}
+	now := time.Now().Unix()
+	_, _ = d.sql.Exec(`
+		UPDATE sessions
+		SET last_seen_at = ?, user_agent = CASE WHEN user_agent = '' THEN ? ELSE user_agent END
+		WHERE token_hash = ? AND last_seen_at < ?`,
+		now, userAgent, hashToken(token), now-sessionTouchInterval)
+}
+
+// ListSessions returns all unexpired sessions of userID, newest active first.
+func (d *DB) ListSessions(userID int64, currentToken string) ([]SessionInfo, error) {
+	curHash := ""
+	if currentToken != "" {
+		curHash = hashToken(currentToken)
+	}
+	rows, err := d.sql.Query(`
+		SELECT s.id, s.token_hash, s.user_agent, s.created_at, s.last_seen_at, s.expires_at,
+		       EXISTS(SELECT 1 FROM push_subscriptions p WHERE p.session_hash = s.token_hash)
+		FROM sessions s
+		WHERE s.user_id = ? AND s.expires_at > ?
+		ORDER BY s.last_seen_at DESC, s.created_at DESC`, userID, time.Now().Unix())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []SessionInfo{}
+	for rows.Next() {
+		var si SessionInfo
+		var hash string
+		if err := rows.Scan(&si.ID, &hash, &si.UserAgent, &si.CreatedAt, &si.LastSeenAt, &si.ExpiresAt, &si.HasPush); err != nil {
+			return nil, err
+		}
+		si.Current = curHash != "" && hash == curHash
+		out = append(out, si)
+	}
+	return out, rows.Err()
+}
+
+// RevokeSession removes a single session belonging to userID by its public id
+// and returns its token_hash (for closing only that device's live WebSockets).
+func (d *DB) RevokeSession(userID int64, sessionID string) (string, error) {
+	if sessionID == "" {
+		return "", ErrNotFound
+	}
+	var hash string
+	err := d.sql.QueryRow(`SELECT token_hash FROM sessions WHERE user_id = ? AND id = ?`, userID, sessionID).Scan(&hash)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	if err != nil {
+		return "", err
+	}
+	if _, err := d.sql.Exec(`DELETE FROM sessions WHERE token_hash = ? AND user_id = ?`, hash, userID); err != nil {
+		return "", err
+	}
+	return hash, nil
 }
 
 // ValidateSession resolves a cookie token to its session, or ErrNotFound if it

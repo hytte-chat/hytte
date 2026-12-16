@@ -52,8 +52,10 @@ type Channel struct {
 	Unread       int `json:"unread,omitempty"`
 	ThreadUnread int `json:"threadUnread,omitempty"`
 	UnreadThread int `json:"unreadThread,omitempty"`
-	LastID       int `json:"lastId,omitempty"`
-	PinCount     int `json:"pinCount,omitempty"`
+	LastID           int   `json:"lastId,omitempty"`
+	PinCount         int   `json:"pinCount,omitempty"`
+	RetentionSeconds int64 `json:"retentionSeconds,omitempty"`
+	CreatedBy        int64 `json:"-"`
 
 	memberIDs []int64
 }
@@ -70,12 +72,13 @@ func (c Channel) HasMember(userID int64) bool {
 }
 
 const channelSelect = `SELECT id, name, kind, topic, key_epoch, rotate_pending,
-	(SELECT COUNT(*) FROM channel_pins cp WHERE cp.channel_id = channels.id)
+	(SELECT COUNT(*) FROM channel_pins cp WHERE cp.channel_id = channels.id),
+	retention_seconds, COALESCE(created_by, 0)
 	FROM channels`
 
 func scanChannel(sc interface{ Scan(...any) error }) (Channel, error) {
 	var c Channel
-	err := sc.Scan(&c.ID, &c.Name, &c.Kind, &c.Topic, &c.Epoch, &c.Rotate, &c.PinCount)
+	err := sc.Scan(&c.ID, &c.Name, &c.Kind, &c.Topic, &c.Epoch, &c.Rotate, &c.PinCount, &c.RetentionSeconds, &c.CreatedBy)
 	return c, err
 }
 

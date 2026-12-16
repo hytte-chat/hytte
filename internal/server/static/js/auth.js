@@ -365,8 +365,46 @@ if (pk && loginForm) {
   }
 }
 bind("register-form", register, "Creating your keys…");
+var inviteForm = bind("invite-form", registerInvite, "Creating your keys…");
+if (inviteForm) initInvite(inviteForm);
 var setupForm = bind("setup-form", setup, "Setting up…");
 if (setupForm) initSetup(setupForm);
+
+var inviteToken = "";
+function initInvite(form) {
+  inviteToken = decodeURIComponent(location.hash.replace(/^#/, ""));
+  if (location.hash) history.replaceState(null, "", location.pathname + location.search);
+  if (!inviteToken) {
+    showError("This invite link is incomplete.");
+    return;
+  }
+  post("/auth/invite/info", { token: inviteToken }).then(function (info) {
+    if (info && info.label) {
+      $("invite-intro").textContent = "Invited via \"" + info.label + "\". Your password never leaves this browser: it unlocks your encryption keys.";
+    }
+    form.hidden = false;
+    form.username.focus();
+  }).catch(function (err) {
+    showError(err.message || "This invite link is invalid or has expired.");
+  });
+}
+
+function registerInvite(form) {
+  var username = form.username.value.trim();
+  var password = checkPasswords(form);
+  var made;
+  return E2E.generateIdentity()
+    .then(function (id) { return E2E.accountFor(username, password, id); })
+    .then(function (m) {
+      made = m;
+      return post("/auth/invite/register", Object.assign({ token: inviteToken, username: username }, m.account));
+    })
+    .then(function (keys) {
+      return keep(username, keys, made.priv, form).then(function () {
+        return offerRecovery(username, made.priv, keys.csrf);
+      });
+    });
+}
 
 // The installable app's service worker (app shell, offline page, push).
 if ("serviceWorker" in navigator && window.isSecureContext) {

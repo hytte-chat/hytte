@@ -3,13 +3,15 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-    <title>hytte</title>
+    <title>{{.Brand.Name}}</title>
     <meta name="csrf-token" content="{{.CSRFToken}}">
     <meta name="chat-upload" content="{{if .ChatUpload}}true{{end}}">
     <meta name="persist-chat-images" content="{{if .PersistChatImages}}true{{end}}">
     <meta name="chat-username" content="{{.Username}}">
     <meta name="giphy-enabled" content="{{if .Giphy}}true{{end}}">
     <meta name="mfa-required" content="{{if .MFARequired}}true{{end}}">
+    <meta name="needs-e2e-setup" content="{{if .NeedsE2ESetup}}true{{end}}">
+    <meta name="brand-name" content="{{.Brand.Name}}">
     <meta name="setup-notice-at" content="{{if .SetupNoticeAt}}{{.SetupNoticeAt}}{{end}}">
     <meta name="setup-notice-by" content="{{.SetupNoticeBy}}">
     <meta name="theme-color" content="#2e3440">
@@ -28,8 +30,12 @@
             <button class="btn btn-sm btn-ghost nav-toggle" data-act="toggle-nav" title="Conversations" aria-label="Conversations">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
             </button>
+            {{if .Brand.LogoURL}}
+            <img class="brand-logo" src="{{.Brand.LogoURL}}" alt="{{.Brand.Name}}">
+            {{else}}
             <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true"><path class="brand-outline" d="M12 3 L21 10 V17.5 A1.5 1.5 0 0 1 19.5 19 H10.5 L6.5 22 V19 H4.5 A1.5 1.5 0 0 1 3 17.5 V10 Z M16.5 6.5 V4 H19 V8.4"/><rect class="brand-window" x="9.25" y="11" width="5.5" height="4.5" rx="1"/></svg>
-            <span class="topbar-title">hytte</span>
+            {{end}}
+            <span class="topbar-title">{{.Brand.Name}}</span>
         </div>
         <div class="search-box" role="search">
             <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
@@ -60,6 +66,8 @@
                     <hr>
                     <button role="menuitem" data-act="change-password"><span>Change password</span></button>
                     <button role="menuitem" data-act="mfa"><span>Two-factor authentication</span></button>
+                    <button role="menuitem" data-act="sessions"><span>Active sessions</span></button>
+                    <button role="menuitem" data-act="sso-manage"><span>Single sign-on (SSO)</span></button>
                     <button role="menuitem" data-act="recovery-key" id="recovery-item"><span>Recovery key</span><b class="menu-warn"></b></button>
                     <form method="post" action="/auth/logout" id="logout-form">
                         <input type="hidden" name="csrf" value="{{.CSRFToken}}">
@@ -113,6 +121,7 @@
                 <div class="conv-heading">
                     <span class="conv-title" id="conv-title"></span>
                     <span class="conv-badge" id="conv-badge" hidden></span>
+                    <button type="button" class="conv-badge conv-retention" id="conv-retention" data-act="set-retention" hidden></button>
                     <span class="conv-topic" id="conv-topic"></span>
                 </div>
                 <div class="conv-actions">
@@ -260,6 +269,23 @@
         </form>
     </div>
 
+    <!-- First-time E2E encryption key setup after OIDC/SSO provisioning (Phase 3.2) -->
+    <div class="modal-backdrop modal-blocking" id="e2e-setup-modal" hidden>
+        <form class="modal" id="e2e-setup-form">
+            <h2 class="modal-title">Set up end-to-end encryption</h2>
+            <p class="modal-note">Your SSO login verified who you are, but neither this server nor your identity provider can read your messages. Choose an encryption passphrase to protect your keys on this device.</p>
+            <label class="auth-field"><span>Encryption passphrase <small>(at least 10 characters)</small></span>
+                <input class="auth-input" type="password" name="password" autocomplete="new-password" required minlength="10" maxlength="1024"></label>
+            <label class="auth-field"><span>Repeat passphrase</span>
+                <input class="auth-input" type="password" name="password2" autocomplete="new-password" required minlength="10" maxlength="1024"></label>
+            <label class="modal-check"><input type="checkbox" name="public"><span>Public computer: don't keep my keys after I close this tab</span></label>
+            <div class="modal-actions">
+                <button class="btn" type="submit" form="logout-form">Log out</button>
+                <button class="btn btn-accent" type="submit">Create encryption keys</button>
+            </div>
+        </form>
+    </div>
+
     <!-- Unlock this device's keys (after a "public computer" reload, or when they were cleared) -->
     <div class="modal-backdrop modal-blocking" id="unlock-modal" hidden>
         <form class="modal" id="unlock-form">
@@ -365,6 +391,7 @@
     <script src="/static/js/drafts.js?v={{.V}}"></script>
     <script src="/static/js/switcher.js?v={{.V}}"></script>
     <script src="/static/js/polls.js?v={{.V}}"></script>
+    <script src="/static/js/sessions.js?v={{.V}}"></script>
     <script src="/static/js/app.js?v={{.V}}"></script>
 </body>
 </html>

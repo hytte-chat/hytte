@@ -741,3 +741,34 @@ func (c *Chat) SetStatus(userID int64, emoji, text string, expiresAt int64) (db.
 func (c *Chat) ListCustomEmoji() ([]db.CustomEmoji, error) {
 	return c.db.ListCustomEmoji()
 }
+
+// SetRetention configures disappearing-message retention for channelID (0 = off).
+// Public channels require admin; private channels require creator or admin;
+// DMs/groups allow any member.
+func (c *Chat) SetRetention(userID, channelID, seconds int64) (Channel, error) {
+	ch, err := c.Channel(channelID, userID)
+	if err != nil {
+		return Channel{}, err
+	}
+	if ch.Public() {
+		admin, err := c.db.IsAdmin(userID)
+		if err != nil {
+			return Channel{}, err
+		}
+		if !admin {
+			return Channel{}, ErrAdminsOnly
+		}
+	} else if ch.Kind == db.KindPrivate && ch.CreatedBy != 0 && ch.CreatedBy != userID {
+		admin, err := c.db.IsAdmin(userID)
+		if err != nil {
+			return Channel{}, err
+		}
+		if !admin {
+			return Channel{}, ErrForbidden
+		}
+	}
+	if err := c.db.SetChannelRetention(channelID, seconds); err != nil {
+		return Channel{}, err
+	}
+	return c.db.GetChannel(channelID)
+}

@@ -24,9 +24,10 @@ type Hub struct {
 	broadcast      chan outbound
 	register       chan *Client
 	unregister     chan *Client
-	direct         chan directMsg
-	disconnectUser chan int64
-	setActive      chan activeChange
+	direct            chan directMsg
+	disconnectUser    chan int64
+	disconnectSession chan string
+	setActive         chan activeChange
 	mu             sync.RWMutex
 	// presence is each connected user's last announced status.
 	presence map[int64]userPresence
@@ -72,10 +73,11 @@ func NewHub(ch *chat.Chat, giphyKey string) *Hub {
 		broadcast:      make(chan outbound),
 		direct:         make(chan directMsg),
 		giphyKey:       giphyKey,
-		register:       make(chan *Client),
-		unregister:     make(chan *Client),
-		disconnectUser: make(chan int64),
-		setActive:      make(chan activeChange),
+		register:          make(chan *Client),
+		unregister:        make(chan *Client),
+		disconnectUser:    make(chan int64),
+		disconnectSession: make(chan string),
+		setActive:         make(chan activeChange),
 		clients:        make(map[*Client]bool),
 		presence:       make(map[int64]userPresence),
 		chat:           ch,
@@ -90,6 +92,15 @@ func NewHub(ch *chat.Chat, giphyKey string) *Hub {
 // from any goroutine; it blocks only until the hub loop picks it up.
 func (h *Hub) DisconnectUser(userID int64) {
 	h.disconnectUser <- userID
+}
+
+// DisconnectSession closes only open sockets belonging to a single revoked
+// session (identified by db.TokenHash(token)), leaving other devices connected.
+func (h *Hub) DisconnectSession(sessionHash string) {
+	if sessionHash == "" {
+		return
+	}
+	h.disconnectSession <- sessionHash
 }
 
 // Presence returns every connected user's status by username.
@@ -126,6 +137,17 @@ func (h *Hub) BroadcastCustomEmoji(list []db.CustomEmoji) {
 		Type  string           `json:"type"`
 		Emoji []db.CustomEmoji `json:"emoji"`
 	}{"customEmoji", list}, nil)
+}
+
+// ChannelPruned tells channel members that messages older than cutoffMs were
+// removed by the retention sweeper so open clients can drop stale entries from
+// their DOM and local IndexedDB search index (Phase 3.3).
+func (h *Hub) ChannelPruned(ch chat.Channel, cutoffMs int64) {
+	h.send(struct {
+		Type     string `json:"type"`
+		Channel  int64  `json:"channel"`
+		CutoffMs int64  `json:"cutoffMs"`
+	}{"channelPruned", ch.ID, cutoffMs}, audience(ch))
 }
 
 // send queues an event for the given users (nil: everyone).
@@ -183,6 +205,19 @@ func (h *Hub) Run() {
 			var targets []*Client
 			for client := range h.clients {
 				if client.UserID == uid {
+					targets = append(targets, client)
+				}
+			}
+			h.mu.RUnlock()
+			for _, client := range targets {
+				client.close()
+			}
+
+		case sh := <-h.disconnectSession:
+			h.mu.RLock()
+			var targets []*Client
+			for client := range h.clients {
+				if client.sessionHash == sh {
 					targets = append(targets, client)
 				}
 			}

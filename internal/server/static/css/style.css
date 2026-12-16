@@ -3611,3 +3611,66 @@ body.density-cards .preview {
     font-size: 11px;
     color: var(--text2);
 }
+
+/* ═══════════════════════════════════════════════
+   Phase 3 — Branding, Retention, OIDC & Storage
+   ═══════════════════════════════════════════════ */
+
+.brand-logo {
+    width: 24px;
+    height: 24px;
+    border-radius: 5px;
+    object-fit: contain;
+    flex-shrink: 0;
+}
+.brand-logo-lg {
+    width: 40px;
+    height: 40px;
+    border-radius: 8px;
+}
+.conv-retention {
+    background: var(--bg2);
+    color: var(--text1);
+    border: 1px solid var(--border);
+    cursor: pointer;
+    font: inherit;
+    font-size: 11px;
+}
+.conv-retention:hover {
+    border-color: var(--accent);
+    color: var(--text0);
+}
+.oidc-checks {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 6px;
+}
+.storage-cards {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 10px;
+}
+@media (max-width: 640px) {
+    .storage-cards { grid-template-columns: 1fr; }
+}
+.storage-card {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 10px 12px;
+    border-radius: var(--r);
+    border: 1px solid var(--border);
+    background: var(--bg0);
+}
+.storage-card b {
+    font-size: 16px;
+    color: var(--text0);
+}
+.storage-subhead {
+    margin: 14px 0 6px;
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text2);
+}

@@ -10,7 +10,7 @@ import (
 
 func TestPWARoutes(t *testing.T) {
 	mux := http.NewServeMux()
-	if err := pwaRoutes(mux, "abc123def456"); err != nil {
+	if err := pwaRoutes(mux, "abc123def456", nil); err != nil {
 		t.Fatal(err)
 	}
 	get := func(path string) *httptest.ResponseRecorder {

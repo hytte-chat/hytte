@@ -83,6 +83,17 @@ func main() {
 	flag.StringVar(&cfg.SMTP.FromName, "smtp-from-name", "", "")
 	flag.StringVar(&cfg.SMTP.TLS, "smtp-tls", "", "")
 
+	flag.BoolVar(&cfg.OIDC.Enabled, "oidc-enabled", false, "")
+	flag.StringVar(&cfg.OIDC.Issuer, "oidc-issuer", "", "")
+	flag.StringVar(&cfg.OIDC.ClientID, "oidc-client-id", "", "")
+	flag.StringVar(&cfg.OIDC.Scopes, "oidc-scopes", "", "")
+	flag.StringVar(&cfg.OIDC.ButtonLabel, "oidc-button-label", "", "")
+	flag.BoolVar(&cfg.OIDC.AutoRegister, "oidc-auto-register", false, "")
+	flag.StringVar(&cfg.OIDC.AdminClaim, "oidc-admin-claim", "", "")
+	flag.StringVar(&cfg.OIDC.AdminValue, "oidc-admin-value", "", "")
+	flag.BoolVar(&cfg.OIDC.TrustIdPMFA, "oidc-trust-idp-mfa", false, "")
+	flag.BoolVar(&cfg.AllowLocalLogin, "allow-local-login", false, "")
+
 	flag.StringVar(&envFile, "env-file", "", "")
 	flag.BoolVar(&allowInsecureEnv, "allow-insecure-env", false, "")
 	flag.BoolVar(&showVersion, "v", false, "")
@@ -104,6 +115,8 @@ func main() {
 			cfg.RequireMFAFlag = true
 		case "smtp-enabled":
 			cfg.SMTPEnabledSet = true
+		case "oidc-enabled":
+			cfg.OIDCEnabledSet = true
 		}
 	})
 
@@ -274,6 +287,18 @@ Email options (defaults for invite/setup links; editable in Admin → Settings):
       --smtp-from          From email address for setup-link emails  (env: HYTTE_SMTP_FROM)
       --smtp-from-name     Optional From display name                (env: HYTTE_SMTP_FROM_NAME)
       --smtp-enabled       Enable emailing setup links on startup    (default: auto when host+from set)
+
+SSO / OIDC options (Keycloak, Authentik, Authelia, Pocket ID; editable in Admin → Settings):
+      --oidc-enabled       Enable OIDC / SSO sign-in                 (default: auto when issuer+client-id set)
+      --oidc-issuer        OIDC issuer URL                           (env: HYTTE_OIDC_ISSUER)
+      --oidc-client-id     OIDC client ID                            (env: HYTTE_OIDC_CLIENT_ID; secret via HYTTE_OIDC_CLIENT_SECRET or Admin UI)
+      --oidc-scopes        Space-separated scopes                    (default: openid profile email)
+      --oidc-button-label  Login button label                        (default: Sign in with SSO)
+      --oidc-auto-register Auto-create accounts on first SSO login   (default: true)
+      --oidc-admin-claim   ID token claim path for admin mapping     (e.g. realm_access.roles or groups)
+      --oidc-admin-value   Claim value that grants admin role
+      --oidc-trust-idp-mfa Satisfy --require-mfa via IdP MFA         (default: false)
+      --allow-local-login  Allow password sign-in alongside SSO      (default: true)
 
 Misc options:
       --env-file           Env file to load                          (default: ~/.config/hytte/env,

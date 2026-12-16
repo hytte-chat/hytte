@@ -461,6 +461,7 @@ var HANDLERS = {
   pollMyVotes: onPollMyVotes,
   userStatus: onUserStatus,
   customEmoji: onCustomEmojiEvent,
+  channelPruned: onChannelPruned,
   chatMessage: onChatMessage,
   chatEdit: onChatUpdate,
   chatReaction: onChatUpdate,
@@ -770,7 +771,8 @@ function updateTitle() {
     if (isDM(c)) mentions += (c.unread || 0) + (c.threadUnread || 0);
     if ((c.unread || 0) > 0 || (c.threadUnread || 0) > 0) unread = true;
   });
-  document.title = (mentions ? "(" + mentions + ") " : unread ? "• " : "") + "hytte";
+  var brandName = metaContent("brand-name") || "hytte";
+  document.title = (mentions ? "(" + mentions + ") " : unread ? "• " : "") + brandName;
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
@@ -857,6 +859,15 @@ function renderHeader() {
     badge.dataset.act = "verify-dm";
   } else {
     badge.hidden = true;
+  }
+  var retEl = $("conv-retention");
+  if (retEl) {
+    var retLabel = window.HytteSessions ? HytteSessions.fmtRetention(ch.retentionSeconds) : "";
+    retEl.hidden = !retLabel;
+    if (retLabel) {
+      retEl.textContent = "⏱ " + retLabel;
+      retEl.title = "Messages older than " + retLabel + " are automatically deleted (pinned messages are kept)";
+    }
   }
   var pinsBtn = $("conv-pins");
   if (pinsBtn) {
@@ -4512,6 +4523,10 @@ function convMenuItems(ch) {
   items.push(["members", "Members"]);
   var own = S.notify && S.notify.channels[ch.id];
   items.push(["channel-notify", "Notifications: " + (own ? NOTIFY_LABELS[own] : "Default")]);
+  if (ch.kind !== "channel" || S.admin) {
+    var ret = window.HytteSessions && HytteSessions.fmtRetention(ch.retentionSeconds);
+    items.push(["set-retention", "Message retention: " + (ret || "Off")]);
+  }
   if (dmPeer(ch)) items.push(["verify-dm", "Safety number"]);
   items.push(["export", "Export (JSON)"]);
   if (ch.kind === "private" || ch.kind === "group") items.push(["leave", "Leave", "danger"]);
@@ -5020,7 +5035,8 @@ function reportMessage(card) {
 var adminTab = "users";
 var lastAdminState = null;
 var smtpDraft = null;
-var ADMIN_TABS = [["users", "Users"], ["channels", "Channels"], ["reports", "Reports"], ["settings", "Settings"], ["audit", "Audit log"]];
+var oidcDraft = null;
+var ADMIN_TABS = [["users", "Users"], ["channels", "Channels"], ["reports", "Reports"], ["storage", "Storage"], ["settings", "Settings"], ["audit", "Audit log"]];
 
 function adminGet() {
   return fetch("/admin/state", { credentials: "same-origin", cache: "no-store" }).then(function (r) {
@@ -5046,6 +5062,7 @@ function openAdmin(tab) {
       dialog("Admin", html, null, "Close", "large");
     }
     if (adminTab === "reports") verifyAdminReports(st.reports);
+    if (adminTab === "storage") loadAdminStorage();
   }).catch(function (err) { toast(err.message, "error"); });
 }
 
@@ -5085,8 +5102,30 @@ var ADMIN_VIEWS = {
         '<div class="admin-sub">' + tags + emailInfo + "joined " + esc(fmtDate(u.createdAt)) + "</div></div></div>" +
         '<div class="admin-acts">' + acts.join("") + "</div></div>";
     }).join("");
+    var invites = st.invites || [];
+    var invRows = invites.map(function (iv) {
+      var now = Math.floor(Date.now() / 1000);
+      var revoked = iv.revokedAt > 0;
+      var expired = !revoked && iv.expiresAt > 0 && now > iv.expiresAt;
+      var maxed = !revoked && iv.maxUses > 0 && iv.useCount >= iv.maxUses;
+      var active = !revoked && !expired && !maxed;
+      var status = revoked ? '<span class="admin-tag warn">revoked</span>'
+        : expired ? '<span class="admin-tag warn">expired</span>'
+        : maxed ? '<span class="admin-tag">limit reached</span>'
+        : '<span class="admin-tag">active</span>';
+      var uses = iv.useCount + (iv.maxUses > 0 ? " / " + iv.maxUses : "") + " used";
+      var exp = iv.expiresAt > 0 ? " · expires " + fmtDate(iv.expiresAt) : "";
+      return '<div class="admin-row' + (active ? "" : " muted") + '"><div><b>' + esc(iv.label || "Invite #" + iv.id) + "</b> " + status +
+        '<div class="admin-sub">' + esc(uses + exp) + (iv.createdBy ? " · by " + esc(iv.createdBy) : "") + "</div></div>" +
+        '<div class="admin-acts">' + (active ? adminBtn("admin-invite-revoke", "Revoke", { id: iv.id }, true) : "") + "</div></div>";
+    }).join("");
+    var inviteSection =
+      '<div class="admin-smtp" style="margin-top:16px"><div class="admin-bar"><div><b>Reusable invite links</b>' +
+      '<div class="admin-sub">Share one link to let multiple people create accounts even when open sign-up is off.</div></div>' +
+      adminBtn("admin-invite-create", "New invite link", {}) + "</div>" +
+      (invRows || '<p class="modal-note">No invite links yet.</p>') + "</div>";
     return '<div class="admin-bar"><span class="admin-sub">' + st.users.length + " accounts</span>" +
-      adminBtn("admin-create-user", "Add user", {}) + "</div>" + rows;
+      adminBtn("admin-create-user", "Add user", {}) + "</div>" + rows + inviteSection;
   },
 
   channels: function (st) {
@@ -5126,6 +5165,10 @@ var ADMIN_VIEWS = {
           : '<div class="admin-sub">' + (r.resolution === "removed" ? "Removed" : "Dismissed") + " by " + esc(r.resolvedBy) + " · " + esc(relTime(r.resolvedAt * 1000)) + "</div>") +
         "</div>";
     }).join("");
+  },
+
+  storage: function () {
+    return '<div id="admin-storage-box"><p class="modal-note">Loading storage usage…</p></div>';
   },
 
   settings: function (st) {
@@ -5189,7 +5232,9 @@ var ADMIN_VIEWS = {
         [["everyone", "Everyone"], ["admins", "Admins only"]]) +
       row("custom_emoji", "Custom server emoji", "Who can upload new custom emoji for this server.", s.customEmoji || "admins",
         [["admins", "Admins only"], ["everyone", "Everyone"]]) +
-      smtpBox;
+      smtpBox +
+      renderAdminOIDCBox(st) +
+      renderAdminBrandingBox(st);
   },
 
   audit: function (st) {
@@ -7207,6 +7252,428 @@ function deleteCustomEmoji(name) {
   }).catch(function (err) { toast(err.message || "Delete failed", "error"); });
 }
 
+// ══════════════════════════════════════════════════════════════════════════════
+// PHASE 3: ACTIVE SESSIONS, OIDC/SSO, RETENTION, BRANDING, INVITES, STORAGE
+// ══════════════════════════════════════════════════════════════════════════════
+
+// ── 3.1 Active Sessions & Device Management ─────────────────────────────────
+
+function openSessionsModal() {
+  fetch("/auth/sessions", { credentials: "same-origin", cache: "no-store" })
+    .then(function (r) { return r.json().then(function (d) { if (!r.ok) throw new Error(d.error || "HTTP " + r.status); return d; }); })
+    .then(function (data) {
+      var list = data.sessions || [];
+      var others = list.filter(function (s) { return !s.current; }).length;
+      var rows = list.map(function (s) {
+        var dev = window.HytteSessions ? HytteSessions.parseUA(s.userAgent) : (s.userAgent || "Browser");
+        var badges = (s.current ? '<span class="admin-tag">this device</span>' : "") +
+          (s.hasPush ? '<span class="admin-tag">push enabled</span>' : "");
+        var sub = "Signed in " + fmtDate(s.createdAt) +
+          (s.lastSeenAt ? " · active " + relTime(s.lastSeenAt * 1000) : "");
+        return '<div class="admin-row"><div><b>' + esc(dev) + "</b> " + badges +
+          '<div class="admin-sub">' + esc(sub) + "</div></div>" +
+          '<div class="admin-acts">' +
+          (!s.current ? '<button type="button" class="btn btn-sm btn-danger-ghost" data-act="session-revoke" data-id="' + esc(s.id) + '">Sign out</button>' : "") +
+          "</div></div>";
+      }).join("");
+      var html =
+        '<div class="admin-bar"><span class="admin-sub">' + list.length + (list.length === 1 ? " active session" : " active sessions") + "</span>" +
+        (others > 0 ? '<button type="button" class="btn btn-sm btn-danger-ghost" data-act="session-revoke-others">Sign out all other devices</button>' : "") +
+        "</div>" + (rows || '<p class="modal-note">No active sessions found.</p>');
+      dialog("Active sessions", html, null, "Close", true);
+    }).catch(function (err) { toast(err.message || "Could not load sessions", "error"); });
+}
+
+// ── 3.2 OIDC / SSO User Management & First-Time E2E Setup ───────────────────
+
+function openSSOManageModal() {
+  fetch("/auth/oidc/status", { credentials: "same-origin", cache: "no-store" })
+    .then(function (r) { return r.json().then(function (d) { if (!r.ok) throw new Error(d.error || "HTTP " + r.status); return d; }); })
+    .then(function (st) {
+      var ids = st.identities || [];
+      var rows = ids.map(function (oi) {
+        return '<div class="admin-row"><div><b>' + esc(oi.email || oi.subject) + "</b>" +
+          '<div class="admin-sub">' + esc(oi.issuer) + " · linked " + esc(fmtDate(oi.linkedAt)) + "</div></div>" +
+          '<div class="admin-acts"><button type="button" class="btn btn-sm btn-danger-ghost" data-act="sso-unlink" data-issuer="' + esc(oi.issuer) + '" data-subject="' + esc(oi.subject) + '">Unlink</button></div></div>';
+      }).join("");
+      var html =
+        '<p class="modal-note">Link your account to this server\'s single sign-on provider (Keycloak, Authentik, Authelia, Pocket ID, etc.) while keeping your existing end-to-end encryption keys and chat history.</p>' +
+        (rows || '<p class="modal-note">No SSO identities linked to your account yet.</p>') +
+        (st.configured ? '<div class="modal-actions" style="justify-content:flex-start;margin-top:12px"><a class="btn btn-accent" href="/auth/oidc/link">Link ' + esc(st.buttonLabel || "SSO") + "</a></div>" : '<p class="modal-note">Single sign-on is not currently enabled on this server.</p>');
+      dialog("Single sign-on (SSO)", html, null, "Close", true);
+    }).catch(function (err) { toast(err.message || "Could not load SSO status", "error"); });
+}
+
+// setupOIDCKeys runs once after just-in-time OIDC account creation so the user
+// generates their X25519/Ed25519 identity keys and local unlock passphrase.
+function setupOIDCKeys() {
+  return new Promise(function (resolve) {
+    var modal = $("e2e-setup-modal");
+    var form = $("e2e-setup-form");
+    modal.hidden = false;
+    form.password.focus();
+    form.onsubmit = function (e) {
+      e.preventDefault();
+      var pw = form.password.value;
+      if (pw.length < 10) return toast("Use a passphrase of at least 10 characters", "error");
+      if (pw !== form.password2.value) return toast("The passphrases don't match", "error");
+      var btn = form.querySelector('button[type="submit"].btn-accent');
+      btn.disabled = true;
+      btn.textContent = "Creating keys…";
+      var identity;
+      E2E.generateIdentity()
+        .then(function (id) {
+          identity = id;
+          return E2E.accountFor(S.me, pw, id);
+        })
+        .then(function (acc) {
+          return apiPost("/auth/oidc/setup-keys", acc);
+        })
+        .then(function (res) {
+          return E2E.importIdentity(identity.priv).then(function (k) {
+            return Keystore.save(S.me, res.keyId, k, !form.public.checked);
+          });
+        })
+        .then(function () {
+          modal.hidden = true;
+          form.reset();
+          resolve();
+        })
+        .catch(function (err) {
+          toast(err.message || "Could not create encryption keys", "error");
+          btn.disabled = false;
+          btn.textContent = "Create encryption keys";
+        });
+    };
+  });
+}
+
+// ── 3.3 Disappearing Messages / Channel Retention ───────────────────────────
+
+function openRetentionModal() {
+  var ch = currentChannel();
+  if (!ch) return;
+  if (ch.kind === "channel" && !S.admin) {
+    toast("Only admins can change message retention in public channels", "warn");
+    return;
+  }
+  var cur = Number(ch.retentionSeconds) || 0;
+  var opts = [
+    [0, "Off (keep messages forever)"],
+    [86400, "24 hours"],
+    [604800, "7 days"],
+    [2592000, "30 days"],
+    [7776000, "90 days"],
+  ];
+  var html =
+    '<p class="modal-note">Messages older than the selected period are automatically deleted from the server (pinned messages are kept).</p>' +
+    '<div class="radio-list">' + opts.map(function (o) {
+      return '<label class="modal-check"><input type="radio" name="seconds" value="' + o[0] + '"' + (o[0] === cur ? " checked" : "") + "><span>" + esc(o[1]) + "</span></label>";
+    }).join("") + "</div>";
+  dialog("Message retention · " + channelLabel(ch), html, "Save").then(function (f) {
+    if (!f) return;
+    wsSend("setRetention", { channel: ch.id, seconds: Number(f.seconds.value) || 0 });
+  });
+}
+
+function onChannelPruned(ev) {
+  var ch = S.channels.get(ev.channel);
+  var cutoff = Number(ev.cutoffMs) || 0;
+  if (!ch || !cutoff) return;
+  if (ch.pane) {
+    var list = ch.pane.querySelector(".msgs");
+    if (list) {
+      var removed = false;
+      list.querySelectorAll(".msg").forEach(function (card) {
+        var ts = Number(card.dataset.ts) || 0;
+        if (ts > 0 && ts < cutoff && !card.classList.contains("pinned")) {
+          card.remove();
+          removed = true;
+        }
+      });
+      if (removed) regroup(list);
+    }
+  }
+  if (S.index) {
+    var drop = [];
+    S.index.docs.forEach(function (d) {
+      if (d.c === ch.id && d.ts > 0 && d.ts < cutoff) drop.push(d.id);
+    });
+    drop.forEach(function (id) { S.index.remove(id); });
+  }
+}
+
+// ── 3.2/3.4/3.5 Admin OIDC, Branding, Invites & Storage ─────────────────────
+
+function renderAdminOIDCBox(st) {
+  var o = Object.assign({
+    enabled: false, issuer: "", clientId: "", hasClientSecret: false,
+    scopes: "openid profile email", buttonLabel: "Sign in with SSO",
+    autoRegister: false, disableLocalLogin: false, adminClaim: "", adminValue: "", trustIdpMfa: false,
+  }, st.oidc || {}, oidcDraft || {});
+  oidcDraft = null;
+  var dis = st.isOwner ? "" : " disabled";
+  var statusTag = st.oidc && st.oidc.configured
+    ? '<span class="admin-tag">enabled</span>'
+    : o.enabled ? '<span class="admin-tag warn">incomplete</span>' : '<span class="admin-tag">off</span>';
+  var cb = location.origin + "/auth/oidc/callback";
+  return '<div class="admin-smtp" id="admin-oidc" style="margin-top:14px">' +
+    '<div class="admin-bar"><div><b>Single Sign-On (OIDC)</b> ' + statusTag +
+      '<div class="admin-sub">Works with Keycloak, Authentik, Authelia, Pocket ID, Entra ID, and Google Workspace. Callback URL: <code>' + esc(cb) + "</code></div></div>" +
+      '<label class="modal-check admin-smtp-toggle"><input type="checkbox" data-oidc="enabled"' + (o.enabled ? " checked" : "") + dis + "><span>Enabled</span></label></div>" +
+    '<div class="admin-smtp-grid">' +
+      '<label class="auth-field"><span>Issuer URL</span><input class="auth-input" data-oidc="issuer" maxlength="512" placeholder="https://keycloak.example.com/realms/myteam" value="' + esc(o.issuer) + '" autocomplete="off"' + dis + "></label>" +
+      '<label class="auth-field"><span>Client ID</span><input class="auth-input" data-oidc="clientId" maxlength="256" placeholder="hytte" value="' + esc(o.clientId) + '" autocomplete="off"' + dis + "></label>" +
+    "</div>" +
+    '<div class="admin-smtp-grid">' +
+      '<label class="auth-field"><span>Client secret <small>(optional for PKCE)</small></span><input class="auth-input" type="password" data-oidc="clientSecret" maxlength="512" placeholder="' + (o.hasClientSecret ? "•••••••• (saved — leave blank to keep)" : "Optional client secret") + '" autocomplete="new-password"' + dis + "></label>" +
+      '<label class="auth-field"><span>Button label</span><input class="auth-input" data-oidc="buttonLabel" maxlength="64" placeholder="Sign in with Keycloak" value="' + esc(o.buttonLabel) + '" autocomplete="off"' + dis + "></label>" +
+    "</div>" +
+    '<div class="admin-smtp-grid">' +
+      '<label class="auth-field"><span>Scopes</span><input class="auth-input auth-mono" data-oidc="scopes" maxlength="256" value="' + esc(o.scopes) + '" autocomplete="off"' + dis + "></label>" +
+      '<label class="auth-field"><span>Admin role claim (optional)</span><input class="auth-input auth-mono" data-oidc="adminClaim" maxlength="128" placeholder="groups or realm_access.roles" value="' + esc(o.adminClaim) + '" autocomplete="off"' + dis + "></label>" +
+    "</div>" +
+    '<div class="admin-smtp-grid">' +
+      '<label class="auth-field"><span>Admin role value</span><input class="auth-input auth-mono" data-oidc="adminValue" maxlength="128" placeholder="hytte-admins" value="' + esc(o.adminValue) + '" autocomplete="off"' + dis + "></label>" +
+      '<div class="oidc-checks">' +
+        '<label class="modal-check"><input type="checkbox" data-oidc="autoRegister"' + (o.autoRegister ? " checked" : "") + dis + '><span>Auto-create accounts on first SSO login</span></label>' +
+        '<label class="modal-check"><input type="checkbox" data-oidc="trustIdpMfa"' + (o.trustIdpMfa ? " checked" : "") + dis + '><span>Trust IdP MFA (satisfies require MFA)</span></label>' +
+        '<label class="modal-check"><input type="checkbox" data-oidc="disableLocalLogin"' + (o.disableLocalLogin ? " checked" : "") + dis + '><span>Disable local password login</span></label>' +
+      "</div>" +
+    "</div>" +
+    (o.hasClientSecret && st.isOwner ? '<label class="modal-check admin-smtp-clear"><input type="checkbox" data-oidc="clearSecret"><span>Clear saved client secret</span></label>' : "") +
+    '<div class="admin-smtp-foot">' +
+      (st.isOwner
+        ? '<span class="admin-sub">Defaults load from <code>HYTTE_OIDC_*</code>; saving here overrides them.</span>' +
+          '<div class="admin-acts"><button type="button" class="btn btn-sm" data-act="admin-oidc-test">Test discovery</button>' +
+          '<button type="button" class="btn btn-sm btn-accent" data-act="admin-oidc-save">Save SSO settings</button></div>'
+        : '<span class="admin-sub">Only an instance owner can edit or test SSO settings.</span>') +
+    "</div></div>";
+}
+
+function readOIDCForm() {
+  var box = $("admin-oidc");
+  if (!box) return null;
+  var get = function (k) { var e = box.querySelector('[data-oidc="' + k + '"]'); return e ? e.value.trim() : ""; };
+  var chk = function (k) { var e = box.querySelector('[data-oidc="' + k + '"]'); return !!(e && e.checked); };
+  var secEl = box.querySelector('[data-oidc="clientSecret"]');
+  return {
+    enabled: chk("enabled"),
+    issuer: get("issuer"),
+    clientId: get("clientId"),
+    clientSecret: secEl ? secEl.value : "",
+    clearSecret: chk("clearSecret"),
+    scopes: get("scopes") || "openid profile email",
+    buttonLabel: get("buttonLabel") || "Sign in with SSO",
+    adminClaim: get("adminClaim"),
+    adminValue: get("adminValue"),
+    autoRegister: chk("autoRegister"),
+    trustIdpMfa: chk("trustIdpMfa"),
+    disableLocalLogin: chk("disableLocalLogin"),
+  };
+}
+
+function adminOIDCSave() {
+  var form = readOIDCForm();
+  if (!form) return;
+  if (form.enabled && (!form.issuer || !form.clientId)) {
+    return toast("Enter an Issuer URL and Client ID to enable SSO", "error");
+  }
+  oidcDraft = form;
+  dialog("Save SSO settings?",
+    '<p class="modal-text">Confirm with your owner password to update the server\'s OpenID Connect settings.</p>' +
+    '<label class="auth-field"><span>Your password (required)</span><input class="auth-input" type="password" name="pw" autocomplete="current-password" required></label>',
+    "Save").then(function (f) {
+    if (!f) return openAdmin("settings");
+    return deriveStepUp(f.pw.value).then(function (auth) {
+      return apiPost("/admin/oidc", Object.assign({}, form, { auth: auth }));
+    }).then(function () {
+      oidcDraft = null;
+      toast("SSO settings saved", "success");
+      openAdmin("settings");
+    });
+  }).catch(function (err) { toast(err.message, "error"); openAdmin("settings"); });
+}
+
+function adminOIDCTest() {
+  var form = readOIDCForm();
+  var issuer = (form && form.issuer) || (lastAdminState && lastAdminState.oidc && lastAdminState.oidc.issuer) || "";
+  if (!issuer) return toast("Enter an Issuer URL first", "error");
+  apiPost("/admin/oidc/test", { issuer: issuer }).then(function (res) {
+    toast("Discovery OK (" + res.jwksKeys + " signing keys found for " + res.issuer + ")", "success");
+  }).catch(function (err) { toast(err.message || "Discovery failed", "error"); });
+}
+
+function renderAdminBrandingBox(st) {
+  var b = st.branding || { name: "hytte", welcome: "", logoUrl: "" };
+  var dis = st.isOwner ? "" : " disabled";
+  return '<div class="admin-smtp" id="admin-branding" style="margin-top:14px">' +
+    '<div class="admin-bar"><div><b>Workspace branding</b>' +
+      '<div class="admin-sub">Customize the instance name, logo, and login tagline.</div></div></div>' +
+    '<div class="ce-picker-row" style="margin-bottom:8px">' +
+      '<div class="ce-preview" id="brand-logo-preview">' +
+        (b.logoUrl ? '<img src="' + esc(b.logoUrl) + '" alt="logo">' : '<span class="ce-preview-empty">🏠</span>') +
+      "</div>" +
+      '<div class="ce-picker-controls"><div class="ce-picker-btns">' +
+        (st.isOwner ? '<button type="button" class="btn btn-sm" data-act="admin-brand-logo-pick">Upload logo</button>' : "") +
+        (st.isOwner && b.logoUrl ? '<button type="button" class="btn btn-sm btn-ghost" data-act="admin-brand-logo-del">Remove</button>' : "") +
+      '</div><small class="auth-hint">PNG, WebP or JPEG · resized to 128 px (max 1 MiB).</small></div>' +
+      '<input type="file" id="brand-logo-file" accept="image/png,image/webp,image/jpeg" hidden>' +
+    "</div>" +
+    '<div class="admin-smtp-grid">' +
+      '<label class="auth-field"><span>Workspace name</span><input class="auth-input" data-brand="name" maxlength="48" value="' + esc(b.name || "hytte") + '"' + dis + "></label>" +
+      '<label class="auth-field"><span>Login tagline / welcome</span><input class="auth-input" data-brand="welcome" maxlength="200" value="' + esc(b.welcome || "") + '"' + dis + "></label>" +
+    "</div>" +
+    '<div class="admin-smtp-foot">' +
+      (st.isOwner
+        ? '<span class="admin-sub">Reload the page after saving to see header updates.</span>' +
+          '<button type="button" class="btn btn-sm btn-accent" data-act="admin-brand-save">Save branding</button>'
+        : '<span class="admin-sub">Only an instance owner can edit workspace branding.</span>') +
+    "</div></div>";
+}
+
+function adminBrandSave() {
+  var box = $("admin-branding");
+  if (!box) return;
+  var name = (box.querySelector('[data-brand="name"]').value || "").trim();
+  var welcome = (box.querySelector('[data-brand="welcome"]').value || "").trim();
+  dialog("Save workspace branding?",
+    '<p class="modal-text">Confirm with your owner password to update branding.</p>' +
+    '<label class="auth-field"><span>Your password (required)</span><input class="auth-input" type="password" name="pw" autocomplete="current-password" required></label>',
+    "Save").then(function (f) {
+    if (!f) return openAdmin("settings");
+    return deriveStepUp(f.pw.value).then(function (auth) {
+      return apiPost("/admin/branding", { name: name, welcome: welcome, auth: auth });
+    }).then(function () {
+      toast("Branding saved", "success");
+      openAdmin("settings");
+    });
+  }).catch(function (err) { toast(err.message, "error"); openAdmin("settings"); });
+}
+
+function adminBrandLogoPick() {
+  var inp = $("brand-logo-file");
+  if (!inp) return;
+  inp.onchange = function () {
+    var file = inp.files && inp.files[0];
+    if (!file) return;
+    var fd = new FormData();
+    fd.append("file", file);
+    fetch("/admin/branding/logo", {
+      method: "POST", credentials: "same-origin", headers: { "X-CSRF-Token": csrf() }, body: fd,
+    }).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (d) { if (!r.ok) throw new Error(d.error || "HTTP " + r.status); return d; });
+    }).then(function () {
+      toast("Workspace logo updated", "success");
+      openAdmin("settings");
+    }).catch(function (err) { toast(err.message || "Logo upload failed", "error"); });
+  };
+  inp.click();
+}
+
+function adminBrandLogoDel() {
+  fetch("/admin/branding/logo", {
+    method: "DELETE", credentials: "same-origin", headers: { "X-CSRF-Token": csrf() },
+  }).then(function (r) {
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    toast("Workspace logo removed", "success");
+    openAdmin("settings");
+  }).catch(function (err) { toast(err.message || "Could not remove logo", "error"); });
+}
+
+function adminInviteCreate() {
+  var html =
+    '<label class="auth-field"><span>Label <small>(optional)</small></span>' +
+    '<input class="auth-input" name="label" maxlength="80" placeholder="e.g. Engineering onboarding" autocomplete="off"></label>' +
+    '<label class="auth-field"><span>Max uses <small>(0 = unlimited)</small></span>' +
+    '<input class="auth-input" type="number" name="maxUses" min="0" max="10000" value="10"></label>' +
+    '<label class="auth-field"><span>Expires after</span>' +
+    '<select class="auth-input" name="ttlHours">' +
+    '<option value="24">24 hours</option><option value="168" selected>7 days</option><option value="720">30 days</option><option value="0">Never</option>' +
+    "</select></label>";
+  dialog("New reusable invite link", html, "Create link").then(function (f) {
+    if (!f) return openAdmin("users");
+    return apiPost("/admin/invites", {
+      label: f.label.value.trim(),
+      maxUses: Number(f.maxUses.value) || 0,
+      ttlHours: Number(f.ttlHours.value) || 0,
+    }).then(function (res) {
+      var link = (res && res.link) || "";
+      copyText(link).catch(function () {});
+      return dialog("Invite link created",
+        '<p class="modal-note">Share this link with the people you want to invite. It is only displayed once.</p>' +
+        '<code class="recovery-key" style="font-size:12px;word-break:break-all">' + esc(link) + "</code>",
+        null, "Done").then(function () { openAdmin("users"); });
+    });
+  }).catch(function (err) { toast(err.message, "error"); openAdmin("users"); });
+}
+
+function adminInviteRevoke(id) {
+  confirmDialog("Revoke invite link?", "People with this link will no longer be able to sign up. Existing accounts are unaffected.", "Revoke")
+    .then(function (ok) {
+      if (!ok) return openAdmin("users");
+      return apiPost("/admin/invites/revoke", { id: id }).then(function () {
+        toast("Invite link revoked", "success");
+        openAdmin("users");
+      });
+    }).catch(function (err) { toast(err.message, "error"); openAdmin("users"); });
+}
+
+function loadAdminStorage() {
+  fetch("/admin/storage", { credentials: "same-origin", cache: "no-store" })
+    .then(function (r) { return r.json().then(function (d) { if (!r.ok) throw new Error(d.error || "HTTP " + r.status); return d; }); })
+    .then(function (st) {
+      var box = $("admin-storage-box");
+      if (!box) return;
+      var up = st.uploads || { totalFiles: 0, totalBytes: 0, byUser: [], byChannel: [] };
+      var dbTotal = (st.dbBytes || 0) + (st.walBytes || 0) + (st.shmBytes || 0);
+      var userRows = (up.byUser || []).map(function (u) {
+        return '<div class="admin-row"><div><b>' + esc(displayName(u.username)) + '</b> <small class="people-handle">@' + esc(u.username) + "</small></div>" +
+          '<div class="admin-sub">' + u.files + " files · <b>" + esc(fmtSize(u.bytes)) + "</b></div></div>";
+      }).join("") || '<p class="modal-note">No uploads yet.</p>';
+      var chRows = (up.byChannel || []).map(function (c) {
+        var label = c.kind === "unassigned" ? "(unassigned)" : (c.name ? "#" + c.name : c.kind + " #" + c.channelId);
+        return '<div class="admin-row"><div><b>' + esc(label) + "</b></div>" +
+          '<div class="admin-sub">' + c.files + " files · <b>" + esc(fmtSize(c.bytes)) + "</b></div></div>";
+      }).join("") || '<p class="modal-note">No channel uploads yet.</p>';
+      box.innerHTML =
+        '<div class="storage-cards">' +
+          '<div class="storage-card"><span class="admin-sub">SQLite DB (+WAL)</span><b>' + esc(fmtSize(dbTotal)) + "</b></div>" +
+          '<div class="storage-card"><span class="admin-sub">Encrypted uploads (' + up.totalFiles + ')</span><b>' + esc(fmtSize(up.totalBytes)) + "</b></div>" +
+          '<div class="storage-card"><span class="admin-sub">Orphaned files (' + (st.orphanCount || 0) + ')</span><b>' + esc(fmtSize(st.orphanBytes || 0)) + "</b></div>" +
+        "</div>" +
+        '<div class="admin-bar" style="margin:12px 0"><span class="admin-sub">Maintenance</span><div class="admin-acts">' +
+          (st.orphanCount > 0 ? '<button type="button" class="btn btn-sm" data-act="admin-storage-clean" data-mode="orphans">Clean up orphans</button>' : "") +
+          '<button type="button" class="btn btn-sm btn-danger-ghost" data-act="admin-storage-clean" data-mode="old">Prune old uploads…</button>' +
+        "</div></div>" +
+        '<h4 class="storage-subhead">By user</h4>' + userRows +
+        '<h4 class="storage-subhead">By conversation</h4>' + chRows;
+    }).catch(function (err) {
+      var box = $("admin-storage-box");
+      if (box) box.innerHTML = '<p class="modal-note">' + esc(err.message || "Could not load storage stats") + "</p>";
+    });
+}
+
+function adminStorageClean(mode) {
+  var isOrphans = mode === "orphans";
+  var extra = isOrphans
+    ? '<p class="modal-text">Delete unreferenced upload files on disk? Active message attachments are not affected.</p>'
+    : '<p class="modal-text">Delete encrypted upload files older than the specified number of days. Messages referencing them will show an unavailable attachment.</p>' +
+      '<label class="auth-field"><span>Delete uploads older than (days)</span><input class="auth-input" type="number" name="days" min="1" max="3650" value="90" required></label>';
+  dialog(isOrphans ? "Clean up orphaned files?" : "Prune old uploads?",
+    extra + '<label class="auth-field"><span>Your password (required)</span><input class="auth-input" type="password" name="pw" autocomplete="current-password" required></label>',
+    isOrphans ? "Clean up" : "Prune").then(function (f) {
+    if (!f) return openAdmin("storage");
+    var payload = { orphans: isOrphans, olderThanDays: isOrphans ? 0 : (Number(f.days.value) || 0) };
+    return deriveStepUp(f.pw.value).then(function (auth) {
+      return apiPost("/admin/storage/cleanup", Object.assign(payload, { auth: auth }));
+    }).then(function (res) {
+      toast("Removed " + res.removedFiles + " files (" + fmtSize(res.freedBytes) + " freed)", "success");
+      openAdmin("storage");
+    });
+  }).catch(function (err) { toast(err.message, "error"); openAdmin("storage"); });
+}
+
 // ── Menus ───────────────────────────────────────────────────────────────────
 
 function closeMenus() {
@@ -7374,6 +7841,43 @@ var ACTIONS = {
   "admin-create-user": adminCreateUser,
   "admin-smtp-save": adminSmtpSave,
   "admin-smtp-test": adminSmtpTest,
+  "admin-oidc-save": adminOIDCSave,
+  "admin-oidc-test": adminOIDCTest,
+  "admin-brand-save": adminBrandSave,
+  "admin-brand-logo-pick": adminBrandLogoPick,
+  "admin-brand-logo-del": adminBrandLogoDel,
+  "admin-invite-create": adminInviteCreate,
+  "admin-invite-revoke": function (el) { adminInviteRevoke(Number(el.dataset.id)); },
+  "admin-storage-clean": function (el) { adminStorageClean(el.dataset.mode); },
+  sessions: openSessionsModal,
+  "session-revoke": function (el) {
+    apiPost("/auth/sessions/revoke", { id: el.dataset.id }).then(function () {
+      toast("Device signed out", "success");
+      openSessionsModal();
+    }).catch(function (err) { toast(err.message, "error"); });
+  },
+  "session-revoke-others": function () {
+    confirmDialog("Sign out all other devices?", "Every other browser and phone signed into this account will be logged out.", "Sign out others")
+      .then(function (ok) {
+        if (!ok) return;
+        return apiPost("/auth/sessions/revoke-others", {}).then(function () {
+          toast("Other devices signed out", "success");
+          openSessionsModal();
+        });
+      }).catch(function (err) { toast(err.message, "error"); });
+  },
+  "sso-manage": openSSOManageModal,
+  "sso-unlink": function (el) {
+    confirmDialog("Unlink SSO account?", "You can still sign in with your password or link SSO again later.", "Unlink")
+      .then(function (ok) {
+        if (!ok) return;
+        return apiPost("/auth/oidc/unlink", { issuer: el.dataset.issuer, subject: el.dataset.subject }).then(function () {
+          toast("SSO account unlinked", "success");
+          openSSOManageModal();
+        });
+      }).catch(function (err) { toast(err.message, "error"); });
+  },
+  "set-retention": openRetentionModal,
   "admin-channel": adminChannel,
   "admin-report": adminReport,
   report: function (el, card) { reportMessage(card); },
@@ -7570,11 +8074,19 @@ document.addEventListener("DOMContentLoaded", function () {
     return;
   }
   if (S.mfaRequired) return mfaGate();
+  // Show one-shot OIDC feedback notices if redirected back from SSO linking.
+  (function () {
+    var sp = new URLSearchParams(location.search);
+    if (sp.get("oidc") === "linked") toast("Single sign-on account linked!", "success");
+    else if (sp.get("oidc_error")) toast(sp.get("oidc_error"), "error");
+    if (sp.has("oidc") || sp.has("oidc_error")) history.replaceState(null, "", location.pathname + location.hash);
+  })();
   renderSetupNotice();
   loadEmojiData().then(function () {
     S.channels.forEach(function (ch) { if (ch.loaded) rerenderChannel(ch); });
   });
-  unlockIdentity().then(connectWS);
+  var readyP = metaFlag("needs-e2e-setup") ? setupOIDCKeys() : Promise.resolve();
+  readyP.then(unlockIdentity).then(connectWS);
   // Phones suspend background tabs and drop sockets without a close event:
   // reconnect as soon as the app is back or the network returns.
   window.addEventListener("online", function () { if (S.ident) connectWS(); });

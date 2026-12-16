@@ -49,6 +49,7 @@ type Client struct {
 	lastTyping   time.Time // only touched by readPump
 	lastPresence time.Time // only touched by readPump (HYT-08b)
 	sessionExp   time.Time // natural session expiry (HYT-16)
+	sessionHash  string    // hashed session token for per-device revocation (Phase 3.1)
 }
 
 // close terminates the socket. readPump's Read then returns an error, which
@@ -104,7 +105,8 @@ func (c *Client) fail(what string, err error) {
 		errors.Is(err, db.ErrGroupSize), errors.Is(err, db.ErrBadKeys),
 		errors.Is(err, chat.ErrAdminsOnly), errors.Is(err, db.ErrBadReport),
 		errors.Is(err, chat.ErrTooLarge), errors.Is(err, db.ErrPollClosed),
-		errors.Is(err, db.ErrNotPoll), errors.Is(err, db.ErrBadProfile):
+		errors.Is(err, db.ErrNotPoll), errors.Is(err, db.ErrBadProfile),
+		errors.Is(err, db.ErrBadRetention):
 		msg = err.Error()
 	case errors.Is(err, db.ErrNotFound):
 		msg = what + ": not found"
@@ -435,6 +437,21 @@ func (c *Client) dispatchReadPump(packet Packet) {
 		cha, err := ch.SetTopic(c.UserID, in.Channel, in.Topic)
 		if err != nil {
 			c.fail("Changing the topic", err)
+			return
+		}
+		c.hub.send(channelEvent(cha), audience(cha))
+
+	case "setRetention":
+		var in struct {
+			Channel int64 `json:"channel"`
+			Seconds int64 `json:"seconds"`
+		}
+		if !decode(&in) {
+			return
+		}
+		cha, err := ch.SetRetention(c.UserID, in.Channel, in.Seconds)
+		if err != nil {
+			c.fail("Changing message retention", err)
 			return
 		}
 		c.hub.send(channelEvent(cha), audience(cha))
@@ -1052,7 +1069,7 @@ func (c *Client) hello() ([]byte, error) {
 }
 
 // ServeWS will handle the socket connections for an authenticated user.
-func ServeWS(hub *Hub, w http.ResponseWriter, r *http.Request, userID int64, username string, sessionExp time.Time) bool {
+func ServeWS(hub *Hub, w http.ResponseWriter, r *http.Request, userID int64, username string, sessionExp time.Time, sessionHash string) bool {
 	// Default AcceptOptions enforce a same-origin check. Since the connection
 	// is authenticated by cookie, allowing any origin would let other sites
 	// open a socket as the logged-in user.
@@ -1064,13 +1081,14 @@ func ServeWS(hub *Hub, w http.ResponseWriter, r *http.Request, userID int64, use
 	conn.SetReadLimit(wsReadLimit)
 
 	client := &Client{
-		hub:        hub,
-		conn:       conn,
-		send:       make(chan []byte, 1024),
-		UserID:     userID,
-		Username:   username,
-		active:     true,
-		sessionExp: sessionExp,
+		hub:         hub,
+		conn:        conn,
+		send:        make(chan []byte, 1024),
+		UserID:      userID,
+		Username:    username,
+		active:      true,
+		sessionExp:  sessionExp,
+		sessionHash: sessionHash,
 	}
 	// hello goes into the buffer before the client is registered, so it is
 	// always the first event the browser sees.
