@@ -32,7 +32,7 @@ That one line builds hytte, starts it and prints a public `https://` URL your te
 - **Two-factor authentication.** Authenticator apps (TOTP), security keys, passwordless passkeys (with PRF key unwrap) and backup codes.
 - **Notifications and mobile.** Per-channel rules, encrypted keywords, Web Push decrypted in the service worker, and a responsive PWA you can install on your phone.
 - **On-device search.** Encrypted local index in IndexedDB with filters (`from:`, `in:`, `has:`, `before:`, `after:`, `is:thread`, `mentions:me`).
-- **Admin panel.** Invite-only or open sign-up, one-time setup links, roles, channel management, moderation reports and an audit log.
+- **Admin panel.** Invite-only or open sign-up, one-time setup links (copy or email via SMTP), roles, channel management, moderation reports and an audit log.
 - **One static binary.** Embedded web UI, fonts, icons and pure-Go SQLite (no CGO). Built-in self-signed TLS, Let's Encrypt, quick tunnels and named Cloudflare tunnels.
 
 ## Quick start

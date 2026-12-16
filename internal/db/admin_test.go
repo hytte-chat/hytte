@@ -304,3 +304,122 @@ func TestAdminChannels(t *testing.T) {
 		t.Errorf("delete a DM: %v", err)
 	}
 }
+
+func TestUserEmailAndConfig(t *testing.T) {
+	d := openTest(t)
+	a := mkUser(t, d, "alice")
+	b := mkUser(t, d, "bob")
+
+	for _, bad := range []string{"plain", "@example.com", "alice@", "alice@localhost", "a@b@c.com", "alice @example.com", strings.Repeat("a", 250) + "@b.co"} {
+		if err := d.SetEmail(b.ID, bad); !errors.Is(err, ErrBadEmail) {
+			t.Errorf("SetEmail(%q) = %v, want ErrBadEmail", bad, err)
+		}
+	}
+	if err := d.SetEmail(999, "nobody@example.com"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("SetEmail unknown = %v, want ErrNotFound", err)
+	}
+	if err := d.SetEmail(b.ID, "  bob@example.com  "); err != nil {
+		t.Fatalf("SetEmail: %v", err)
+	}
+	if got, ver, err := d.UserEmailStatus(b.ID); err != nil || got != "bob@example.com" || ver {
+		t.Fatalf("UserEmailStatus = (%q, %v, %v), want (bob@example.com, false, nil)", got, ver, err)
+	}
+
+	// Token verification flow + invalidation on address change.
+	vtok, vaddr, err := d.NewEmailVerifyToken(b.ID)
+	if err != nil || vaddr != "bob@example.com" {
+		t.Fatalf("NewEmailVerifyToken = (%q, %q, %v)", vtok, vaddr, err)
+	}
+	if _, _, err := d.VerifyEmailToken("wrong"); !errors.Is(err, ErrBadVerifyToken) {
+		t.Errorf("VerifyEmailToken(wrong) = %v, want ErrBadVerifyToken", err)
+	}
+	if u, em, err := d.VerifyEmailToken(vtok); err != nil || u.ID != b.ID || em != "bob@example.com" {
+		t.Fatalf("VerifyEmailToken = (%+v, %q, %v)", u, em, err)
+	}
+	if _, _, err := d.VerifyEmailToken(vtok); !errors.Is(err, ErrBadVerifyToken) {
+		t.Errorf("reusing verify token = %v, want ErrBadVerifyToken", err)
+	}
+	if _, ver, _ := d.UserEmailStatus(b.ID); !ver {
+		t.Error("expected bob email verified after VerifyEmailToken")
+	}
+	// Saving the same address preserves verified=true; changing address resets verified=false.
+	if changed, ver, err := d.SetUserEmail(b.ID, "bob@example.com"); err != nil || changed || !ver {
+		t.Errorf("same email SetUserEmail = (%v, %v, %v), want (false, true, nil)", changed, ver, err)
+	}
+	if changed, ver, err := d.SetUserEmail(b.ID, "bob2@example.com"); err != nil || !changed || ver {
+		t.Errorf("new email SetUserEmail = (%v, %v, %v), want (true, false, nil)", changed, ver, err)
+	}
+	if err := d.SetEmail(b.ID, "bob@example.com"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Completing a setup link automatically marks an assigned email verified.
+	pend, setupTok, err := d.CreatePendingUser("dave")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SetEmail(pend.ID, "dave@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.CompleteSetup(setupTok, account(77)); err != nil {
+		t.Fatalf("CompleteSetup: %v", err)
+	}
+	if em, ver, err := d.UserEmailStatus(pend.ID); err != nil || em != "dave@example.com" || !ver {
+		t.Errorf("after CompleteSetup UserEmailStatus = (%q, %v, %v), want (dave@example.com, true, nil)", em, ver, err)
+	}
+
+	adminList, err := d.AdminUsers()
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundEmail := ""
+	for _, u := range adminList {
+		if u.ID == b.ID {
+			foundEmail = u.Email
+		}
+	}
+	if foundEmail != "bob@example.com" {
+		t.Errorf("AdminUsers email = %q, want bob@example.com", foundEmail)
+	}
+
+	// Clearing with "" works; deleting an account wipes any stored email.
+	if err := d.SetEmail(a.ID, "alice@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SetEmail(a.ID, "   "); err != nil {
+		t.Fatalf("clear email: %v", err)
+	}
+	if got, _ := d.UserEmail(a.ID); got != "" {
+		t.Errorf("cleared email = %q, want empty", got)
+	}
+	if _, err := d.DeleteUser(b.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := d.UserEmail(b.ID); got != "" {
+		t.Errorf("deleted user email = %q, want empty", got)
+	}
+	if err := d.SetEmail(b.ID, "again@example.com"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("SetEmail deleted = %v, want ErrNotFound", err)
+	}
+
+	// Generic key/value config store round-trip and upsert.
+	if v, ok, err := d.ConfigGet("smtp.host"); err != nil || ok || v != "" {
+		t.Fatalf("unset ConfigGet = (%q, %v, %v)", v, ok, err)
+	}
+	if err := d.ConfigSet("smtp.host", "smtp.one.test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.ConfigSet("smtp.host", "smtp.two.test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.ConfigSet("smtp.port", "587"); err != nil {
+		t.Fatal(err)
+	}
+	if v, ok, err := d.ConfigGet("smtp.host"); err != nil || !ok || v != "smtp.two.test" {
+		t.Errorf("ConfigGet = (%q, %v, %v)", v, ok, err)
+	}
+	all, err := d.ConfigAll()
+	if err != nil || len(all) != 2 || all["smtp.host"] != "smtp.two.test" || all["smtp.port"] != "587" {
+		t.Errorf("ConfigAll = %v, %v", all, err)
+	}
+}

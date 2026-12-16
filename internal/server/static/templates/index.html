@@ -172,8 +172,19 @@
                 <input class="auth-input" name="fullName" maxlength="80" autocomplete="name" placeholder="e.g. Ada Lovelace"></label>
             <label class="auth-field"><span>Nickname <small>(optional)</small></span>
                 <input class="auth-input" name="nickname" maxlength="40" autocomplete="nickname" placeholder="Shown instead of full name or username"></label>
+            <div class="auth-field">
+                <div class="profile-email-head">
+                    <span>Email <small>(optional)</small></span>
+                    <span id="profile-email-status"></span>
+                </div>
+                <div class="profile-email-row">
+                    <input class="auth-input" type="email" name="email" id="profile-email" maxlength="254" autocomplete="email" placeholder="you@example.com">
+                    <button class="btn btn-sm" type="button" id="profile-email-resend" hidden>Resend verification</button>
+                </div>
+                <small class="auth-hint" id="profile-email-hint">Private to you and server admins. Changing your address sends a verification email.</small>
+            </div>
             <label class="modal-check"><input type="checkbox" name="linkPreviews"><span>Create previews for links I send (off: only YouTube, made locally)</span></label>
-            <p class="modal-note">Your profile and picture are visible to everyone on this server and stay unencrypted.</p>
+            <p class="modal-note">Your name and picture are visible to everyone on this server; your email address is private to you and server admins.</p>
             <div class="modal-actions">
                 <button class="btn" type="button" data-act="close-modal">Cancel</button>
                 <button class="btn btn-accent" type="submit" id="profile-submit">Save profile</button>

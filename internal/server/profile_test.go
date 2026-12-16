@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -18,6 +19,7 @@ import (
 	"testing"
 
 	"hyttechat.com/hytte/internal/db"
+	"hyttechat.com/hytte/internal/mail"
 )
 
 // jpegWithExif builds a valid JPEG containing a synthetic APP1 EXIF segment
@@ -117,11 +119,11 @@ func TestProfileRoutes(t *testing.T) {
 	var notified int
 	mux := http.NewServeMux()
 	auth := &authHandlers{db: database}
-	profileRoutes(mux, auth, database, avatarDir, func(uid int64) {
+	profileRoutes(mux, auth, database, nil, avatarDir, func(uid int64) {
 		if uid == u.ID {
 			notified++
 		}
-	})
+	}, nil)
 	h := securityHeaders(false, mux)
 
 	upload := func(imgBytes []byte) string {
@@ -216,5 +218,114 @@ func TestProfileRoutes(t *testing.T) {
 	}
 	if notified != 4 {
 		t.Errorf("notified = %d, want 4", notified)
+	}
+}
+
+func TestProfileEmailVerificationFlow(t *testing.T) {
+	dir := t.TempDir()
+	database, err := db.Open(filepath.Join(dir, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { database.Close() })
+
+	fill := func(n int, b byte) string { return base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{b}, n)) }
+	u, err := database.CreateUser("alice", db.Account{
+		Salt: fill(16, 1), KDF: db.DefaultKDF, Auth: fill(32, 2), Bundle: "bundle",
+		PubDH: fill(32, 3), PubSign: fill(32, 4),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, _ := database.CreateSession(u.ID)
+	sess, _ := database.ValidateSession(tok)
+
+	mailer := newMailStore(database, mail.Config{
+		Enabled: true,
+		Host:    "smtp.chat.test",
+		Port:    587,
+		From:    "noreply@chat.test",
+		TLS:     mail.TLSStartTLS,
+	}, "chat.test")
+	var sent []mail.Message
+	mailer.sendFn = func(_ context.Context, _ mail.Config, _ string, msg mail.Message) error {
+		sent = append(sent, msg)
+		return nil
+	}
+
+	mux := http.NewServeMux()
+	auth := &authHandlers{db: database, limiter: newAuthLimiter(false)}
+	profileRoutes(mux, auth, database, mailer, filepath.Join(dir, "avatars"), nil, func(_ *http.Request, token string) string {
+		return "https://chat.test/auth/verify-email#" + token
+	})
+	mux.HandleFunc("POST /auth/verify-email", auth.verifyEmail)
+	h := securityHeaders(false, mux)
+
+	doJSON := func(method, path string, body any) (*httptest.ResponseRecorder, map[string]any) {
+		t.Helper()
+		var buf bytes.Buffer
+		if body != nil {
+			json.NewEncoder(&buf).Encode(body)
+		}
+		r := httptest.NewRequest(method, path, &buf)
+		if body != nil {
+			r.Header.Set("Content-Type", "application/json")
+		}
+		r.Header.Set("X-CSRF-Token", sess.CSRFToken)
+		r.AddCookie(&http.Cookie{Name: sessionCookie, Value: tok})
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		var out map[string]any
+		_ = json.Unmarshal(w.Body.Bytes(), &out)
+		return w, out
+	}
+
+	// 1. Initial GET /profile has empty unverified email and smtpConfigured=true.
+	w, out := doJSON("GET", "/profile", nil)
+	if w.Code != 200 || out["email"] != "" || out["emailVerified"] != false || out["smtpConfigured"] != true {
+		t.Fatalf("GET /profile = %d %v", w.Code, out)
+	}
+
+	// 2. Saving a new email sends a verification email and marks emailVerified=false.
+	w, out = doJSON("POST", "/profile", map[string]any{
+		"fullName": "Alice", "nickname": "Ally", "linkPreviews": true, "email": "alice@example.com",
+	})
+	if w.Code != 200 || out["email"] != "alice@example.com" || out["emailVerified"] != false || out["verificationSent"] != true {
+		t.Fatalf("POST /profile set email = %d %v", w.Code, out)
+	}
+	if len(sent) != 1 || !strings.Contains(sent[0].HTML, "Hello Alice,") {
+		t.Fatalf("expected 1 verification email, got %d", len(sent))
+	}
+
+	// Extract token from emailed plain-text link and verify via POST /auth/verify-email.
+	const prefix = "https://chat.test/auth/verify-email#"
+	idx := strings.Index(sent[0].Text, prefix)
+	if idx < 0 {
+		t.Fatalf("verification link missing from email:\n%s", sent[0].Text)
+	}
+	vtok := strings.Fields(sent[0].Text[idx+len(prefix):])[0]
+	w, vout := doJSON("POST", "/auth/verify-email", map[string]any{"token": vtok})
+	if w.Code != 200 || vout["email"] != "alice@example.com" || vout["username"] != "alice" {
+		t.Fatalf("POST /auth/verify-email = %d %v", w.Code, vout)
+	}
+
+	// 3. Profile now shows verified=true, and saving non-email fields keeps it verified without re-emailing.
+	w, out = doJSON("POST", "/profile", map[string]any{
+		"fullName": "Alice L.", "nickname": "Ally", "linkPreviews": true, "email": "alice@example.com",
+	})
+	if w.Code != 200 || out["emailVerified"] != true || len(sent) != 1 {
+		t.Fatalf("POST /profile same email = %d %v (sent=%d)", w.Code, out, len(sent))
+	}
+
+	// 4. Changing to a new email resets verified=false and sends a new verification link; resend works too.
+	w, out = doJSON("POST", "/profile", map[string]any{
+		"fullName": "Alice L.", "nickname": "Ally", "linkPreviews": true, "email": "alice@new.test",
+	})
+	if w.Code != 200 || out["emailVerified"] != false || out["verificationSent"] != true || len(sent) != 2 {
+		t.Fatalf("POST /profile changed email = %d %v (sent=%d)", w.Code, out, len(sent))
+	}
+	w, _ = doJSON("POST", "/profile/email/verify", map[string]any{})
+	if w.Code != 204 || len(sent) != 3 {
+		t.Fatalf("POST /profile/email/verify = %d (sent=%d)", w.Code, len(sent))
 	}
 }

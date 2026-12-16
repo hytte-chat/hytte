@@ -176,6 +176,13 @@ func TestApplyEnvPrecedenceAndFields(t *testing.T) {
 		"HYTTE_LE_HTTP":           "8080",
 		"HYTTE_LE_TLS":            "8443",
 		"HYTTE_LE_STAGING":        "true",
+		"HYTTE_SMTP_HOST":         "smtp.example.com",
+		"HYTTE_SMTP_PORT":         "465",
+		"HYTTE_SMTP_TLS":          "TLS",
+		"HYTTE_SMTP_USER":         "mailer",
+		"HYTTE_SMTP_PASS":         "s3cr3t!",
+		"HYTTE_SMTP_FROM":         "chat@example.com",
+		"HYTTE_SMTP_FROM_NAME":    "hytte notifications",
 	}
 
 	procEnv := map[string]string{
@@ -248,6 +255,10 @@ func TestApplyEnvPrecedenceAndFields(t *testing.T) {
 	if cfg.LEHTTPPort != 8080 || cfg.LETLSPort != 8443 || !cfg.LEStaging {
 		t.Errorf("LE ports/staging mismatch: http=%d tls=%d staging=%v", cfg.LEHTTPPort, cfg.LETLSPort, cfg.LEStaging)
 	}
+	if !cfg.SMTP.Enabled || cfg.SMTP.Host != "smtp.example.com" || cfg.SMTP.Port != 465 || cfg.SMTP.TLS != "tls" ||
+		cfg.SMTP.Username != "mailer" || cfg.SMTP.Password != "s3cr3t!" || cfg.SMTP.From != "chat@example.com" || cfg.SMTP.FromName != "hytte notifications" {
+		t.Errorf("SMTP config mismatch: %+v", cfg.SMTP)
+	}
 }
 
 func TestApplyEnvInvalidValues(t *testing.T) {
@@ -259,6 +270,9 @@ func TestApplyEnvInvalidValues(t *testing.T) {
 		{"bad max upload", map[string]string{"HYTTE_MAX_UPLOAD": "big"}},
 		{"bad bool", map[string]string{"HYTTE_TUNNEL": "maybe"}},
 		{"bad le-http", map[string]string{"HYTTE_LE_HTTP": "nope"}},
+		{"bad smtp tls", map[string]string{"HYTTE_SMTP_TLS": "ssl2"}},
+		{"bad smtp port", map[string]string{"HYTTE_SMTP_PORT": "70000"}},
+		{"bad smtp from", map[string]string{"HYTTE_SMTP_FROM": "not-an-email"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

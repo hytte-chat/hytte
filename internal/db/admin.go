@@ -234,6 +234,7 @@ func (d *DB) DeleteUser(userID int64) (DeletedUser, error) {
 		`DELETE FROM channel_reads WHERE user_id = ?`,
 		`DELETE FROM thread_reads WHERE user_id = ?`,
 		`DELETE FROM thread_follows WHERE user_id = ?`,
+		`DELETE FROM email_verifications WHERE user_id = ?`,
 		`DELETE FROM channel_keys WHERE recipient_key_id IN (SELECT id FROM identity_keys WHERE user_id = ?)`,
 		`DELETE FROM key_requests WHERE key_id IN (SELECT id FROM identity_keys WHERE user_id = ?)`,
 	} {
@@ -243,7 +244,7 @@ func (d *DB) DeleteUser(userID int64) (DeletedUser, error) {
 	}
 	if _, err := tx.Exec(`
 		UPDATE users SET username = ?, auth_hash = '', salt = '', kdf = '', key_bundle = '', recovery_bundle = '',
-			full_name = '', nickname = '', avatar = '', webauthn_handle = NULL, identity_key_id = NULL,
+			full_name = '', nickname = '', avatar = '', email = '', email_verified = 0, webauthn_handle = NULL, identity_key_id = NULL,
 			is_admin = 0, is_owner = 0, disabled = 1, deleted = 1
 		WHERE id = ?`, DeletedPrefix+strconv.FormatInt(userID, 10), userID); err != nil {
 		return DeletedUser{}, err
@@ -262,22 +263,24 @@ func (d *DB) DeleteUser(userID int64) (DeletedUser, error) {
 
 // AdminUser is a row of the admin panel's user list.
 type AdminUser struct {
-	ID        int64  `json:"id"`
-	Name      string `json:"name"`
-	FullName  string `json:"fullName,omitempty"`
-	Nickname  string `json:"nickname,omitempty"`
-	Admin     bool   `json:"admin"`
-	Owner     bool   `json:"owner,omitempty"`
-	Disabled  bool   `json:"disabled"`
-	Pending   bool   `json:"pending"` // hasn't set a password yet
-	MFA       bool   `json:"mfa"`
-	CreatedAt int64  `json:"createdAt"`
+	ID            int64  `json:"id"`
+	Name          string `json:"name"`
+	FullName      string `json:"fullName,omitempty"`
+	Nickname      string `json:"nickname,omitempty"`
+	Email         string `json:"email,omitempty"`
+	EmailVerified bool   `json:"emailVerified,omitempty"`
+	Admin         bool   `json:"admin"`
+	Owner         bool   `json:"owner,omitempty"`
+	Disabled      bool   `json:"disabled"`
+	Pending       bool   `json:"pending"` // hasn't set a password yet
+	MFA           bool   `json:"mfa"`
+	CreatedAt     int64  `json:"createdAt"`
 }
 
 // AdminUsers lists every account that isn't deleted.
 func (d *DB) AdminUsers() ([]AdminUser, error) {
 	rows, err := d.sql.Query(`
-		SELECT u.id, u.username, u.full_name, u.nickname, u.is_admin, u.is_owner, u.disabled, u.auth_hash = '', u.created_at,
+		SELECT u.id, u.username, u.full_name, u.nickname, u.email, u.email_verified != 0, u.is_admin, u.is_owner, u.disabled, u.auth_hash = '', u.created_at,
 			EXISTS (SELECT 1 FROM totp t WHERE t.user_id = u.id) OR EXISTS (SELECT 1 FROM webauthn_credentials w WHERE w.user_id = u.id)
 		FROM users u WHERE u.deleted = 0 ORDER BY u.username COLLATE NOCASE`)
 	if err != nil {
@@ -287,7 +290,7 @@ func (d *DB) AdminUsers() ([]AdminUser, error) {
 	out := []AdminUser{}
 	for rows.Next() {
 		var u AdminUser
-		if err := rows.Scan(&u.ID, &u.Name, &u.FullName, &u.Nickname, &u.Admin, &u.Owner, &u.Disabled, &u.Pending, &u.CreatedAt, &u.MFA); err != nil {
+		if err := rows.Scan(&u.ID, &u.Name, &u.FullName, &u.Nickname, &u.Email, &u.EmailVerified, &u.Admin, &u.Owner, &u.Disabled, &u.Pending, &u.CreatedAt, &u.MFA); err != nil {
 			return nil, err
 		}
 		out = append(out, u)

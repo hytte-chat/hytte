@@ -1,12 +1,13 @@
 module hyttechat.com/hytte
 
-go 1.26.0
+go 1.26.10
 
 require (
 	github.com/chromedp/chromedp v0.24.6
 	github.com/coder/websocket v1.8.16
 	github.com/go-acme/lego/v4 v4.35.2
 	github.com/go-webauthn/webauthn v0.18.2
+	github.com/wneessen/go-mail v0.8.2
 	golang.org/x/crypto v0.60.0
 	golang.org/x/image v0.48.0
 	golang.org/x/net v0.63.0

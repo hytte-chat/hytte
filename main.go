@@ -75,6 +75,14 @@ func main() {
 	flag.IntVar(&cfg.LETLSPort, "le-tls", defaultLETLS, "")
 	flag.BoolVar(&cfg.LEStaging, "le-staging", false, "")
 
+	flag.BoolVar(&cfg.SMTP.Enabled, "smtp-enabled", false, "")
+	flag.StringVar(&cfg.SMTP.Host, "smtp-host", "", "")
+	flag.IntVar(&cfg.SMTP.Port, "smtp-port", 0, "")
+	flag.StringVar(&cfg.SMTP.Username, "smtp-user", "", "")
+	flag.StringVar(&cfg.SMTP.From, "smtp-from", "", "")
+	flag.StringVar(&cfg.SMTP.FromName, "smtp-from-name", "", "")
+	flag.StringVar(&cfg.SMTP.TLS, "smtp-tls", "", "")
+
 	flag.StringVar(&envFile, "env-file", "", "")
 	flag.BoolVar(&allowInsecureEnv, "allow-insecure-env", false, "")
 	flag.BoolVar(&showVersion, "v", false, "")
@@ -94,6 +102,8 @@ func main() {
 			cfg.RegistrationFlag = true
 		case "require-mfa":
 			cfg.RequireMFAFlag = true
+		case "smtp-enabled":
+			cfg.SMTPEnabledSet = true
 		}
 	})
 
@@ -255,6 +265,15 @@ TLS options:
       --le-http            Local port for the HTTP-01 challenge      (default: %[6]d)
       --le-tls             Local port for the TLS-ALPN-01 challenge  (default: %[7]d)
       --le-staging         Use the Let's Encrypt staging CA for testing
+
+Email options (defaults for invite/setup links; editable in Admin → Settings):
+      --smtp-host          SMTP server hostname                      (env: HYTTE_SMTP_HOST)
+      --smtp-port          SMTP server port                          (default: 587, or 465 for tls)
+      --smtp-tls           SMTP encryption: starttls, tls, or none   (default: starttls)
+      --smtp-user          SMTP auth username                        (env: HYTTE_SMTP_USER; password via HYTTE_SMTP_PASS or Admin UI)
+      --smtp-from          From email address for setup-link emails  (env: HYTTE_SMTP_FROM)
+      --smtp-from-name     Optional From display name                (env: HYTTE_SMTP_FROM_NAME)
+      --smtp-enabled       Enable emailing setup links on startup    (default: auto when host+from set)
 
 Misc options:
       --env-file           Env file to load                          (default: ~/.config/hytte/env,

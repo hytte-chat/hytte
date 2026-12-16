@@ -21,8 +21,10 @@ maintenance branches: please upgrade.
 hytte encrypts messages, reactions, files and link previews end to end in
 the browser. The server stores ciphertext and can't read conversations. It
 does see metadata: who is in which conversation, who sent a message when,
-message sizes, reactions' existence, profiles (names, avatars) and IP
-addresses.
+message sizes, reactions' existence, profiles (names, avatars), optional
+user email addresses (visible only to the user and admins) and IP addresses.
+When optional SMTP delivery is enabled, one-time 24-hour setup and email-verification
+links transit the configured SMTP server; message content is never emailed.
 
 What end-to-end encryption in a web app can't protect against: the server
 delivers the JavaScript that does the encryption. Whoever controls the server
