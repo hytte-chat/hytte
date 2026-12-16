@@ -78,15 +78,13 @@ func (a *authHandlers) currentSession(r *http.Request) (db.Session, string, bool
 	var c *http.Cookie
 	var err error
 	if a.secure(r) {
+		// Served securely: only the __Host- cookie is honoured. Falling back to
+		// the plain cookie here would undo the __Host- hardening (HYT-18), since
+		// a sibling subdomain or a non-HTTPS origin can set the plain cookie but
+		// not the __Host- one — re-opening session fixation.
 		c, err = r.Cookie(hostSessionCookie)
-	}
-	if c == nil || err != nil {
-		if !a.secure(r) {
-			c, err = r.Cookie(sessionCookie)
-		} else {
-			// Allow fallback to plain sessionCookie only when non-__Host test cookies are used.
-			c, err = r.Cookie(sessionCookie)
-		}
+	} else {
+		c, err = r.Cookie(sessionCookie)
 	}
 	if err != nil || c == nil {
 		return db.Session{}, "", false
