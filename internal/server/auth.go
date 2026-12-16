@@ -68,6 +68,7 @@ type loginPageData struct {
 	OpenRegistration bool
 	Register         bool
 	Setup            bool
+	VerifyEmail      bool
 	Passkeys         bool
 	V                string
 }
@@ -257,6 +258,12 @@ func (a *authHandlers) setupPage(w http.ResponseWriter, r *http.Request) {
 	a.render(w, loginPageData{Setup: true})
 }
 
+// verifyEmailPage serves the page behind an email-verification link; like
+// setupPage, the single-use token lives in the URL fragment.
+func (a *authHandlers) verifyEmailPage(w http.ResponseWriter, r *http.Request) {
+	a.render(w, loginPageData{VerifyEmail: true})
+}
+
 // ── JSON helpers ────────────────────────────────────────────────────────────
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -407,7 +414,8 @@ func (a *authHandlers) keysResponse(w http.ResponseWriter, userID int64, csrf st
 func accountError(w http.ResponseWriter, what string, err error) {
 	switch {
 	case errors.Is(err, db.ErrInvalidUsername), errors.Is(err, db.ErrUserExists),
-		errors.Is(err, db.ErrBadAccount), errors.Is(err, db.ErrBadSetupToken):
+		errors.Is(err, db.ErrBadAccount), errors.Is(err, db.ErrBadSetupToken),
+		errors.Is(err, db.ErrBadVerifyToken), errors.Is(err, db.ErrBadEmail):
 		jsonError(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, db.ErrBadCredentials):
 		jsonError(w, http.StatusUnauthorized, err.Error())
@@ -583,6 +591,29 @@ func (a *authHandlers) setup(w http.ResponseWriter, r *http.Request) {
 		a.userChanged(u.ID)
 	}
 	a.finishAuth(w, r, u)
+}
+
+// verifyEmail consumes a profile email verification token.
+func (a *authHandlers) verifyEmail(w http.ResponseWriter, r *http.Request) {
+	if !a.rateLimitIP(w, r, "verify-email", 20, 10) {
+		return
+	}
+	var in struct {
+		Token string `json:"token"`
+	}
+	if !preLogin(w, r, &in) {
+		return
+	}
+	u, email, err := a.db.VerifyEmailToken(in.Token)
+	if err != nil {
+		accountError(w, "Email verification", err)
+		return
+	}
+	log.Printf("Verified email address for %q", u.Username)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"username": u.Username,
+		"email":    email,
+	})
 }
 
 // dismissSetupNotice clears the user's pending setup-link security banner (HYT-01c).

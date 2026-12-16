@@ -313,6 +313,25 @@ var migrations = []string{
 	 UPDATE users SET is_owner = 1 WHERE id = (SELECT MIN(id) FROM users WHERE is_admin = 1 AND deleted = 0);
 	 ALTER TABLE reports ADD COLUMN envelope  TEXT    NOT NULL DEFAULT '';
 	 ALTER TABLE reports ADD COLUMN parent_id INTEGER NOT NULL DEFAULT 0;`,
+	// 14: optional per-user email (admin metadata, for sending setup links)
+	// and a generic key/value config store (for application settings such as
+	// SMTP configuration). See FEAT-SMTP.
+	`ALTER TABLE users ADD COLUMN email TEXT NOT NULL DEFAULT '';
+	 CREATE TABLE config (
+		key   TEXT PRIMARY KEY,
+		value TEXT NOT NULL
+	 );`,
+	// 15: per-user email verification state and single-use verification tokens
+	// (completing a setup link verifies an existing address; changing email in
+	// profile requires clicking a verification email).
+	`ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 0;
+	 CREATE TABLE email_verifications (
+		token_hash TEXT    PRIMARY KEY,
+		user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		email      TEXT    NOT NULL,
+		expires_at INTEGER NOT NULL
+	 );
+	 CREATE INDEX email_verifications_user ON email_verifications(user_id);`,
 }
 
 // LegacySuffix is appended to a pre-E2E-v2 database (and its uploads

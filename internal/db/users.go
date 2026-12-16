@@ -495,6 +495,14 @@ func (d *DB) CompleteSetup(token string, a Account) (User, error) {
 	if _, err := tx.Exec(`DELETE FROM setup_tokens WHERE user_id = ?`, uid); err != nil {
 		return User{}, err
 	}
+	// Completing an account setup link also verifies any email address already
+	// assigned to the account, and clears stale email verification tokens.
+	if _, err := tx.Exec(`UPDATE users SET email_verified = CASE WHEN email != '' THEN 1 ELSE 0 END WHERE id = ?`, uid); err != nil {
+		return User{}, err
+	}
+	if _, err := tx.Exec(`DELETE FROM email_verifications WHERE user_id = ?`, uid); err != nil {
+		return User{}, err
+	}
 	// HYT-07: always revoke all existing sessions on account setup/recovery.
 	if _, err := tx.Exec(`DELETE FROM sessions WHERE user_id = ?`, uid); err != nil {
 		return User{}, err
@@ -536,6 +544,176 @@ func (d *DB) SetupNotice(userID int64) (ts int64, actor string, err error) {
 func (d *DB) ClearSetupNotice(userID int64) error {
 	_, err := d.sql.Exec(`UPDATE users SET setup_notice_at = 0, setup_notice_by = '' WHERE id = ?`, userID)
 	return err
+}
+
+// maxEmailLen caps a stored email address (RFC 5321 forward-path limit).
+const maxEmailLen = 254
+
+// EmailVerifyTTL is how long a profile email verification link stays valid.
+const EmailVerifyTTL = 24 * time.Hour
+
+// ErrBadEmail is returned for a malformed email address.
+var ErrBadEmail = errors.New("enter a valid email address")
+
+// ErrBadVerifyToken is returned for an unknown, expired, or superseded email
+// verification token.
+var ErrBadVerifyToken = errors.New("this verification link is invalid or has expired")
+
+// ValidEmail does a light syntactic check: non-empty addresses must have a
+// single '@' with text on both sides, a dot in the domain, and no spaces.
+// Empty clears the address.
+func ValidEmail(email string) bool {
+	if email == "" {
+		return true
+	}
+	if len(email) > maxEmailLen || strings.ContainsAny(email, " \t\r\n") {
+		return false
+	}
+	at := strings.IndexByte(email, '@')
+	return at > 0 && at < len(email)-1 && strings.IndexByte(email[at+1:], '@') < 0 && strings.Contains(email[at+1:], ".")
+}
+
+// SetUserEmail stores (or clears, with "") a user's optional email address.
+// Changing to a different address resets email_verified to false and invalidates
+// any pending verification links; keeping the same address preserves its
+// verification status.
+func (d *DB) SetUserEmail(userID int64, email string) (changed bool, verified bool, err error) {
+	email = strings.TrimSpace(email)
+	if !ValidEmail(email) {
+		return false, false, ErrBadEmail
+	}
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return false, false, err
+	}
+	defer tx.Rollback()
+
+	var cur string
+	var curVer bool
+	if err := tx.QueryRow(`SELECT email, email_verified != 0 FROM users WHERE id = ? AND deleted = 0`, userID).Scan(&cur, &curVer); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, false, ErrNotFound
+		}
+		return false, false, err
+	}
+	if email == "" {
+		if _, err := tx.Exec(`UPDATE users SET email = '', email_verified = 0 WHERE id = ?`, userID); err != nil {
+			return false, false, err
+		}
+		if _, err := tx.Exec(`DELETE FROM email_verifications WHERE user_id = ?`, userID); err != nil {
+			return false, false, err
+		}
+		return cur != "", false, tx.Commit()
+	}
+	if strings.EqualFold(cur, email) {
+		if cur != email {
+			if _, err := tx.Exec(`UPDATE users SET email = ? WHERE id = ?`, email, userID); err != nil {
+				return false, false, err
+			}
+		}
+		return false, curVer, tx.Commit()
+	}
+	if _, err := tx.Exec(`UPDATE users SET email = ?, email_verified = 0 WHERE id = ?`, email, userID); err != nil {
+		return false, false, err
+	}
+	if _, err := tx.Exec(`DELETE FROM email_verifications WHERE user_id = ?`, userID); err != nil {
+		return false, false, err
+	}
+	return true, false, tx.Commit()
+}
+
+// SetEmail stores (or clears, with "") a user's optional email address.
+func (d *DB) SetEmail(userID int64, email string) error {
+	_, _, err := d.SetUserEmail(userID, email)
+	return err
+}
+
+// UserEmail returns a user's stored email address ("" if none).
+func (d *DB) UserEmail(userID int64) (string, error) {
+	var email string
+	err := d.sql.QueryRow(`SELECT email FROM users WHERE id = ?`, userID).Scan(&email)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	return email, err
+}
+
+// UserEmailStatus returns userID's stored email address and whether it has been
+// verified.
+func (d *DB) UserEmailStatus(userID int64) (email string, verified bool, err error) {
+	err = d.sql.QueryRow(`SELECT email, email_verified != 0 FROM users WHERE id = ? AND deleted = 0`, userID).Scan(&email, &verified)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, ErrNotFound
+	}
+	return email, verified, err
+}
+
+// NewEmailVerifyToken creates a one-time 24-hour verification token bound to
+// userID's current stored email address, replacing any earlier unused tokens.
+func (d *DB) NewEmailVerifyToken(userID int64) (token string, email string, err error) {
+	err = d.sql.QueryRow(`SELECT email FROM users WHERE id = ? AND deleted = 0 AND disabled = 0`, userID).Scan(&email)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", ErrNotFound
+	}
+	if err != nil {
+		return "", "", err
+	}
+	if email == "" {
+		return "", "", ErrBadEmail
+	}
+	token, err = randomHex(32)
+	if err != nil {
+		return "", "", err
+	}
+	now := time.Now()
+	if _, err := d.sql.Exec(`DELETE FROM email_verifications WHERE expires_at < ? OR user_id = ?`, now.Unix(), userID); err != nil {
+		return "", "", err
+	}
+	if _, err := d.sql.Exec(`INSERT INTO email_verifications (token_hash, user_id, email, expires_at) VALUES (?, ?, ?, ?)`,
+		hashToken(token), userID, email, now.Add(EmailVerifyTTL).Unix()); err != nil {
+		return "", "", err
+	}
+	return token, email, nil
+}
+
+// VerifyEmailToken consumes a valid email verification token and marks the
+// user's email address verified.
+func (d *DB) VerifyEmailToken(token string) (User, string, error) {
+	if token == "" {
+		return User{}, "", ErrBadVerifyToken
+	}
+	var u User
+	var tokEmail, curEmail string
+	err := d.sql.QueryRow(`
+		SELECT u.id, u.username, v.email, u.email
+		FROM email_verifications v
+		JOIN users u ON u.id = v.user_id
+		WHERE v.token_hash = ? AND v.expires_at > ? AND u.disabled = 0 AND u.deleted = 0`,
+		hashToken(token), time.Now().Unix()).Scan(&u.ID, &u.Username, &tokEmail, &curEmail)
+	if errors.Is(err, sql.ErrNoRows) {
+		return User{}, "", ErrBadVerifyToken
+	}
+	if err != nil {
+		return User{}, "", err
+	}
+	if curEmail == "" || !strings.EqualFold(tokEmail, curEmail) {
+		return User{}, "", ErrBadVerifyToken
+	}
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return User{}, "", err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE users SET email_verified = 1 WHERE id = ?`, u.ID); err != nil {
+		return User{}, "", err
+	}
+	if _, err := tx.Exec(`DELETE FROM email_verifications WHERE user_id = ?`, u.ID); err != nil {
+		return User{}, "", err
+	}
+	if err := tx.Commit(); err != nil {
+		return User{}, "", err
+	}
+	return u, curEmail, nil
 }
 
 // UserByName returns the user with that name (case-insensitive).

@@ -4104,6 +4104,7 @@ function dialog(title, body, ok, cancel, size) {
 
 $("dialog-form").addEventListener("submit", function (e) {
   e.preventDefault();
+  if ($("dialog-ok").hidden) return;
   var r = dialogResolve;
   dialogResolve = null;
   $("dialog-modal").hidden = true;
@@ -4406,6 +4407,38 @@ function renderProfileAvatarPreview() {
   }
 }
 
+function renderProfileEmailState(data) {
+  var badge = $("profile-email-status");
+  var resend = $("profile-email-resend");
+  var hint = $("profile-email-hint");
+  var input = $("profile-email");
+  var email = (data && data.email) || "";
+  var verified = !!(data && data.emailVerified);
+  var smtp = !!(data && data.smtpConfigured);
+  input.dataset.savedEmail = email;
+  input.dataset.verified = verified ? "1" : "0";
+  input.dataset.smtp = smtp ? "1" : "0";
+  if (!email) {
+    badge.innerHTML = "";
+    resend.hidden = true;
+    hint.textContent = smtp
+      ? "Private to you and server admins. Saving an address sends a verification email."
+      : "Private to you and server admins. (Email delivery is not enabled on this server yet.)";
+    return;
+  }
+  if (verified) {
+    badge.innerHTML = '<span class="admin-tag">verified</span>';
+    resend.hidden = true;
+    hint.textContent = "Verified and ready for account recovery links and future notifications.";
+  } else {
+    badge.innerHTML = '<span class="admin-tag warn">unverified</span>';
+    resend.hidden = !smtp;
+    hint.textContent = smtp
+      ? "Check your inbox for the verification link, or resend it."
+      : "Unverified (SMTP is not enabled on this server yet).";
+  }
+}
+
 function openProfile() {
   closeModals();
   var p = profileOf(S.me);
@@ -4414,11 +4447,22 @@ function openProfile() {
   $("profile-username").value = "@" + S.me;
   f.fullName.value = p.fullName || "";
   f.nickname.value = p.nickname || "";
+  f.email.value = "";
+  $("profile-email-status").innerHTML = "";
+  $("profile-email-resend").hidden = true;
   f.linkPreviews.checked = previewsOn();
   avatarPendingRemove = false;
   resetCropper();
   renderProfileAvatarPreview();
   showModal("profile-modal");
+  fetch("/profile", { credentials: "same-origin", cache: "no-store" })
+    .then(function (r) { return r.ok ? r.json() : null; })
+    .then(function (d) {
+      if (!d || $("profile-modal").hidden) return;
+      if (!f.email.value) f.email.value = d.email || "";
+      renderProfileEmailState(d);
+    })
+    .catch(function () {});
   setTimeout(function () { f.fullName.focus(); }, 0);
 }
 
@@ -4486,6 +4530,19 @@ function initProfileModal() {
   $("avatar-crop-cancel").addEventListener("click", function () {
     resetCropper();
     renderProfileAvatarPreview();
+  });
+  $("profile-email-resend").addEventListener("click", function () {
+    var btn = $("profile-email-resend");
+    var input = $("profile-email");
+    if (input.value.trim().toLowerCase() !== (input.dataset.savedEmail || "").toLowerCase()) {
+      toast("Click Save profile first to verify the new email address", "warn");
+      return;
+    }
+    btn.disabled = true;
+    apiPost("/profile/email/verify", {})
+      .then(function () { toast("Verification email sent to " + input.dataset.savedEmail, "success"); })
+      .catch(function (err) { toast(err.message || "Could not send verification email", "error"); })
+      .then(function () { btn.disabled = false; });
   });
   f.addEventListener("input", function (e) {
     if ((e.target.name === "fullName" || e.target.name === "nickname") && (avatarPendingRemove || !profileOf(S.me).avatar)) {
@@ -4575,6 +4632,7 @@ function initProfileModal() {
         return apiPost("/profile", {
           fullName: f.fullName.value.trim(),
           nickname: f.nickname.value.trim(),
+          email: f.email.value.trim(),
           linkPreviews: f.linkPreviews.checked,
         });
       })
@@ -4594,7 +4652,13 @@ function initProfileModal() {
         }
         resetCropper();
         closeModals();
-        toast("Profile saved", "success");
+        if (saved && saved.verificationSent) {
+          toast("Profile saved — check " + saved.email + " to verify your email", "success");
+        } else if (saved && saved.emailError) {
+          toast("Profile saved, but sending verification email failed: " + saved.emailError, "warn");
+        } else {
+          toast("Profile saved", "success");
+        }
       })
       .catch(function (err) { toast(err.message || "Saving profile failed", "error"); })
       .then(function () { btn.disabled = false; btn.textContent = "Save profile"; });
@@ -4655,6 +4719,8 @@ function reportMessage(card) {
 }
 
 var adminTab = "users";
+var lastAdminState = null;
+var smtpDraft = null;
 var ADMIN_TABS = [["users", "Users"], ["channels", "Channels"], ["reports", "Reports"], ["settings", "Settings"], ["audit", "Audit log"]];
 
 function adminGet() {
@@ -4666,6 +4732,7 @@ function adminGet() {
 function openAdmin(tab) {
   adminTab = tab || adminTab;
   adminGet().then(function (st) {
+    lastAdminState = st;
     S.reports = st.reports.filter(function (r) { return !r.resolvedAt; }).length;
     updateAdminUI();
     var html = '<div class="admin"><nav class="admin-tabs" role="tablist">' + ADMIN_TABS.map(function (t) {
@@ -4690,6 +4757,7 @@ function adminBtn(act, label, data, danger) {
 
 var ADMIN_VIEWS = {
   users: function (st) {
+    var smtpOn = !!(st.smtp && st.smtp.configured);
     var rows = st.users.map(function (u) {
       var me = u.name === S.me;
       var tags = (u.owner ? '<span class="admin-tag">owner</span>' : "") +
@@ -4702,15 +4770,20 @@ var ADMIN_VIEWS = {
       var acts = [];
       if (!me) acts.push(adminBtn("admin-user", u.admin ? "Remove admin" : "Make admin", { id: u.id, op: u.admin ? "demote" : "promote", name: u.name, admin: admFlag }));
       else if (!u.admin) acts.push(adminBtn("admin-user", "Make admin", { id: u.id, op: "promote", name: u.name, admin: admFlag }));
-      acts.push(adminBtn("admin-user", "Setup link", { id: u.id, op: "setup-link", name: u.name, admin: admFlag }));
+      var linkLabel = u.pending && u.email && smtpOn ? "Resend invite" : "Setup link";
+      acts.push(adminBtn("admin-user", linkLabel, { id: u.id, op: "setup-link", name: u.name, email: u.email || "", pending: u.pending ? "1" : "0", admin: admFlag }));
+      acts.push(adminBtn("admin-user-email", "Email", { id: u.id, name: u.name, email: u.email || "", admin: admFlag }));
       if (u.mfa && !me) acts.push(adminBtn("admin-user", "Reset 2FA", { id: u.id, op: "reset-mfa", name: u.name, admin: admFlag }));
       if (!me) {
         acts.push(adminBtn("admin-user", u.disabled ? "Enable" : "Disable", { id: u.id, op: u.disabled ? "enable" : "disable", name: u.name, admin: admFlag }));
         acts.push(adminBtn("admin-user", "Delete", { id: u.id, op: "delete", name: u.name, admin: admFlag }, true));
       }
+      var emailInfo = u.email
+        ? esc(u.email) + " " + (u.emailVerified ? '<span class="admin-tag">verified</span>' : '<span class="admin-tag warn">unverified</span>') + " · "
+        : "";
       return '<div class="admin-row"><div class="admin-who">' + avatarHTML(u.name, "avatar-xs") +
         "<div><b>" + esc(full || u.name) + "</b>" + (full ? ' <small class="people-handle">@' + esc(u.name) + "</small>" : "") + (me ? " (you)" : "") +
-        '<div class="admin-sub">' + tags + "joined " + esc(fmtDate(u.createdAt)) + "</div></div></div>" +
+        '<div class="admin-sub">' + tags + emailInfo + "joined " + esc(fmtDate(u.createdAt)) + "</div></div></div>" +
         '<div class="admin-acts">' + acts.join("") + "</div></div>";
     }).join("");
     return '<div class="admin-bar"><span class="admin-sub">' + st.users.length + " accounts</span>" +
@@ -4767,6 +4840,44 @@ var ADMIN_VIEWS = {
         "</select></div>";
     };
     var s = st.settings;
+    var m = Object.assign({ enabled: false, host: "", port: 587, username: "", hasPassword: false, from: "", fromName: "", tls: "starttls" }, st.smtp || {}, smtpDraft || {});
+    smtpDraft = null;
+    var dis = st.isOwner ? "" : " disabled";
+    var statusTag = st.smtp && st.smtp.configured
+      ? '<span class="admin-tag">active</span>'
+      : (st.smtp && st.smtp.enabled ? '<span class="admin-tag warn">incomplete</span>' : '<span class="admin-tag">off</span>');
+    var tlsOpts = [["starttls", "STARTTLS (port 587)"], ["tls", "Implicit TLS (port 465)"], ["none", "None (localhost relay)"]];
+    var smtpBox = '<div class="admin-smtp" id="admin-smtp">' +
+      '<div class="admin-smtp-head"><div><b>Email invites (SMTP)</b> ' + statusTag +
+      '<div class="admin-sub">Send one-time setup links by email when creating accounts or issuing setup links. Message content stays end-to-end encrypted and is never emailed.</div></div></div>' +
+      '<label class="modal-check"><input type="checkbox" data-smtp="enabled"' + (m.enabled ? " checked" : "") + dis + '><span>Enable emailing setup links</span></label>' +
+      '<div class="admin-smtp-grid">' +
+        '<label class="auth-field"><span>SMTP host</span><input class="auth-input" data-smtp="host" maxlength="253" placeholder="smtp.example.com" value="' + esc(m.host) + '" autocomplete="off"' + dis + "></label>" +
+        '<label class="auth-field"><span>Port</span><input class="auth-input" type="number" min="1" max="65535" data-smtp="port" value="' + esc(String(m.port || 587)) + '"' + dis + "></label>" +
+        '<label class="auth-field"><span>Encryption</span><select class="auth-input" data-smtp="tls"' + dis + ">" +
+          tlsOpts.map(function (o) { return '<option value="' + o[0] + '"' + (o[0] === m.tls ? " selected" : "") + ">" + o[1] + "</option>"; }).join("") +
+        "</select></label>" +
+      "</div>" +
+      '<div class="admin-smtp-grid">' +
+        '<label class="auth-field"><span>Username (optional)</span><input class="auth-input" data-smtp="username" maxlength="254" value="' + esc(m.username) + '" autocomplete="off"' + dis + "></label>" +
+        '<label class="auth-field"><span>Password (optional)</span><input class="auth-input" type="password" data-smtp="password" maxlength="512" placeholder="' +
+          (st.smtp && st.smtp.hasPassword ? "•••••••• (leave blank to keep)" : "SMTP password") +
+          '" value="' + esc(m.password || "") + '" autocomplete="new-password"' + dis + "></label>" +
+      "</div>" +
+      (st.smtp && st.smtp.hasPassword && st.isOwner
+        ? '<label class="modal-check"><input type="checkbox" data-smtp="clearPassword"' + (m.clearPassword ? " checked" : "") + '><span>Clear saved password</span></label>'
+        : "") +
+      '<div class="admin-smtp-grid">' +
+        '<label class="auth-field"><span>From address</span><input class="auth-input" type="email" data-smtp="from" maxlength="254" placeholder="chat@example.com" value="' + esc(m.from) + '" autocomplete="off"' + dis + "></label>" +
+        '<label class="auth-field"><span>From name (optional)</span><input class="auth-input" data-smtp="fromName" maxlength="128" placeholder="hytte" value="' + esc(m.fromName) + '" autocomplete="off"' + dis + "></label>" +
+      "</div>" +
+      '<div class="admin-smtp-foot">' +
+        (st.isOwner
+          ? '<span class="admin-sub">Defaults load from <code>HYTTE_SMTP_*</code>; saving here overrides them.</span>' +
+            '<div class="admin-acts"><button type="button" class="btn btn-sm" data-act="admin-smtp-test">Send test email</button>' +
+            '<button type="button" class="btn btn-sm btn-accent" data-act="admin-smtp-save">Save email settings</button></div>'
+          : '<span class="admin-sub">Only an instance owner can edit or test SMTP settings.</span>') +
+      "</div></div>";
     return row("registration", "Sign-up", "Who can create an account on the login page.", s.registration ? "on" : "off",
         [["off", "Invite only"], ["on", "Anyone"]]) +
       row("channel_creation", "New channels", "Who can create channels. Anyone can still start direct messages.", s.channelCreation,
@@ -4774,7 +4885,8 @@ var ADMIN_VIEWS = {
       row("require_mfa", "Two-factor authentication", "Required: accounts without it must set it up before they can chat.", s.requireMFA ? "on" : "off",
         [["off", "Optional"], ["on", "Required"]]) +
       row("broadcast", "@channel, @all, @here", "Whose mentions of everyone notify people.", s.broadcast,
-        [["everyone", "Everyone"], ["admins", "Admins only"]]);
+        [["everyone", "Everyone"], ["admins", "Admins only"]]) +
+      smtpBox;
   },
 
   audit: function (st) {
@@ -4822,34 +4934,83 @@ function verifyAdminReports(reports) {
   });
 }
 
+function deriveStepUp(pw) {
+  return apiPost("/auth/prelogin", { username: S.me })
+    .then(function (p) { return E2E.deriveAccount(pw, p.salt, p.kdf); })
+    .then(function (a) { return a.auth; });
+}
+
 function adminUser(el) {
   var op = el.dataset.op, name = el.dataset.name;
   var needStepUp = op === "promote" || op === "demote" || el.dataset.admin === "1";
+  var smtpOn = !!(lastAdminState && lastAdminState.smtp && lastAdminState.smtp.configured);
   var c = ADMIN_CONFIRM[op] || ["Confirm action on @%s?", "Proceed with " + op + "?", "Confirm"];
-  var ask = needStepUp
+  if (op === "setup-link" && smtpOn && el.dataset.email) {
+    c = el.dataset.pending === "1"
+      ? ["Resend invite to @%s?", "Generates a fresh one-time setup link (replacing any earlier unused link) and emails it to " + el.dataset.email + ".", "Send invite"]
+      : ["Email setup link to @%s?", "Generates a one-time password setup link, notifies the user, and emails the link to " + el.dataset.email + ".", "Send link"];
+  }
+  var askEmail = op === "setup-link" && smtpOn && !el.dataset.email;
+  var emailField = askEmail
+    ? '<label class="auth-field"><span>Email link to (optional)</span><input class="auth-input" type="email" name="email" maxlength="254" placeholder="alice@example.com" autocomplete="off"></label>'
+    : "";
+  var ask = (needStepUp || askEmail)
     ? dialog(c[0].replace("%s", name),
-        '<p class="modal-text">' + esc(c[1]) + '</p>' +
-        '<label class="auth-field"><span>Your password (required)</span><input class="auth-input" type="password" name="pw" autocomplete="current-password" required></label>',
+        '<p class="modal-text">' + esc(c[1]) + "</p>" + emailField +
+        (needStepUp ? '<label class="auth-field"><span>Your password (required)</span><input class="auth-input" type="password" name="pw" autocomplete="current-password" required></label>' : ""),
         c[2]).then(function (f) {
           if (!f) return null;
-          return apiPost("/auth/prelogin", { username: S.me })
-            .then(function (p) { return E2E.deriveAccount(f.pw.value, p.salt, p.kdf); })
-            .then(function (a) { return { auth: a.auth }; });
+          var extra = askEmail && f.email.value.trim() ? { email: f.email.value.trim() } : {};
+          if (!needStepUp) return extra;
+          return deriveStepUp(f.pw.value).then(function (auth) { extra.auth = auth; return extra; });
         })
     : confirmDialog(c[0].replace("%s", name), c[1], c[2]).then(function (ok) { return ok ? {} : null; });
   ask.then(function (extra) {
     if (!extra) return openAdmin();
     return apiPost("/admin/user", Object.assign({ id: Number(el.dataset.id), action: op }, extra)).then(function (res) {
-      if (res && res.link) return showSetupLink(name, res.link);
+      if (res && res.link) return showSetupLink(name, res);
       toast("Done", "success");
       openAdmin();
     });
   }).catch(function (err) { toast(err.message, "error"); openAdmin(); });
 }
 
-function showSetupLink(name, link) {
+function adminUserEmail(el) {
+  var id = Number(el.dataset.id), name = el.dataset.name, cur = el.dataset.email || "";
+  var needStepUp = el.dataset.admin === "1";
+  dialog("Email for @" + name,
+    '<label class="auth-field"><span>Email address (leave blank to clear)</span><input class="auth-input" type="email" name="email" maxlength="254" value="' + esc(cur) + '" placeholder="alice@example.com" autocomplete="off"></label>' +
+    '<p class="modal-note">Visible only to admins and used to send one-time setup links.</p>' +
+    (needStepUp ? '<label class="auth-field"><span>Your password (required)</span><input class="auth-input" type="password" name="pw" autocomplete="current-password" required></label>' : ""),
+    "Save").then(function (f) {
+    if (!f) return openAdmin();
+    var email = f.email.value.trim();
+    var send = function (auth) {
+      return apiPost("/admin/user", Object.assign({ id: id, action: "email", email: email }, auth ? { auth: auth } : {})).then(function () {
+        toast(email ? "Email saved" : "Email cleared", "success");
+        openAdmin();
+      });
+    };
+    return needStepUp ? deriveStepUp(f.pw.value).then(send) : send(null);
+  }).catch(function (err) { toast(err.message, "error"); openAdmin(); });
+}
+
+function showSetupLink(name, res) {
+  var link = typeof res === "string" ? res : res.link;
+  var note = "Send this link to @" + esc(name) + ". It works once, for a limited time. They choose a new password; with their recovery key they keep their message history.";
+  if (res && typeof res === "object") {
+    if (res.emailed) {
+      toast("Invite emailed to " + res.email, "success");
+      note = "Invite emailed to " + esc(res.email) + ". You can also copy the one-time setup link below:";
+    } else if (res.emailError) {
+      toast("Email failed — copy link manually", "warn");
+      note = "Could not send email to " + esc(res.email) + " (" + esc(res.emailError) + "). Copy and send this one-time setup link manually:";
+    } else if (res.email) {
+      note = "Saved " + esc(res.email) + " (SMTP is off, so no email was sent). Send this one-time link to @" + esc(name) + ":";
+    }
+  }
   return dialog("Setup link for @" + name,
-    '<p class="modal-text">Send this link to @' + esc(name) + ". It works once, for a limited time. They choose a new password; with their recovery key they keep their message history.</p>" +
+    '<p class="modal-text">' + note + "</p>" +
     '<input class="auth-input" readonly value="' + esc(link) + '" onfocus="this.select()">',
     "Copy", "Back").then(function (f) {
     if (f) copyText(link).then(function () { toast("Copied!", "success"); }, function () {});
@@ -4858,13 +5019,86 @@ function showSetupLink(name, link) {
 }
 
 function adminCreateUser() {
+  var smtpOn = !!(lastAdminState && lastAdminState.smtp && lastAdminState.smtp.configured);
+  var note = smtpOn
+    ? "If you enter an email, hytte sends them the one-time setup link automatically and shows it to copy."
+    : "You get a setup link to send them; an optional email is saved for resending invites.";
   dialog("Add user",
     '<label class="auth-field"><span>Username</span><input class="auth-input" name="name" maxlength="32" pattern="[A-Za-z0-9_\\-]{1,32}" required autocomplete="off"></label>' +
-    '<p class="modal-note">You get a setup link to send them; they choose their password.</p>', "Create").then(function (f) {
+    '<label class="auth-field"><span>Email (optional)</span><input class="auth-input" type="email" name="email" maxlength="254" placeholder="alice@example.com" autocomplete="off"></label>' +
+    '<p class="modal-note">' + esc(note) + "</p>", smtpOn ? "Create & send" : "Create").then(function (f) {
     if (!f) return openAdmin();
-    var name = f.name.value.trim();
-    return apiPost("/admin/user", { action: "create", name: name }).then(function (res) { return showSetupLink(name, res.link); });
+    var name = f.name.value.trim(), email = f.email.value.trim();
+    return apiPost("/admin/user", { action: "create", name: name, email: email }).then(function (res) { return showSetupLink(name, res); });
   }).catch(function (err) { toast(err.message, "error"); openAdmin(); });
+}
+
+function readSmtpForm() {
+  var box = $("admin-smtp");
+  if (!box) return null;
+  var get = function (k) { var el = box.querySelector('[data-smtp="' + k + '"]'); return el ? el.value.trim() : ""; };
+  var pw = box.querySelector('[data-smtp="password"]');
+  var clr = box.querySelector('[data-smtp="clearPassword"]');
+  var en = box.querySelector('[data-smtp="enabled"]');
+  return {
+    enabled: !!(en && en.checked),
+    host: get("host"),
+    port: Number(get("port")) || 587,
+    tls: get("tls") || "starttls",
+    username: get("username"),
+    password: pw ? pw.value : "",
+    clearPassword: !!(clr && clr.checked),
+    from: get("from"),
+    fromName: get("fromName"),
+  };
+}
+
+function adminSmtpSave() {
+  var form = readSmtpForm();
+  if (!form) return;
+  if (form.enabled && (!form.host || !form.from)) {
+    return toast("Enter an SMTP host and From address to enable email invites", "error");
+  }
+  smtpDraft = form;
+  dialog("Save email settings?",
+    '<p class="modal-text">Confirm with your owner password to update the server\'s SMTP settings.</p>' +
+    '<label class="auth-field"><span>Your password (required)</span><input class="auth-input" type="password" name="pw" autocomplete="current-password" required></label>',
+    "Save").then(function (f) {
+    if (!f) return openAdmin("settings");
+    return deriveStepUp(f.pw.value).then(function (auth) {
+      return apiPost("/admin/smtp", Object.assign({}, form, { auth: auth }));
+    }).then(function () {
+      smtpDraft = null;
+      toast("Email settings saved", "success");
+      openAdmin("settings");
+    });
+  }).catch(function (err) { toast(err.message, "error"); openAdmin("settings"); });
+}
+
+function adminSmtpTest() {
+  var form = readSmtpForm();
+  var saved = (lastAdminState && lastAdminState.smtp) || {};
+  if (form && (form.host !== (saved.host || "") || form.port !== (saved.port || 587) || form.tls !== (saved.tls || "starttls") ||
+      form.username !== (saved.username || "") || form.password !== "" || form.clearPassword ||
+      form.from !== (saved.from || "") || form.fromName !== (saved.fromName || ""))) {
+    return toast("Save your email settings first before sending a test", "warn");
+  }
+  if (!saved.host || !saved.from) {
+    return toast("Save an SMTP host and From address first", "error");
+  }
+  var me = ((lastAdminState && lastAdminState.users) || []).find(function (u) { return u.name === S.me; });
+  var defTo = (me && me.email) || saved.from || "";
+  dialog("Send test email",
+    '<p class="modal-text">Sends a test message through <b>' + esc(saved.host + ":" + saved.port) + "</b>.</p>" +
+    '<label class="auth-field"><span>Recipient email</span><input class="auth-input" type="email" name="to" maxlength="254" value="' + esc(defTo) + '" placeholder="you@example.com" required autocomplete="off"></label>',
+    "Send test").then(function (f) {
+    if (!f) return openAdmin("settings");
+    var to = f.to.value.trim();
+    return apiPost("/admin/smtp/test", { to: to }).then(function () {
+      toast("Test email sent to " + to, "success");
+      openAdmin("settings");
+    });
+  }).catch(function (err) { toast(err.message, "error"); openAdmin("settings"); });
 }
 
 function adminChannel(el) {
@@ -5403,7 +5637,10 @@ var ACTIONS = {
   "focus-search": function () { $("search-input").focus(); },
   "admin-tab": function (el) { openAdmin(el.dataset.tab); },
   "admin-user": adminUser,
+  "admin-user-email": adminUserEmail,
   "admin-create-user": adminCreateUser,
+  "admin-smtp-save": adminSmtpSave,
+  "admin-smtp-test": adminSmtpTest,
   "admin-channel": adminChannel,
   "admin-report": adminReport,
   report: function (el, card) { reportMessage(card); },

@@ -13,6 +13,10 @@ HYTTE_OPTS="-p 8000"
 # Giphy API key: enables /giphy.
 #GIPHY_API_KEY=
 
+# Optional SMTP settings for emailing setup/invite links (can also be
+# configured directly in Admin -> Settings by an instance owner).
+#HYTTE_SMTP_PASS=
+
 # Manage accounts as the service user, e.g.:
 #   sudo -u hytte hytte -d /var/lib/hytte -u alice          create a user, print the setup link
 #   sudo -u hytte hytte -d /var/lib/hytte --make-admin alice

@@ -8,6 +8,13 @@ automatically.
 
 ## [Unreleased]
 
+## [1.0.6] - 2026-12-16
+
+### Added
+- Optional SMTP email delivery (`STARTTLS`, implicit `TLS`, or plain) for one-time account setup/invite links and profile email verifications, styled in hytte's Nord/cabin HTML design with a plain-text fallback (message content is never emailed).
+- Owner-only SMTP configuration in **Admin → Settings** with password step-up, write-only password storage, audit logging, and a built-in test email sender, plus startup defaults via `--smtp-*` flags and `HYTTE_SMTP_*` environment variables (documented in `examples/env.template`).
+- Optional per-user email address in **Your menu → Profile** and **Admin → Users** (visible only to the user and server admins): admins can automatically email setup links when creating accounts or re-issuing invites, completing a setup link verifies an assigned address, and changing an address in Profile sends a single-use 24-hour verification link (`/auth/verify-email#<token>`).
+
 ## [1.0.5] - 2026-12-16
 
 ### Security
@@ -108,7 +115,9 @@ The first stable release.
   systemd service; a Docker image; an install script (`https://hyttechat.com/install.sh`).
 - Automatic startup version check and in-place self-updater (`--update`).
 
-[Unreleased]: https://github.com/hytte-chat/hytte/compare/v1.0.4...HEAD
+[Unreleased]: https://github.com/hytte-chat/hytte/compare/v1.0.6...HEAD
+[1.0.6]: https://github.com/hytte-chat/hytte/compare/v1.0.5...v1.0.6
+[1.0.5]: https://github.com/hytte-chat/hytte/compare/v1.0.4...v1.0.5
 [1.0.4]: https://github.com/hytte-chat/hytte/compare/v1.0.3...v1.0.4
 [1.0.3]: https://github.com/hytte-chat/hytte/compare/v1.0.2...v1.0.3
 [1.0.2]: https://github.com/hytte-chat/hytte/compare/v1.0.1...v1.0.2

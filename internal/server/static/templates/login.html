@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
     <meta name="theme-color" content="#2e3440">
-    <title>hytte · {{if .Setup}}set up your account{{else if .Register}}register{{else}}log in{{end}}</title>
+    <title>hytte · {{if .VerifyEmail}}verify email{{else if .Setup}}set up your account{{else if .Register}}register{{else}}log in{{end}}</title>
     <link rel="stylesheet" href="/static/css/style.css?v={{.V}}">
     <link rel="icon" href="/static/images/favicon.svg?v={{.V}}" type="image/svg+xml">
     <link rel="apple-touch-icon" href="/static/images/apple-touch-icon.png?v={{.V}}">
@@ -29,7 +29,13 @@
         <div class="auth-msg auth-error" id="auth-error" role="alert" hidden></div>
         {{if .Notice}}<div class="auth-msg auth-notice" role="status">{{.Notice}}</div>{{end}}
 
-        {{if .Setup}}
+        {{if .VerifyEmail}}
+        <section class="auth-form" id="verify-email-step">
+            <h1 class="auth-title" id="verify-email-title">Verifying your email…</h1>
+            <p class="auth-hint" id="verify-email-text">Checking your verification link.</p>
+            <a class="btn btn-accent auth-submit" href="/" id="verify-email-open" hidden>Open hytte</a>
+        </section>
+        {{else if .Setup}}
         <form class="auth-form" id="setup-form" hidden>
             <h1 class="auth-title">Set up <span id="setup-user"></span></h1>
             <p class="auth-hint" id="setup-intro">Choose a password. It never leaves this browser: it unlocks your encryption keys.</p>

@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 
+	"hyttechat.com/hytte/internal/db"
+	"hyttechat.com/hytte/internal/mail"
 	"hyttechat.com/hytte/internal/server"
 )
 
@@ -328,6 +330,39 @@ func applyEnv(cfg *server.Config, leDomains *string, setFlags map[string]bool, e
 	}
 	if _, err := setBool(&cfg.LEStaging, []string{"le-staging"}, "HYTTE_LE_STAGING"); err != nil {
 		return err
+	}
+
+	if applied, err := setBool(&cfg.SMTP.Enabled, []string{"smtp-enabled"}, "HYTTE_SMTP_ENABLED"); err != nil {
+		return err
+	} else if applied {
+		cfg.SMTPEnabledSet = true
+	}
+	setStr(&cfg.SMTP.Host, []string{"smtp-host"}, "HYTTE_SMTP_HOST")
+	if err := setInt(&cfg.SMTP.Port, []string{"smtp-port"}, "HYTTE_SMTP_PORT"); err != nil {
+		return err
+	}
+	setStr(&cfg.SMTP.Username, []string{"smtp-user"}, "HYTTE_SMTP_USER", "HYTTE_SMTP_USERNAME")
+	setStr(&cfg.SMTP.Password, nil, "HYTTE_SMTP_PASS", "HYTTE_SMTP_PASSWORD")
+	setStr(&cfg.SMTP.From, []string{"smtp-from"}, "HYTTE_SMTP_FROM")
+	setStr(&cfg.SMTP.FromName, []string{"smtp-from-name"}, "HYTTE_SMTP_FROM_NAME")
+	setStr(&cfg.SMTP.TLS, []string{"smtp-tls"}, "HYTTE_SMTP_TLS")
+
+	cfg.SMTP.Host = strings.TrimSpace(cfg.SMTP.Host)
+	cfg.SMTP.Username = strings.TrimSpace(cfg.SMTP.Username)
+	cfg.SMTP.From = strings.TrimSpace(cfg.SMTP.From)
+	cfg.SMTP.FromName = strings.TrimSpace(cfg.SMTP.FromName)
+	cfg.SMTP.TLS = strings.ToLower(strings.TrimSpace(cfg.SMTP.TLS))
+	if !mail.ValidTLS(cfg.SMTP.TLS) {
+		return fmt.Errorf("invalid SMTP TLS mode %q (expected starttls, tls, or none)", cfg.SMTP.TLS)
+	}
+	if cfg.SMTP.Port < 0 || cfg.SMTP.Port > 65535 {
+		return fmt.Errorf("invalid SMTP port %d (expected 1..65535)", cfg.SMTP.Port)
+	}
+	if cfg.SMTP.From != "" && !db.ValidEmail(cfg.SMTP.From) {
+		return fmt.Errorf("invalid SMTP From address %q", cfg.SMTP.From)
+	}
+	if !cfg.SMTPEnabledSet && cfg.SMTP.Host != "" && cfg.SMTP.From != "" {
+		cfg.SMTP.Enabled = true
 	}
 
 	return nil

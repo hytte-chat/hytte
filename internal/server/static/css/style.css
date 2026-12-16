@@ -2646,6 +2646,53 @@ body.density-cards .preview {
     width: auto;
     min-width: 150px;
 }
+.profile-email-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+.profile-email-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+.profile-email-row .auth-input {
+    flex: 1;
+    min-width: 0;
+}
+.admin-smtp {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-top: 6px;
+    padding: 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--r);
+    background: var(--bg0);
+}
+.admin-smtp-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+.admin-smtp-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: 10px;
+}
+.admin-smtp-grid .auth-field {
+    margin: 0;
+}
+.admin-smtp-foot {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-top: 4px;
+}
 .admin-audit {
     display: flex;
     flex-direction: column;

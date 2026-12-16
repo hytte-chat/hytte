@@ -24,6 +24,7 @@ import (
 	"hyttechat.com/hytte/internal/certs"
 	"hyttechat.com/hytte/internal/chat"
 	"hyttechat.com/hytte/internal/db"
+	"hyttechat.com/hytte/internal/mail"
 	"hyttechat.com/hytte/internal/push"
 	"hyttechat.com/hytte/internal/tunnel"
 	"hyttechat.com/hytte/internal/unfurl"
@@ -111,6 +112,9 @@ type Config struct {
 	LEHTTPPort  int
 	LETLSPort   int
 	LEStaging   bool
+
+	SMTP           mail.Config
+	SMTPEnabledSet bool
 }
 
 func (c *Config) dbPath() string {
@@ -262,30 +266,38 @@ func Run(cfg Config) error {
 	hub.SignMedia = func(userID int64, rawURL string) string {
 		return unfurlSvc.ProxyURLFor(userID, rawURL, 5*time.Minute)
 	}
+	mailer := newMailStore(database, cfg.SMTP, cfg.Domain)
+	publicURL := func(r *http.Request, tail string) string {
+		scheme := "http"
+		if auth.secure(r) {
+			scheme = "https"
+		}
+		host := r.Host
+		if cfg.Domain != "" {
+			host = cfg.Domain
+		}
+		return scheme + "://" + host + tail
+	}
 	mediaRoutes(mux, auth, unfurlSvc)
-	profileRoutes(mux, auth, database, avatarDir, hub.ProfileChanged)
+	profileRoutes(mux, auth, database, mailer, avatarDir, hub.ProfileChanged, func(r *http.Request, token string) string {
+		return publicURL(r, "/auth/verify-email#"+token)
+	})
 	notifyRoutes(mux, &notifyHandlers{auth: auth, db: database, chat: ch, vapid: vapid, changed: hub.SendUser})
 	if err := pwaRoutes(mux, static.version); err != nil {
 		return err
 	}
 	adminRoutes(mux, &adminHandlers{
-		auth: auth, db: database, chat: ch, hub: hub, notify: notify, settings: settings, avatarDir: avatarDir, uploadDir: uploadDir,
+		auth: auth, db: database, chat: ch, hub: hub, notify: notify, settings: settings, mail: mailer, avatarDir: avatarDir, uploadDir: uploadDir,
 		setupURL: func(r *http.Request, token string) string {
-			scheme := "http"
-			if auth.secure(r) {
-				scheme = "https"
-			}
-			host := r.Host
-			if cfg.Domain != "" {
-				host = cfg.Domain
-			}
-			return scheme + "://" + host + "/auth/setup#" + token
+			return publicURL(r, "/auth/setup#"+token)
 		},
 	})
 
 	// Auth (JSON; the browser derives keys from the password, see e2e.js)
 	mux.HandleFunc("GET /auth/login", auth.loginPage)
 	mux.HandleFunc("GET /auth/setup", auth.setupPage)
+	mux.HandleFunc("GET /auth/verify-email", auth.verifyEmailPage)
+	mux.HandleFunc("POST /auth/verify-email", auth.verifyEmail)
 	mux.HandleFunc("POST /auth/prelogin", auth.prelogin)
 	mux.HandleFunc("POST /auth/login", auth.login)
 	mux.HandleFunc("POST /auth/login/totp", auth.loginTOTP)

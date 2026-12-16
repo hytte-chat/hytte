@@ -304,6 +304,42 @@ function bind(id, fn, label) {
   return form;
 }
 
+// ── Email verification (/auth/verify-email#<token>) ────────────────────────
+
+function initVerifyEmail(step) {
+  var tok = decodeURIComponent(location.hash.replace(/^#/, ""));
+  if (location.hash) {
+    history.replaceState(null, "", location.pathname + location.search);
+  }
+  var title = $("verify-email-title");
+  var text = $("verify-email-text");
+  var openBtn = $("verify-email-open");
+  if (!tok) {
+    title.textContent = "Verification link incomplete";
+    text.textContent = "";
+    showError("Open the full verification link from your email.");
+    openBtn.hidden = false;
+    return;
+  }
+  post("/auth/verify-email", { token: tok }).then(function (res) {
+    showError("");
+    title.textContent = "Email verified";
+    text.textContent = res.email + " is now verified for @" + res.username + ".";
+    openBtn.hidden = false;
+  }).catch(function (err) {
+    title.textContent = "Verification failed";
+    text.textContent = "";
+    showError(err.message || "This verification link is invalid or has expired.");
+    openBtn.hidden = false;
+  });
+}
+
+var verifyStep = $("verify-email-step");
+if (verifyStep) {
+  initVerifyEmail(verifyStep);
+  return;
+}
+
 if (!E2E.supported || !window.isSecureContext) {
   showError("hytte encrypts everything in your browser, which needs a secure connection: open it via https:// or on localhost.");
   document.querySelectorAll(".auth-form").forEach(function (f) { f.hidden = true; });

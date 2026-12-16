@@ -8,9 +8,11 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 
 	"hyttechat.com/hytte/internal/chat"
 	"hyttechat.com/hytte/internal/db"
+	"hyttechat.com/hytte/internal/mail"
 	"hyttechat.com/hytte/internal/ws"
 )
 
@@ -146,6 +148,7 @@ type adminHandlers struct {
 	hub       *ws.Hub
 	notify    *notifier
 	settings  *settingsStore
+	mail      *mailStore
 	avatarDir string
 	uploadDir string
 	setupURL  func(r *http.Request, token string) string
@@ -157,6 +160,8 @@ func adminRoutes(mux *http.ServeMux, h *adminHandlers) {
 	mux.HandleFunc("POST /admin/channel", h.auth.requireAuth(h.admin(h.channel), false))
 	mux.HandleFunc("POST /admin/setting", h.auth.requireAuth(h.admin(h.setting), false))
 	mux.HandleFunc("POST /admin/report", h.auth.requireAuth(h.admin(h.report), false))
+	mux.HandleFunc("POST /admin/smtp", h.auth.requireAuth(h.admin(h.smtpSave), false))
+	mux.HandleFunc("POST /admin/smtp/test", h.auth.requireAuth(h.admin(h.smtpTest), false))
 }
 
 // admin lets only admins through; POSTs need the CSRF token.
@@ -185,7 +190,8 @@ func (h *adminHandlers) fail(w http.ResponseWriter, what string, err error) {
 		jsonError(w, http.StatusNotFound, what+": not found")
 	case errors.Is(err, db.ErrLastAdmin), errors.Is(err, db.ErrProtected), errors.Is(err, errLocked),
 		errors.Is(err, db.ErrInvalidChannelName), errors.Is(err, db.ErrChannelExists),
-		errors.Is(err, db.ErrInvalidUsername), errors.Is(err, db.ErrUserExists):
+		errors.Is(err, db.ErrInvalidUsername), errors.Is(err, db.ErrUserExists),
+		errors.Is(err, db.ErrBadEmail), errors.Is(err, errBadSMTP):
 		jsonError(w, http.StatusBadRequest, err.Error())
 	default:
 		log.Printf("Admin: %s failed: %v", what, err)
@@ -225,6 +231,11 @@ func (h *adminHandlers) state(w http.ResponseWriter, r *http.Request, s db.Sessi
 	for k := range h.settings.locked {
 		locked = append(locked, k)
 	}
+	isOwner, _ := h.db.IsOwner(s.ID)
+	smtp := smtpView{Port: 587, TLS: mail.TLSStartTLS}
+	if h.mail != nil {
+		smtp = h.mail.view()
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"users":    users,
 		"channels": channels,
@@ -232,13 +243,38 @@ func (h *adminHandlers) state(w http.ResponseWriter, r *http.Request, s db.Sessi
 		"locked":   locked,
 		"reports":  reports,
 		"audit":    audit,
+		"isOwner":  isOwner,
+		"smtp":     smtp,
 	})
+}
+
+// sendSetupLink emails link to email (best-effort) when SMTP is configured and
+// builds the JSON payload returned by create and setup-link actions.
+func (h *adminHandlers) sendSetupLink(r *http.Request, email, username, link string) (map[string]any, string) {
+	res := map[string]any{"link": link}
+	if email == "" {
+		return res, ""
+	}
+	res["email"] = email
+	if h.mail == nil || !h.mail.configured() {
+		res["emailed"] = false
+		return res, ""
+	}
+	if err := h.mail.sendInvite(r.Context(), email, username, link); err != nil {
+		log.Printf("Sending setup link email for %s: %v", username, err)
+		res["emailed"] = false
+		res["emailError"] = err.Error()
+		return res, "email failed"
+	}
+	res["emailed"] = true
+	return res, "emailed"
 }
 
 func (h *adminHandlers) user(w http.ResponseWriter, r *http.Request, s db.Session) {
 	var in struct {
 		ID     int64  `json:"id"`
-		Name   string `json:"name"` // action "create"
+		Name   string `json:"name"`  // action "create"
+		Email  string `json:"email"` // action "create", "email", or optional on "setup-link"
 		Action string `json:"action"`
 		Auth   string `json:"auth"` // step-up auth key for role changes & admin-on-admin actions (HYT-14)
 	}
@@ -246,14 +282,26 @@ func (h *adminHandlers) user(w http.ResponseWriter, r *http.Request, s db.Sessio
 		return
 	}
 	if in.Action == "create" {
+		email := strings.TrimSpace(in.Email)
+		if email != "" && !db.ValidEmail(email) {
+			h.fail(w, "Creating the user", db.ErrBadEmail)
+			return
+		}
 		u, token, err := h.db.CreatePendingUser(in.Name)
 		if err != nil {
 			h.fail(w, "Creating the user", err)
 			return
 		}
-		h.audit(s, "create user", u.Username, "")
+		if email != "" {
+			if err := h.db.SetEmail(u.ID, email); err != nil {
+				h.fail(w, "Saving email", err)
+				return
+			}
+		}
+		res, detail := h.sendSetupLink(r, email, u.Username, h.setupURL(r, token))
+		h.audit(s, "create user", u.Username, detail)
 		h.hub.UserChanged(u.ID)
-		writeJSON(w, http.StatusOK, map[string]any{"link": h.setupURL(r, token)})
+		writeJSON(w, http.StatusOK, res)
 		return
 	}
 
@@ -326,6 +374,13 @@ func (h *adminHandlers) user(w http.ResponseWriter, r *http.Request, s db.Sessio
 	case "setup-link":
 		// Instead of a password reset (Phase 4): the user sets a new
 		// password; with their recovery key they keep their identity.
+		if email := strings.TrimSpace(in.Email); email != "" {
+			if err := h.db.SetEmail(in.ID, email); err != nil {
+				h.fail(w, "Saving email", err)
+				return
+			}
+		}
+		email, _ := h.db.UserEmail(in.ID)
 		token, err := h.db.NewSetupToken(in.ID)
 		if err != nil {
 			h.fail(w, "Creating the setup link", err)
@@ -339,9 +394,16 @@ func (h *adminHandlers) user(w http.ResponseWriter, r *http.Request, s db.Sessio
 		if h.notify != nil {
 			h.notify.securityAlert(in.ID, fmt.Sprintf("An admin (@%s) generated a password setup link for your account.", s.Username))
 		}
-		h.audit(s, in.Action, target.Name, "")
-		writeJSON(w, http.StatusOK, map[string]any{"link": h.setupURL(r, token)})
+		res, detail := h.sendSetupLink(r, email, target.Name, h.setupURL(r, token))
+		h.audit(s, in.Action, target.Name, detail)
+		writeJSON(w, http.StatusOK, res)
 		return
+
+	case "email":
+		if err := h.db.SetEmail(in.ID, in.Email); err != nil {
+			h.fail(w, "Saving email", err)
+			return
+		}
 
 	case "delete":
 		if self {
@@ -557,5 +619,71 @@ func (h *adminHandlers) report(w http.ResponseWriter, r *http.Request, s db.Sess
 	}
 	h.audit(s, "report "+resolution, "message by "+rep.Author, "in "+rep.ChannelName+", report #"+strconv.FormatInt(rep.ID, 10))
 	h.hub.ReportsChanged()
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *adminHandlers) smtpSave(w http.ResponseWriter, r *http.Request, s db.Session) {
+	if ok, _ := h.db.IsOwner(s.ID); !ok {
+		jsonError(w, http.StatusForbidden, "only an owner can change email settings")
+		return
+	}
+	if h.mail == nil {
+		jsonError(w, http.StatusInternalServerError, "email settings unavailable")
+		return
+	}
+	var in smtpInput
+	if !readJSON(w, r, &in) {
+		return
+	}
+	if h.auth != nil && !h.auth.stepUp(w, r, s.ID, in.Auth) {
+		return
+	}
+	if err := h.mail.set(in); err != nil {
+		h.fail(w, "Saving email settings", err)
+		return
+	}
+	cfg := h.mail.get()
+	detail := "off"
+	if cfg.Enabled {
+		detail = fmt.Sprintf("on (%s:%d, %s)", cfg.Host, cfg.Port, cfg.TLS)
+	}
+	h.audit(s, "smtp", "email", detail)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *adminHandlers) smtpTest(w http.ResponseWriter, r *http.Request, s db.Session) {
+	if ok, _ := h.db.IsOwner(s.ID); !ok {
+		jsonError(w, http.StatusForbidden, "only an owner can test email settings")
+		return
+	}
+	if h.mail == nil {
+		jsonError(w, http.StatusInternalServerError, "email settings unavailable")
+		return
+	}
+	if h.auth != nil && h.auth.limiter != nil && !h.auth.limiter.allow(fmt.Sprintf("smtp-test:%d", s.ID), 5, 3) {
+		jsonError(w, http.StatusTooManyRequests, "sending too many test emails — slow down")
+		return
+	}
+	var in struct {
+		To string `json:"to"`
+	}
+	if !readJSON(w, r, &in) {
+		return
+	}
+	to := strings.TrimSpace(in.To)
+	if to == "" || !db.ValidEmail(to) {
+		h.fail(w, "Testing email", db.ErrBadEmail)
+		return
+	}
+	if err := h.mail.sendTest(r.Context(), to); err != nil {
+		if errors.Is(err, errBadSMTP) {
+			h.fail(w, "Testing email", err)
+			return
+		}
+		h.audit(s, "smtp test", "failed", "")
+		jsonError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	h.audit(s, "smtp test", "sent", "")
 	w.WriteHeader(http.StatusNoContent)
 }
