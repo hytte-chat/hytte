@@ -43,7 +43,7 @@ func TestPWARoutes(t *testing.T) {
 			t.Errorf("shouldn't be in the shell: %s", u)
 		}
 	}
-	for _, need := range []string{"/static/js/app.js", "/static/css/style.css", "/static/offline.html", "/static/js/offline.js", "/static/fonts/FiraCode-VF.woff2"} {
+	for _, need := range []string{"/static/js/app.js", "/static/js/outbox.js", "/static/css/style.css", "/static/offline.html", "/static/js/offline.js", "/static/fonts/FiraCode-VF.woff2"} {
 		if !has[need+"?v=abc123def456"] {
 			t.Errorf("shell is missing %s", need)
 		}

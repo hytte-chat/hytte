@@ -80,6 +80,9 @@ func (a *authHandlers) mfaMissing(userID int64) bool {
 	if a.settings == nil || !a.settings.get().RequireMFA {
 		return false
 	}
+	if isBot, err := a.db.IsBot(userID); err == nil && isBot {
+		return false
+	}
 	if a.oidc != nil && a.oidc.configured() && a.oidc.get().TrustIdPMFA {
 		if has, err := a.db.UserHasOIDC(userID); err == nil && has {
 			return false
@@ -182,12 +185,20 @@ func adminRoutes(mux *http.ServeMux, h *adminHandlers) {
 	mux.HandleFunc("POST /admin/invites/revoke", h.auth.requireAuth(h.admin(h.inviteRevoke), false))
 	mux.HandleFunc("GET /admin/storage", h.auth.requireAuth(h.admin(h.storageStats), false))
 	mux.HandleFunc("POST /admin/storage/cleanup", h.auth.requireAuth(h.admin(h.storageCleanup), false))
+	mux.HandleFunc("POST /admin/bots", h.auth.requireAuth(h.admin(h.botCreate), false))
+	mux.HandleFunc("POST /admin/bots/channels", h.auth.requireAuth(h.admin(h.botChannels), false))
+	mux.HandleFunc("POST /admin/bots/tokens", h.auth.requireAuth(h.admin(h.botTokenCreate), false))
+	mux.HandleFunc("POST /admin/bots/tokens/revoke", h.auth.requireAuth(h.admin(h.botTokenRevoke), false))
 }
 
-// admin lets only admins through; POSTs need the CSRF token.
+// admin lets only human admins through; POSTs need the CSRF token.
 func (h *adminHandlers) admin(next func(w http.ResponseWriter, r *http.Request, s db.Session)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		s, _ := sessionFrom(r)
+		if s.IsBot {
+			jsonError(w, http.StatusForbidden, "admins only")
+			return
+		}
 		if r.Method != http.MethodGet && !checkCSRF(r, s) {
 			jsonError(w, http.StatusForbidden, "invalid CSRF token")
 			return
@@ -211,7 +222,8 @@ func (h *adminHandlers) fail(w http.ResponseWriter, what string, err error) {
 	case errors.Is(err, db.ErrLastAdmin), errors.Is(err, db.ErrProtected), errors.Is(err, errLocked),
 		errors.Is(err, db.ErrInvalidChannelName), errors.Is(err, db.ErrChannelExists),
 		errors.Is(err, db.ErrInvalidUsername), errors.Is(err, db.ErrUserExists),
-		errors.Is(err, db.ErrBadEmail), errors.Is(err, errBadSMTP), errors.Is(err, oidc.ErrBadConfig):
+		errors.Is(err, db.ErrBadEmail), errors.Is(err, errBadSMTP), errors.Is(err, oidc.ErrBadConfig),
+		errors.Is(err, db.ErrBotAccount), errors.Is(err, db.ErrNotBot):
 		jsonError(w, http.StatusBadRequest, err.Error())
 	default:
 		log.Printf("Admin: %s failed: %v", what, err)
@@ -269,6 +281,11 @@ func (h *adminHandlers) state(w http.ResponseWriter, r *http.Request, s db.Sessi
 		h.fail(w, "Loading invite links", err)
 		return
 	}
+	bots, err := h.db.ListBots()
+	if err != nil {
+		h.fail(w, "Loading bots", err)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"users":    users,
 		"channels": channels,
@@ -281,6 +298,7 @@ func (h *adminHandlers) state(w http.ResponseWriter, r *http.Request, s db.Sessi
 		"oidc":     oidcv,
 		"branding": brandv,
 		"invites":  invites,
+		"bots":     bots,
 	})
 }
 

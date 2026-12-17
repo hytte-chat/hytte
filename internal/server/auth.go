@@ -84,9 +84,22 @@ type loginPageData struct {
 	V                 string
 }
 
-// currentSession validates the request's session cookie, preferring the
-// host-only __Host- cookie when served securely (HYT-18).
+// currentSession validates the request's session cookie (preferring the
+// host-only __Host- cookie when served securely, HYT-18) or a scoped bot
+// bearer token ("Authorization: Bearer hytte_bot_...", Phase 5.2).
 func (a *authHandlers) currentSession(r *http.Request) (db.Session, string, bool) {
+	if raw, ok := bearerBotToken(r); ok {
+		s, err := a.db.ValidateBotToken(raw)
+		if err != nil {
+			return db.Session{}, "", false
+		}
+		a.db.TouchBotToken(raw)
+		return s, raw, true
+	}
+	if strings.TrimSpace(r.Header.Get("Authorization")) != "" {
+		return db.Session{}, "", false
+	}
+
 	var c *http.Cookie
 	var err error
 	if a.secure(r) {
@@ -144,7 +157,11 @@ func (a *authHandlers) requireAuth(h http.HandlerFunc, redirect bool) http.Handl
 			}
 			return
 		}
-		if !mfaGateAllowed(r.URL.Path) && a.mfaMissing(s.ID) {
+		if s.IsBot && (redirect || strings.HasPrefix(r.URL.Path, "/auth/") || strings.HasPrefix(r.URL.Path, "/admin/")) {
+			http.Error(w, "not permitted for bot accounts", http.StatusForbidden)
+			return
+		}
+		if !s.IsBot && !mfaGateAllowed(r.URL.Path) && a.mfaMissing(s.ID) {
 			http.Error(w, "two-factor authentication required", http.StatusForbidden)
 			return
 		}
@@ -343,6 +360,14 @@ func (a *authHandlers) session(w http.ResponseWriter, r *http.Request) (db.Sessi
 	if !ok {
 		jsonError(w, http.StatusUnauthorized, "unauthorized")
 		return db.Session{}, "", false
+	}
+	if s.IsBot {
+		if strings.HasPrefix(r.URL.Path, "/auth/") || strings.HasPrefix(r.URL.Path, "/admin/") ||
+			strings.HasPrefix(r.URL.Path, "/push/") || strings.HasPrefix(r.URL.Path, "/notify") {
+			jsonError(w, http.StatusForbidden, "not permitted for bot accounts")
+			return db.Session{}, "", false
+		}
+		return s, token, true
 	}
 	if !checkCSRF(r, s) {
 		jsonError(w, http.StatusForbidden, "invalid CSRF token")

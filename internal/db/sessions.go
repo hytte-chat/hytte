@@ -12,11 +12,12 @@ import (
 // SessionTTL is how long a login lasts.
 const SessionTTL = 30 * 24 * time.Hour
 
-// Session is a validated login session.
+// Session is a validated login session (or scoped bot bearer token).
 type Session struct {
 	User
 	CSRFToken string
 	ExpiresAt int64
+	IsBot     bool
 }
 
 func randomHex(n int) (string, error) {

@@ -341,6 +341,7 @@ var S = {
   admin: false,
   policy: { channelCreation: "everyone", broadcast: "everyone", pinning: "everyone", customEmoji: "admins" },
   admins: new Set(),   // usernames of admins
+  bots: new Set(),     // usernames of bot accounts (Phase 5.2)
   deleted: new Set(),  // usernames of deleted accounts ("~deleted-<id>")
   reports: 0,          // open reports (admins only)
   mfaRequired: metaContent("mfa-required") === "true",
@@ -354,6 +355,11 @@ var S = {
   // Phase 2: custom server emoji & poll local vote tags
   customEmoji: new Map(), // name -> { name, url, createdBy, createdAt }
   pollMyTags: new Map(),  // msgId -> [tag, ...]
+  // Phase 4.3: offline encrypted channel cache & outgoing send queue
+  outbox: null,
+  outboxInFlight: null,
+  outboxTimer: null,
+  hydratedCache: false,
 };
 
 var BROADCAST = ["channel", "all", "here"];
@@ -370,8 +376,27 @@ function channelName(ch) {
 
 function channelLabel(ch) { return isDM(ch) ? channelName(ch) : "#" + ch.name; }
 
+function isBotUser(name) {
+  return !!(name && S && S.bots && S.bots.has(name));
+}
+
+function botBadgeHTML(name) {
+  return isBotUser(name) ? ' <span class="bot-badge" title="Automated bot account">BOT</span>' : "";
+}
+
+function channelMemberNames(ch) {
+  if (!ch) return [];
+  if (ch.kind !== "channel") return (ch.members || []).slice();
+  var allowedBots = new Set(ch.bots || []);
+  var out = [];
+  S.users.forEach(function (_, n) {
+    if (!isBotUser(n) || allowedBots.has(n)) out.push(n);
+  });
+  return out;
+}
+
 function memberCount(ch) {
-  return ch.kind === "channel" ? S.users.size : (ch.members || []).length;
+  return channelMemberNames(ch).length;
 }
 
 function hashFor(ch, threadId) {
@@ -400,14 +425,47 @@ function setStatus(ok, text) {
 var wsRetry = null;
 var offlineTimer = null;
 
+function wsOnline() {
+  return !!(ws && ws.readyState === WebSocket.OPEN);
+}
+
+function offlineBannerText() {
+  var qCount = S.outbox ? S.outbox.listQueue().length : 0;
+  var suffix = qCount > 0 ? " · " + qCount + (qCount === 1 ? " message queued" : " messages queued") : "";
+  return (navigator.onLine === false
+    ? "No internet connection — hytte reconnects when you're back online"
+    : "Connection lost — reconnecting…") + suffix;
+}
+
+function updateOfflineBanner(immediate) {
+  var el = $("offline-banner");
+  if (!el) return;
+  if (wsOnline()) {
+    clearTimeout(offlineTimer);
+    el.hidden = true;
+    return;
+  }
+  if (immediate || !el.hidden) {
+    clearTimeout(offlineTimer);
+    el.textContent = offlineBannerText();
+    el.hidden = false;
+  }
+}
+
 // setOffline shows the "reconnecting" banner after a few seconds without a
 // connection (short blips don't flash it).
 function setOffline(on) {
   clearTimeout(offlineTimer);
   var el = $("offline-banner");
   if (!on) { el.hidden = true; return; }
+  var hasQueued = S.outbox && S.outbox.listQueue().length > 0;
+  if (hasQueued) {
+    el.textContent = offlineBannerText();
+    el.hidden = false;
+    return;
+  }
   offlineTimer = setTimeout(function () {
-    el.textContent = navigator.onLine === false ? "No internet connection — hytte reconnects when you're back online" : "Connection lost — reconnecting…";
+    el.textContent = offlineBannerText();
     el.hidden = false;
   }, 3000);
 }
@@ -422,12 +480,15 @@ function connectWS() {
   ws.onopen = function () { setStatus(true, "Connected"); setOffline(false); };
   ws.onclose = function () {
     if (sock !== ws) return; // an old socket
+    resetInFlightOutbox();
     setStatus(false, "Disconnected — reconnecting…");
     setOffline(true);
     wsRetry = setTimeout(connectWS, navigator.onLine === false ? 5000 : 2500);
     // An admin may have made MFA required: the socket is refused until it's
     // set up, and the page shows how.
-    mfaGet().then(function (st) { if (st.required) location.reload(); }, function () {});
+    if (navigator.onLine !== false) {
+      mfaGet().then(function (st) { if (st.required) location.reload(); }, function () {});
+    }
   };
   ws.onmessage = function (e) {
     var msg;
@@ -545,6 +606,7 @@ function onHello(h) {
   S.users = new Map();
   S.profiles = new Map();
   S.admins = new Set();
+  S.bots = new Set();
   S.deleted = new Set();
   (h.users || []).forEach(function (u) {
     noteFlags(u);
@@ -569,6 +631,8 @@ function onHello(h) {
   addWrapped(h.keys || []);
   S.requests = h.requests || [];
   S.helloSeen = true;
+  S.hydratedCache = false;
+  resetInFlightOutbox();
   if (!S.notify) loadNotify();
   sendPresence(true);
   updateTopbarMe();
@@ -584,6 +648,7 @@ function onHello(h) {
   S.channels.forEach(autoKeys);
   startIndex();
   startDrafts();
+  startOutbox(h);
 }
 
 function fresh(c) {
@@ -628,9 +693,9 @@ function parseHash() {
 }
 
 function route(fallbackId) {
-  if (!S.helloSeen) return;
+  if (!S.helloSeen && !S.hydratedCache) return;
   var r = parseHash();
-  if (r && r.targetMsg) {
+  if (r && r.targetMsg && S.helloSeen) {
     if (!r.ch) {
       // Fall back to server lookup (in case channel wasn't known or ID mismatch).
       var fb = S.channels.get(fallbackId) || S.channels.get(1) || S.channels.values().next().value;
@@ -732,7 +797,7 @@ function renderSidebar() {
     b.dataset.user = n;
     b.title = shown === n ? "@" + n : shown + " (@" + n + ")";
     b.innerHTML = '<span class="side-avatar">' + avatarHTML(n, "avatar-xs") + presenceDot(n) + "</span>" +
-      '<span class="side-name">' + esc(shown) + "</span>" + userStatusBadgeHTML(n);
+      '<span class="side-name">' + esc(shown) + "</span>" + botBadgeHTML(n) + userStatusBadgeHTML(n);
     people.appendChild(b);
   });
   paintAvatars($("sidebar"));
@@ -819,8 +884,11 @@ function openChannel(ch, opts) {
     if (S.activeDrawer === "pins") openPinsDrawer();
   }
   renderHeader();
-  if (!opts.skipLoad && !ch.loaded && !ch.loading) loadHistory(ch, false);
-  markSeen(ch);
+  if (!ch.loaded && !ch.cacheRendered && S.outbox && (S.outbox.hasChannel(ch.id) || S.outbox.listQueue(ch.id, 0).length > 0)) {
+    renderCachedChannel(ch);
+  }
+  if (!opts.skipLoad && !ch.loaded && !ch.loading && S.helloSeen && wsOnline()) loadHistory(ch, false);
+  if (S.helloSeen && wsOnline()) markSeen(ch);
   renderSidebar();
   renderTyping();
   renderThreadJump();
@@ -904,11 +972,14 @@ function onHistory(h) {
   if (h.tag === "index") return onIndexHistory(h);
   var ch = S.channels.get(h.channel);
   if (!ch) return;
+  ackHistoryMessages((h.root ? [h.root] : []).concat(h.messages || []));
   indexMessages((h.root ? [h.root] : []).concat(h.messages || []), ch);
   if (h.parent) return onThreadHistory(ch, h);
   ch.loading = false;
   ch.more = h.more;
+  ch.cacheRendered = false;
   var pane = paneFor(ch);
+  clearCachedBanner(pane);
   var list = pane.querySelector(".msgs");
   var cards = h.messages.map(function (m) { return buildMessage(m, ch, "channel"); });
   var start = pane.querySelector(".pane-start");
@@ -924,12 +995,16 @@ function onHistory(h) {
     });
     list.innerHTML = "";
     cards.forEach(function (c) { list.appendChild(c); });
+    appendOutboxCards(list, ch, 0);
     ch.loaded = true;
     regroup(list);
     renderThreadJump();
     var settle = function () { pane.scrollTop = pane.scrollHeight; };
     settle();
-    Promise.all(cards.map(function (c) { return c._rendered; })).then(settle);
+    Promise.all(cards.map(function (c) { return c._rendered; })).then(function () {
+      settle();
+      saveChannelHistoryToOutbox(ch.id, cards);
+    });
     return;
   }
   h.messages.forEach(function (m) {
@@ -1028,6 +1103,7 @@ function buildMessage(msg, ch, ctx) {
     '<span class="msg-hover-time" title="' + esc(full) + '">' + time + "</span></div>" +
     '<div class="msg-main">' +
     '<div class="msg-head"><button type="button" class="msg-author user-link" data-act="user-card" data-user="' + esc(msg.author) + '" title="@' + esc(msg.author) + '">' + esc(shownAuthor) + "</button>" +
+    botBadgeHTML(msg.author) +
     '<span class="msg-ts" title="' + esc(full) + '">' + time + "</span>" +
     '<span class="msg-edited"' + (msg.edited ? "" : " hidden") + ">(edited)</span>" +
     '<span class="msg-pinned-badge"' + (msg.pinned ? "" : " hidden") + ' title="Pinned in this conversation">' + PIN_SVG + " pinned</span>" +
@@ -1039,16 +1115,19 @@ function buildMessage(msg, ch, ctx) {
     '<button type="button" class="msg-thread" data-act="open-thread" hidden></button>' +
     "</div>" +
     '<div class="msg-actions">' +
-    '<button class="btn btn-sm btn-ghost" data-act="react" title="Add reaction">' + REACT_SVG + "</button>" +
-    (ctx === "channel" ? '<button class="btn btn-sm btn-ghost" data-act="reply" title="Reply in thread">' + REPLY_SVG + "</button>" : "") +
-    '<button class="btn btn-sm btn-ghost" data-act="copy-link" title="Copy message link">' + LINK_SVG + "</button>" +
-    (canPinIn(ch) ? '<button class="btn btn-sm btn-ghost' + (msg.pinned ? " active" : "") + '" data-act="pin" title="' + (msg.pinned ? "Unpin message" : "Pin message") + '">' + PIN_SVG + "</button>" : "") +
-    '<button class="btn btn-sm btn-ghost' + (saved ? " active" : "") + '" data-act="bookmark" title="' + (saved ? "Remove from Saved" : "Save message") + '">' + BOOKMARK_SVG + "</button>" +
-    '<button class="btn btn-sm btn-ghost" data-act="copy" title="Copy text">' + COPY_SVG + "</button>" +
-    (isOwn(msg.author)
-      ? '<button class="btn btn-sm btn-ghost" data-act="edit" title="Edit">' + EDIT_SVG + "</button>" +
-        '<button class="btn btn-sm btn-ghost btn-danger-ghost" data-act="delete" title="Delete">' + DEL_SVG + "</button>"
-      : '<button class="btn btn-sm btn-ghost" data-act="report" title="Report to admins">' + FLAG_SVG + "</button>") +
+    (msg._cached
+      ? '<button class="btn btn-sm btn-ghost" data-act="copy-link" title="Copy message link">' + LINK_SVG + "</button>" +
+        '<button class="btn btn-sm btn-ghost" data-act="copy" title="Copy text">' + COPY_SVG + "</button>"
+      : '<button class="btn btn-sm btn-ghost" data-act="react" title="Add reaction">' + REACT_SVG + "</button>" +
+        (ctx === "channel" ? '<button class="btn btn-sm btn-ghost" data-act="reply" title="Reply in thread">' + REPLY_SVG + "</button>" : "") +
+        '<button class="btn btn-sm btn-ghost" data-act="copy-link" title="Copy message link">' + LINK_SVG + "</button>" +
+        (canPinIn(ch) ? '<button class="btn btn-sm btn-ghost' + (msg.pinned ? " active" : "") + '" data-act="pin" title="' + (msg.pinned ? "Unpin message" : "Pin message") + '">' + PIN_SVG + "</button>" : "") +
+        '<button class="btn btn-sm btn-ghost' + (saved ? " active" : "") + '" data-act="bookmark" title="' + (saved ? "Remove from Saved" : "Save message") + '">' + BOOKMARK_SVG + "</button>" +
+        '<button class="btn btn-sm btn-ghost" data-act="copy" title="Copy text">' + COPY_SVG + "</button>" +
+        (isOwn(msg.author)
+          ? '<button class="btn btn-sm btn-ghost" data-act="edit" title="Edit">' + EDIT_SVG + "</button>" +
+            '<button class="btn btn-sm btn-ghost btn-danger-ghost" data-act="delete" title="Delete">' + DEL_SVG + "</button>"
+          : '<button class="btn btn-sm btn-ghost" data-act="report" title="Report to admins">' + FLAG_SVG + "</button>")) +
     "</div>";
   card._msg = msg;
   paintAvatars(card);
@@ -1088,6 +1167,7 @@ function renderThreadLink(card, msg) {
 // openMessage decrypts a message: { text, att, verified } or { error:
 // "nokey" (the key hasn't reached this device) | "bad" (can't be opened) }.
 function openMessage(msg, ch) {
+  if (msg && msg._cached) return Promise.resolve(msg._cached);
   var env = E2E.parseEnvelope(msg.content);
   if (!env) return Promise.resolve({ error: "bad" });
   return keyFor(ch.id, env.e).then(function (key) {
@@ -1706,6 +1786,7 @@ function toggleReactionPicker(id, anchor) {
 function onChatMessage(msg) {
   var ch = S.channels.get(msg.channel);
   if (!ch) return;
+  ackIncomingEnvelope(msg);
   indexMsg(msg, ch);
   clearTyper(ch.id, msg.parent || 0, msg.author);
   if (msg.parent) return onReply(ch, msg);
@@ -1718,17 +1799,23 @@ function onChatMessage(msg) {
     var list = pane.querySelector(".msgs");
     var stick = atBottom(pane) || isOwn(msg.author);
     var card = buildMessage(msg, ch, "channel");
-    list.appendChild(card);
+    insertLiveMessageCard(list, card);
     regroup(list);
     if (stick) pane.scrollTop = pane.scrollHeight;
     else if (S.current === ch.id) $("new-below").hidden = false;
     plainP = card._rendered.then(function (plain) {
       if (stick) pane.scrollTop = pane.scrollHeight;
+      upsertCardToOutbox(ch.id, card);
       return plain;
     });
   } else {
     if (ch.loaded && ch.moreAfter && S.current === ch.id) $("new-below").hidden = false;
-    plainP = plaintextOf(msg, ch);
+    plainP = openMessage(msg, ch).then(function (r) {
+      if (!r.error && S.outbox && S.outbox.hasChannel(ch.id)) {
+        S.outbox.upsertChannelMessage(ch.id, Object.assign({}, msg, r));
+      }
+      return r.error ? null : r.text;
+    });
   }
   if (!isOwn(msg.author) && !viewing) {
     ch.unread = (ch.unread || 0) + 1;
@@ -1803,7 +1890,7 @@ function onReply(ch, msg) {
     var list = body.querySelector(".thread-replies");
     var stick = atBottom(body) || isOwn(msg.author);
     var card = buildMessage(msg, ch, "reply");
-    list.appendChild(card);
+    insertLiveMessageCard(list, card);
     regroup(list);
     if (stick) body.scrollTop = body.scrollHeight;
     plainP = card._rendered.then(function (plain) {
@@ -1848,7 +1935,13 @@ function onChatUpdate(msg) {
     card._msg = Object.assign(card._msg || {}, msg);
     var body = card.querySelector(".msg-body");
     body._msg = card._msg;
-    if (before !== msg.content) renderBody(body, ch);
+    if (before !== msg.content) {
+      renderBody(body, ch).then(function () {
+        if (card.dataset.ctx === "channel") upsertCardToOutbox(ch.id, card);
+      });
+    } else if (card.dataset.ctx === "channel") {
+      upsertCardToOutbox(ch.id, card);
+    }
     card.querySelector(".msg-edited").hidden = !msg.edited;
     renderReactions(card, msg.reactions || {});
     renderThreadLink(card, card._msg);
@@ -1867,6 +1960,11 @@ function onChatThread(root) {
       renderSidebar();
       renderThreadJump();
     }
+  }
+  if (S.outbox) {
+    S.outbox.updateThreadSummary(root.channel, root.id, {
+      replies: root.replies, lastReply: root.lastReply, followers: root.followers,
+    });
   }
   cardsFor(root.id).forEach(function (card) {
     card._msg = Object.assign(card._msg || {}, {
@@ -1888,6 +1986,7 @@ function onChatThread(root) {
 
 function onChatDelete(msg) {
   if (S.index) S.index.remove(msg.id);
+  if (S.outbox) S.outbox.removeMessage(msg.channel, msg.id);
   if (S.refCache) S.refCache.delete(msg.id);
   if (S.bookmarks && S.bookmarks.delete(msg.id)) updateSidebarShortcuts();
   [COMPOSERS.main, COMPOSERS.thread].forEach(function (c) {
@@ -1937,6 +2036,7 @@ function onChannel(ev) {
 
 function onChannelRemoved(ev) {
   if (S.index) S.index.removeChannel(ev.id);
+  if (S.outbox) S.outbox.removeChannel(ev.id);
   var ch = S.channels.get(ev.id);
   if (!ch) return;
   if (ch.pane) ch.pane.remove();
@@ -1971,6 +2071,14 @@ function onChatError(msg) {
     pendingGiphy = null;
     clearTimeout(p.timer);
     p.reject(new Error("")); // the toast below already reports it
+  }
+  if (S.outboxInFlight && S.outbox) {
+    var qid = S.outboxInFlight;
+    clearTimeout(S.outboxTimer);
+    S.outboxInFlight = null;
+    var failed = S.outbox.setStatus(qid, "failed", msg.message || "Rejected by server");
+    if (failed) refreshOutboxCard(failed);
+    flushOutbox();
   }
   var ch = currentChannel();
   if (ch) ch.loading = false;
@@ -2211,6 +2319,7 @@ function onThreadHistory(ch, h) {
   if (!h.before) {
     list.innerHTML = "";
     cards.forEach(function (c) { list.appendChild(c); });
+    appendOutboxCards(list, ch, h.parent);
     t.loaded = true;
     regroup(list);
     var settle = function () { body.scrollTop = body.scrollHeight; };
@@ -2935,13 +3044,13 @@ function previewEntry(url, d) {
 // message's payload for its text.
 function payloadExtras(comp, text, opts) {
   opts = opts || {};
-  if (comp) {
+  if (comp && !opts.offline) {
     clearTimeout(comp.previewTimer);
     updatePreviews(comp);
   }
   var found = Media.extractLinks(text);
   var extLinks = extractExternalLinks(text);
-  var waitLoaded = comp ? waitFor(function () {
+  var waitLoaded = (comp && !opts.offline) ? waitFor(function () {
     return Object.keys(comp.previews).every(function (u) { return comp.previews[u].state !== "loading"; });
   }, 4000) : Promise.resolve(true);
   return waitLoaded.then(function () {
@@ -2954,7 +3063,7 @@ function payloadExtras(comp, text, opts) {
     }));
     var imgs = {};
     var have = opts.imgs || {};
-    var allowFetch = previewsOn() || opts.giphy;
+    var allowFetch = !opts.offline && (previewsOn() || opts.giphy);
     var caps = found.images.map(function (u) {
       if (validAttachment(have[u])) { imgs[u] = have[u]; return null; }
       if (!allowFetch) return null;
@@ -3214,11 +3323,30 @@ function send(comp) {
   }
   var payload = composePayload(comp, txt);
   if (!payload.t && !payload.a.length) return;
-  if (!ws || ws.readyState !== WebSocket.OPEN) {
+  var online = wsOnline() && S.helloSeen;
+  if (!online && (comp.editingId !== null || (!comp.pending.length && giphyCommand(txt) !== null))) {
     toast("Not connected — try again in a moment", "error");
     return;
   }
   closeSuggest(comp);
+
+  if (!online) {
+    comp.sending = true;
+    payloadExtras(comp, payload.t, { offline: true })
+      .then(function (extra) {
+        enqueueOfflineMessage(t.ch, t.parent, Object.assign(payload, extra));
+        input.value = "";
+        clearComposerDraft(t.ch.id, t.parent);
+        autosize(input);
+        comp.pending = [];
+        renderAttachments(comp);
+        resetPreviews(comp);
+        input.focus();
+      })
+      .catch(function (err) { if (err && err.message) toast(err.message, "error"); })
+      .then(function () { comp.sending = false; });
+    return;
+  }
 
   if (comp.editingId !== null) {
     var id = comp.editingId;
@@ -3443,7 +3571,10 @@ function keyFor(chId, epoch) {
 
 function isChannelMember(ch, name) {
   if (!ch || !name) return false;
-  if (ch.kind === "channel") return S.users.has(name);
+  if (ch.kind === "channel") {
+    if (isBotUser(name)) return (ch.bots || []).indexOf(name) >= 0;
+    return S.users.has(name);
+  }
   return (ch.members || []).indexOf(name) >= 0;
 }
 
@@ -3451,7 +3582,7 @@ function isChannelMember(ch, name) {
 // Skips members whose identity key changed until explicitly approved (HYT-01b),
 // unless includeChanged is true.
 function memberRecipients(ch, includeChanged) {
-  var names = ch.kind === "channel" ? Array.from(S.users.keys()) : (ch.members || []);
+  var names = channelMemberNames(ch);
   var out = [];
   names.forEach(function (n) {
     if (!includeChanged && n !== S.me && keyChanged(n)) return;
@@ -3527,14 +3658,17 @@ function readyKey(ch) {
 
 function onChannelKeys(ev) {
   var changed = addWrapped(ev.keys || []);
-  if (changed.length) retryPendingIndex();
+  if (changed.size) retryPendingIndex();
   changed.forEach(function (id) {
     var ch = S.channels.get(id);
     if (!ch) return;
-    rerenderChannel(ch);
+    rerenderChannel(ch).then(function () {
+      if (ch.pane) saveChannelHistoryToOutbox(ch.id, Array.from(ch.pane.querySelectorAll(".msgs > .msg:not(.msg-pending)")));
+    });
     if (S.current === id) renderHeader();
   });
   scheduleFulfil();
+  if (changed.size) flushOutbox();
 }
 
 function onKeyRequests(ev) {
@@ -4544,7 +4678,7 @@ function openConvMenu() {
 }
 
 function showMembers(ch) {
-  var names = ch.kind === "channel" ? Array.from(S.users.keys()) : (ch.members || []).slice();
+  var names = channelMemberNames(ch);
   names.sort(function (a, b) { return displayName(a).localeCompare(displayName(b)); });
   var html = '<div class="people-list">' + names.map(function (n) {
     var shown = displayName(n);
@@ -4555,7 +4689,7 @@ function showMembers(ch) {
       : "";
     return '<div class="people-row">' + avatarHTML(n, "avatar-xs") + presenceDot(n) +
       '<button type="button" class="user-link" data-act="user-card" data-user="' + esc(n) + '">' + esc(shown) + handle + (n === S.me ? " (you)" : "") +
-      '</button><span class="people-status">' + esc(S.users.get(n) || "offline") + "</span>" + verify + "</div>";
+      "</button>" + botBadgeHTML(n) + '<span class="people-status">' + esc(S.users.get(n) || "offline") + "</span>" + verify + "</div>";
   }).join("") + "</div>";
   dialog(channelLabel(ch) + " · " + names.length + (names.length === 1 ? " member" : " members"), html, null);
 }
@@ -4591,7 +4725,7 @@ function showUserCard(name) {
       "</div>";
   var html =
     '<div class="user-card">' + avatarHTML(name, "avatar-lg") +
-    '<div><div class="user-card-name">' + esc(shown) + "</div>" + fullLine + customStLine +
+    '<div><div class="user-card-name">' + esc(shown) + botBadgeHTML(name) + "</div>" + fullLine + customStLine +
     '<div class="user-card-status"><span class="auth-mono">@' + esc(name) + "</span> · " + presenceDot(name) + " " + esc(status) + "</div></div></div>" +
     trust + safetySlot + actions;
   dialog(shown, html, null);
@@ -4989,6 +5123,7 @@ function initProfileModal() {
 
 function noteFlags(u) {
   if (u.admin) S.admins.add(u.name); else S.admins.delete(u.name);
+  if (u.bot) S.bots.add(u.name); else S.bots.delete(u.name);
   if (u.deleted) S.deleted.add(u.name); else S.deleted.delete(u.name);
 }
 
@@ -5036,7 +5171,7 @@ var adminTab = "users";
 var lastAdminState = null;
 var smtpDraft = null;
 var oidcDraft = null;
-var ADMIN_TABS = [["users", "Users"], ["channels", "Channels"], ["reports", "Reports"], ["storage", "Storage"], ["settings", "Settings"], ["audit", "Audit log"]];
+var ADMIN_TABS = [["users", "Users"], ["bots", "Bots"], ["channels", "Channels"], ["reports", "Reports"], ["storage", "Storage"], ["settings", "Settings"], ["audit", "Audit log"]];
 
 function adminGet() {
   return fetch("/admin/state", { credentials: "same-origin", cache: "no-store" }).then(function (r) {
@@ -5074,7 +5209,8 @@ function adminBtn(act, label, data, danger) {
 var ADMIN_VIEWS = {
   users: function (st) {
     var smtpOn = !!(st.smtp && st.smtp.configured);
-    var rows = st.users.map(function (u) {
+    var humanUsers = (st.users || []).filter(function (u) { return !u.bot; });
+    var rows = humanUsers.map(function (u) {
       var me = u.name === S.me;
       var tags = (u.owner ? '<span class="admin-tag">owner</span>' : "") +
         (u.admin ? '<span class="admin-tag">admin</span>' : "") +
@@ -5124,8 +5260,45 @@ var ADMIN_VIEWS = {
       '<div class="admin-sub">Share one link to let multiple people create accounts even when open sign-up is off.</div></div>' +
       adminBtn("admin-invite-create", "New invite link", {}) + "</div>" +
       (invRows || '<p class="modal-note">No invite links yet.</p>') + "</div>";
-    return '<div class="admin-bar"><span class="admin-sub">' + st.users.length + " accounts</span>" +
+    return '<div class="admin-bar"><span class="admin-sub">' + humanUsers.length + " accounts</span>" +
       adminBtn("admin-create-user", "Add user", {}) + "</div>" + rows + inviteSection;
+  },
+
+  bots: function (st) {
+    var bots = st.bots || [];
+    var rows = bots.map(function (b) {
+      var keyStatus = b.keyId > 0
+        ? '<span class="admin-tag">E2E key #' + b.keyId + "</span>"
+        : '<span class="admin-tag warn">awaiting hytte-bot init</span>';
+      var disTag = b.disabled ? ' <span class="admin-tag warn">disabled</span>' : "";
+      var chLabels = (b.channels || []).map(function (c) {
+        return (c.kind === "private" ? "🔒 " : "#") + c.name;
+      });
+      var chText = chLabels.length ? esc(chLabels.join(", ")) : "<em>no channels assigned</em>";
+      var activeTokens = (b.tokens || []).filter(function (t) { return !t.revokedAt; });
+      var tokRows = activeTokens.map(function (t) {
+        var used = t.lastUsedAt > 0 ? " · last used " + fmtDate(t.lastUsedAt) : " · never used";
+        return '<div class="bot-token-row"><span class="auth-mono">' + esc(t.name) + "</span>" +
+          '<span class="admin-sub">created ' + esc(fmtDate(t.createdAt) + used) + "</span>" +
+          adminBtn("admin-bot-token-revoke", "Revoke", { id: t.id }, true) + "</div>";
+      }).join("");
+      var acts = [
+        adminBtn("admin-bot-channels", "Channels", { id: b.id, name: b.username }),
+        adminBtn("admin-bot-token-new", "New token", { id: b.id, name: b.username }),
+        adminBtn("admin-user", b.disabled ? "Enable" : "Disable", { id: b.id, op: b.disabled ? "enable" : "disable", name: b.username, admin: "0" }),
+        adminBtn("admin-user", "Delete", { id: b.id, op: "delete", name: b.username, admin: "0" }, true),
+      ];
+      return '<div class="admin-row bot-admin-row"><div class="admin-who">' + avatarHTML(b.username, "avatar-xs") +
+        "<div><b>" + esc(b.fullName || b.username) + '</b> <span class="bot-badge">BOT</span>' +
+        (b.fullName ? ' <small class="people-handle">@' + esc(b.username) + "</small>" : "") + " " + keyStatus + disTag +
+        '<div class="admin-sub">Channels: ' + chText + " · created " + esc(fmtDate(b.createdAt)) + "</div>" +
+        (tokRows ? '<div class="bot-token-list">' + tokRows + "</div>" : '<div class="admin-sub">No active tokens</div>') +
+        '</div></div><div class="admin-acts">' + acts.join("") + "</div></div>";
+    }).join("");
+    return '<div class="admin-bar"><div><b>Bot accounts</b>' +
+      '<div class="admin-sub">Bots have their own X25519/Ed25519 keys and only receive wrapped channel keys for conversations you explicitly assign.</div></div>' +
+      adminBtn("admin-bot-create", "Create bot", {}) + "</div>" +
+      (rows || '<p class="modal-note">No bots yet. Create one for CI notifications or webhook bridges (<code>hytte-bot</code>).</p>');
   },
 
   channels: function (st) {
@@ -6693,6 +6866,457 @@ function onComposerDraftInput(comp) {
   if (S.drafts.set(draftKeyFor(t.ch.id, t.parent), comp.input.value)) renderSidebar();
 }
 
+// ── Offline Encrypted Channel Cache & Outgoing Queue (Phase 4.3) ────────────
+
+function startOutbox(hello) {
+  if (!S.ident || !window.OutboxStore) return Promise.resolve(null);
+  if (S.outbox && S.outbox.keyId !== S.ident.keyId) {
+    S.outbox.close();
+    S.outbox = null;
+  }
+  var needOpen = false;
+  if (!S.outbox) {
+    S.outbox = new OutboxStore.Outbox(S.me);
+    S.outbox.onQueueChange = function () { updateOfflineBanner(false); };
+    needOpen = true;
+  } else if (!S.outbox.key && myPublicDH()) {
+    needOpen = true;
+  }
+  var p = needOpen ? S.outbox.open(S.ident, myPublicDH()) : Promise.resolve(S.outbox);
+  return p.then(function (ob) {
+    if (!ob || S.outbox !== ob) return ob;
+    if (hello) {
+      ob.setMeta({
+        channels: (hello.channels || []).map(function (c) {
+          return {
+            id: c.id, name: c.name, kind: c.kind, topic: c.topic || "",
+            members: c.members || [], bots: c.bots || [], epoch: c.epoch || 0, pinCount: c.pinCount || 0,
+            retentionSeconds: c.retentionSeconds || 0,
+          };
+        }),
+        users: (hello.users || []).map(function (u) {
+          return {
+            name: u.name, fullName: u.fullName || "", nickname: u.nickname || "",
+            avatar: u.avatar || "", statusEmoji: u.statusEmoji || "",
+            statusText: u.statusText || "", statusExpiresAt: u.statusExpiresAt || 0,
+            admin: !!u.admin, bot: !!u.bot, deleted: !!u.deleted,
+          };
+        }),
+        customEmoji: hello.customEmoji || [],
+      });
+      // Re-attach any queued items into currently open channel/thread views.
+      var cur = currentChannel();
+      if (cur && cur.pane && cur.loaded) {
+        var list = cur.pane.querySelector(".msgs");
+        appendOutboxCards(list, cur, 0);
+        regroup(list);
+      }
+      flushOutbox();
+      return ob;
+    }
+    if (!S.helloSeen) hydrateFromOutboxCache();
+    return ob;
+  });
+}
+
+function hydrateFromOutboxCache() {
+  if (S.helloSeen || !S.outbox) return;
+  var meta = S.outbox.getMeta();
+  if (!meta || !Array.isArray(meta.channels) || !meta.channels.length) return;
+  S.channels = new Map();
+  meta.channels.forEach(function (c) {
+    S.channels.set(c.id, fresh(Object.assign({}, c)));
+  });
+  S.users = new Map();
+  S.profiles = new Map();
+  S.admins = new Set();
+  S.bots = new Set();
+  S.deleted = new Set();
+  (meta.users || []).forEach(function (u) {
+    noteFlags(u);
+    if (!u.deleted) S.users.set(u.name, "offline");
+    storeProfile(u);
+  });
+  if (Array.isArray(meta.customEmoji) && meta.customEmoji.length) {
+    setCustomEmojiList(meta.customEmoji);
+  }
+  S.hydratedCache = true;
+  updateTopbarMe();
+  renderSidebar();
+  route(S.current);
+}
+
+function renderCachedChannel(ch) {
+  if (!ch || !S.outbox) return;
+  var cached = S.outbox.getChannelMessages(ch.id);
+  var queued = S.outbox.listQueue(ch.id, 0);
+  if (!cached.length && !queued.length) return;
+
+  var pane = paneFor(ch);
+  var list = pane.querySelector(".msgs");
+  list.innerHTML = "";
+  ch.cacheRendered = true;
+
+  var banner = pane.querySelector(".pane-cached-banner");
+  if (!banner) {
+    banner = document.createElement("div");
+    banner.className = "pane-cached-banner";
+    pane.insertBefore(banner, list);
+  }
+  banner.textContent = "Offline snapshot · showing cached messages stored encrypted on this device";
+  banner.hidden = wsOnline() && S.helloSeen;
+
+  var cards = cached.map(function (entry) {
+    var msg = {
+      id: entry.id,
+      channel: ch.id,
+      parent: 0,
+      author: entry.author,
+      ts: entry.ts,
+      edited: !!entry.edited,
+      pinned: !!entry.pinned,
+      replies: entry.replies || 0,
+      lastReply: entry.lastReply || 0,
+      followers: entry.followers || [],
+      _cached: {
+        text: entry.text || "",
+        att: entry.att || [],
+        prev: entry.prev || [],
+        imgs: {},
+        poll: entry.poll || null,
+        verified: entry.verified !== false,
+      },
+    };
+    return buildMessage(msg, ch, "channel");
+  });
+  cards.forEach(function (c) { list.appendChild(c); });
+  appendOutboxCards(list, ch, 0);
+  regroup(list);
+  var settle = function () { pane.scrollTop = pane.scrollHeight; };
+  settle();
+  Promise.all(cards.map(function (c) { return c._rendered; })).then(settle);
+}
+
+function clearCachedBanner(pane) {
+  if (!pane) return;
+  var banner = pane.querySelector(".pane-cached-banner");
+  if (banner) banner.remove();
+}
+
+function insertLiveMessageCard(list, card) {
+  var firstPending = list.querySelector(":scope > .msg-pending");
+  if (firstPending) list.insertBefore(card, firstPending);
+  else list.appendChild(card);
+}
+
+function cacheEntryFromCard(card, chId) {
+  if (!card || card.classList.contains("msg-pending")) return null;
+  var msg = card._msg;
+  var body = card.querySelector(".msg-body");
+  if (!msg || !msg.id || !body || typeof body.dataset.plain !== "string") return null;
+  return {
+    id: msg.id,
+    channel: chId,
+    parent: 0,
+    author: msg.author,
+    ts: msg.ts || 0,
+    edited: !!msg.edited,
+    pinned: !!msg.pinned,
+    replies: msg.replies || 0,
+    lastReply: msg.lastReply || 0,
+    followers: msg.followers || [],
+    text: body.dataset.plain,
+    att: body._att || [],
+    prev: body._prev || [],
+    poll: body._poll || null,
+    verified: !(card.querySelector(".msg-warn") && !card.querySelector(".msg-warn").hidden),
+  };
+}
+
+function saveChannelHistoryToOutbox(chId, cards) {
+  if (!S.outbox || !Array.isArray(cards)) return;
+  var entries = [];
+  cards.forEach(function (card) {
+    var e = cacheEntryFromCard(card, chId);
+    if (e) entries.push(e);
+  });
+  if (entries.length) S.outbox.setChannelMessages(chId, entries);
+}
+
+function upsertCardToOutbox(chId, card) {
+  if (!S.outbox) return;
+  var e = cacheEntryFromCard(card, chId);
+  if (!e) return;
+  if (S.outbox.hasChannel(chId)) S.outbox.upsertChannelMessage(chId, e);
+  else S.outbox.setChannelMessages(chId, [e]);
+}
+
+function outboxStatusHTML(item) {
+  if (item.status === "sending") {
+    return '<span class="msg-outbox-state">Sending…</span>';
+  }
+  if (item.status === "failed") {
+    return '<span class="msg-outbox-state" title="' + esc(item.error || "Failed to send") + '">⚠ ' +
+      esc(item.error || "Failed to send") + "</span>" +
+      '<span class="msg-outbox-actions">' +
+      '<button type="button" class="btn btn-sm btn-ghost msg-outbox-btn" data-act="outbox-retry" data-qid="' + esc(item.qid) + '">Retry</button>' +
+      '<button type="button" class="btn btn-sm btn-ghost btn-danger-ghost msg-outbox-btn" data-act="outbox-cancel" data-qid="' + esc(item.qid) + '">Cancel</button>' +
+      "</span>";
+  }
+  return '<span class="msg-outbox-state">Pending…</span>' +
+    '<span class="msg-outbox-actions">' +
+    '<button type="button" class="btn btn-sm btn-ghost msg-outbox-btn" data-act="outbox-retry" data-qid="' + esc(item.qid) + '">Retry</button>' +
+    '<button type="button" class="btn btn-sm btn-ghost btn-danger-ghost msg-outbox-btn" data-act="outbox-cancel" data-qid="' + esc(item.qid) + '">Cancel</button>' +
+    "</span>";
+}
+
+function buildOutboxCard(item, ch) {
+  var card = document.createElement("div");
+  card.className = "msg own msg-pending" + (item.status === "failed" ? " msg-failed" : "");
+  card.dataset.qid = item.qid;
+  card.dataset.channel = ch.id;
+  card.dataset.ctx = item.parent ? "reply" : "channel";
+  card.dataset.author = S.me;
+  card.dataset.ts = item.createdAt || Date.now();
+
+  var time = fmtTime(item.createdAt || Date.now());
+  var full = fmtFull(item.createdAt || Date.now());
+  var shownAuthor = displayName(S.me);
+  card.innerHTML =
+    '<div class="msg-gutter"><button type="button" class="user-link" data-act="user-card" data-user="' + esc(S.me) + '" title="@' + esc(S.me) + '">' + avatarHTML(S.me) + "</button>" +
+    '<span class="msg-hover-time" title="' + esc(full) + '">' + time + "</span></div>" +
+    '<div class="msg-main">' +
+    '<div class="msg-head"><button type="button" class="msg-author user-link" data-act="user-card" data-user="' + esc(S.me) + '" title="@' + esc(S.me) + '">' + esc(shownAuthor) + "</button>" +
+    '<span class="msg-ts" title="' + esc(full) + '">' + time + "</span></div>" +
+    '<div class="msg-body"></div>' +
+    '<div class="msg-outbox-bar">' + outboxStatusHTML(item) + "</div>" +
+    "</div>";
+
+  paintAvatars(card);
+  var body = card.querySelector(".msg-body");
+  var p = item.payload || {};
+  var raw = typeof p.t === "string" ? p.t : "";
+  body.dataset.plain = raw;
+  renderMarkdown(body, raw, p.i || {});
+  renderFiles(body, Array.isArray(p.a) ? p.a : []);
+  renderPreviews(body, Array.isArray(p.p) ? p.p : []);
+  return card;
+}
+
+function refreshOutboxCard(item) {
+  if (!item) return;
+  document.querySelectorAll('.msg-pending[data-qid="' + CSS.escape(item.qid) + '"]').forEach(function (card) {
+    card.classList.toggle("msg-failed", item.status === "failed");
+    var bar = card.querySelector(".msg-outbox-bar");
+    if (bar) bar.innerHTML = outboxStatusHTML(item);
+  });
+}
+
+function removeOutboxCard(qid) {
+  if (!qid) return;
+  document.querySelectorAll('.msg-pending[data-qid="' + CSS.escape(qid) + '"]').forEach(function (card) {
+    var list = card.parentElement;
+    card.remove();
+    if (list) regroup(list);
+  });
+}
+
+function appendOutboxCards(list, ch, parentId) {
+  if (!list || !ch || !S.outbox) return;
+  var items = S.outbox.listQueue(ch.id, parentId || 0);
+  items.forEach(function (item) {
+    if (list.querySelector('.msg-pending[data-qid="' + CSS.escape(item.qid) + '"]')) {
+      refreshOutboxCard(item);
+      return;
+    }
+    list.appendChild(buildOutboxCard(item, ch));
+  });
+}
+
+function enqueueOfflineMessage(ch, parentId, payload) {
+  if (!S.outbox && window.OutboxStore) {
+    S.outbox = new OutboxStore.Outbox(S.me);
+    S.outbox.onQueueChange = function () { updateOfflineBanner(false); };
+  }
+  if (!S.outbox) return;
+  var item = S.outbox.enqueue({
+    channel: ch.id,
+    parent: parentId || 0,
+    payload: payload,
+    createdAt: Date.now(),
+  });
+  if (!item) return;
+
+  if (parentId && S.thread && S.thread.channel === ch.id && S.thread.root === parentId) {
+    var tbody = $("thread-body");
+    var tlist = tbody && tbody.querySelector(".thread-replies");
+    if (tlist) {
+      tlist.appendChild(buildOutboxCard(item, ch));
+      regroup(tlist);
+      tbody.scrollTop = tbody.scrollHeight;
+    }
+  } else {
+    var pane = paneFor(ch);
+    var list = pane.querySelector(".msgs");
+    list.appendChild(buildOutboxCard(item, ch));
+    regroup(list);
+    pane.scrollTop = pane.scrollHeight;
+  }
+  updateOfflineBanner(true);
+  if (wsOnline() && S.helloSeen) flushOutbox();
+}
+
+function retryOutboxItem(qid) {
+  if (!S.outbox || !qid) return;
+  var item = S.outbox.setStatus(qid, "pending", "");
+  if (!item) return;
+  refreshOutboxCard(item);
+  if (wsOnline() && S.helloSeen) {
+    flushOutbox();
+  } else {
+    connectWS();
+    toast("Queued — will send as soon as connected", "warn");
+  }
+}
+
+function cancelOutboxItem(qid) {
+  if (!S.outbox || !qid) return;
+  if (S.outboxInFlight === qid) {
+    clearTimeout(S.outboxTimer);
+    S.outboxInFlight = null;
+  }
+  var removed = S.outbox.remove(qid);
+  removeOutboxCard(qid);
+  updateOfflineBanner(false);
+  if (removed && wsOnline() && S.helloSeen) flushOutbox();
+}
+
+function resetInFlightOutbox() {
+  clearTimeout(S.outboxTimer);
+  S.outboxTimer = null;
+  if (S.outboxInFlight && S.outbox) {
+    var item = S.outbox.setStatus(S.outboxInFlight, "pending", "");
+    if (item) refreshOutboxCard(item);
+  }
+  S.outboxInFlight = null;
+}
+
+function ackIncomingEnvelope(msg) {
+  if (!S.outbox || !msg || !msg.content) return;
+  var env = E2E.parseEnvelope(msg.content);
+  if (!env || !env.u) return;
+  var acked = S.outbox.ackByUUID(env.u);
+  if (!acked) return;
+  if (S.outboxInFlight === acked.qid) {
+    clearTimeout(S.outboxTimer);
+    S.outboxInFlight = null;
+  }
+  removeOutboxCard(acked.qid);
+  updateOfflineBanner(false);
+  flushOutbox();
+}
+
+function ackHistoryMessages(msgs) {
+  if (!S.outbox || !Array.isArray(msgs) || !msgs.length) return;
+  var uuids = [];
+  msgs.forEach(function (m) {
+    var env = m && m.content && E2E.parseEnvelope(m.content);
+    if (env && env.u) uuids.push(env.u);
+  });
+  if (!uuids.length) return;
+  var acked = S.outbox.ackUUIDs(uuids);
+  acked.forEach(function (it) {
+    if (S.outboxInFlight === it.qid) {
+      clearTimeout(S.outboxTimer);
+      S.outboxInFlight = null;
+    }
+    removeOutboxCard(it.qid);
+  });
+}
+
+function flushOutbox() {
+  if (!S.outbox || !wsOnline() || !S.helloSeen) return;
+  if (S.outboxInFlight) return;
+
+  var pending = S.outbox.listQueue().filter(function (it) { return it.status === "pending"; });
+  if (!pending.length) return;
+
+  var item = pending[0];
+  var ch = S.channels.get(item.channel);
+  if (!ch) {
+    var unavail = S.outbox.setStatus(item.qid, "failed", "Conversation unavailable");
+    if (unavail) refreshOutboxCard(unavail);
+    flushOutbox();
+    return;
+  }
+  // Wait for onChannelKeys if the conversation's current epoch key hasn't arrived yet.
+  if (ch.epoch > 0 && !ch.rotatePending && !hasWrapped(ch.id, ch.epoch)) {
+    return;
+  }
+
+  S.outboxInFlight = item.qid;
+  S.outbox.setStatus(item.qid, "sending", "");
+  refreshOutboxCard(item);
+
+  clearTimeout(S.outboxTimer);
+  S.outboxTimer = setTimeout(function () {
+    if (S.outboxInFlight !== item.qid) return;
+    S.outboxInFlight = null;
+    var cur = S.outbox && S.outbox.getItem(item.qid);
+    if (cur) {
+      var st = wsOnline() ? "failed" : "pending";
+      var errMsg = wsOnline() ? "Send timed out" : "";
+      S.outbox.setStatus(item.qid, st, errMsg);
+      refreshOutboxCard(cur);
+    }
+    if (wsOnline()) flushOutbox();
+  }, 12000);
+
+  // Encrypt fresh with the conversation's current key epoch (transparently
+  // adapting if the channel key rotated while offline) and keep item.uuid.
+  sealFor(ch, item.parent, item.payload, { uuid: item.uuid, seq: 0 })
+    .then(function (content) {
+      if (S.outboxInFlight !== item.qid) return;
+      if (!wsOnline()) {
+        clearTimeout(S.outboxTimer);
+        S.outboxInFlight = null;
+        S.outbox.setStatus(item.qid, "pending", "");
+        refreshOutboxCard(item);
+        return;
+      }
+      ws.send(JSON.stringify({
+        type: "newMessage",
+        content: { channel: ch.id, parent: item.parent, content: content },
+      }));
+    })
+    .catch(function (err) {
+      if (S.outboxInFlight === item.qid) {
+        clearTimeout(S.outboxTimer);
+        S.outboxInFlight = null;
+      }
+      var failed = S.outbox.setStatus(item.qid, "failed", (err && err.message) || "Encryption failed");
+      if (failed) refreshOutboxCard(failed);
+      flushOutbox();
+    });
+}
+
+function clearCachedAppShell() {
+  try {
+    if ("serviceWorker" in navigator && navigator.serviceWorker.controller) {
+      navigator.serviceWorker.controller.postMessage({ type: "logout" });
+    }
+    if (window.caches) {
+      caches.keys().then(function (keys) {
+        keys.forEach(function (k) {
+          if (k.indexOf("hytte-shell-") === 0) {
+            caches.open(k).then(function (c) { c.delete("/__app_shell__"); }).catch(function () {});
+          }
+        });
+      }).catch(function () {});
+    }
+  } catch (_) { /* ignore */ }
+}
+
 // ══════════════════════════════════════════════════════════════════════════════
 // PHASE 2: ENCRYPTED POLLS, CUSTOM STATUSES, DND/QUIET HOURS, CUSTOM EMOJI
 // ══════════════════════════════════════════════════════════════════════════════
@@ -7401,6 +8025,7 @@ function onChannelPruned(ev) {
     });
     drop.forEach(function (id) { S.index.remove(id); });
   }
+  if (S.outbox) S.outbox.pruneChannelBefore(ch.id, cutoff);
 }
 
 // ── 3.2/3.4/3.5 Admin OIDC, Branding, Invites & Storage ─────────────────────
@@ -7617,6 +8242,90 @@ function adminInviteRevoke(id) {
         openAdmin("users");
       });
     }).catch(function (err) { toast(err.message, "error"); openAdmin("users"); });
+}
+
+// ── Admin → Bots (Phase 5.2) ──
+function botChannelPicker(selected) {
+  var chans = ((lastAdminState && lastAdminState.channels) || []).filter(function (c) { return !c.archived; });
+  if (!chans.length) return '<p class="modal-note">No channels yet.</p>';
+  var sel = new Set(selected || []);
+  return '<div class="bot-channel-pick">' + chans.map(function (c) {
+    return '<label class="bot-channel-opt"><input type="checkbox" name="ch" value="' + c.id + '"' + (sel.has(c.id) ? " checked" : "") + "> " +
+      (c.kind === "private" ? "🔒 " : "#") + esc(c.name) + "</label>";
+  }).join("") + "</div>";
+}
+
+function pickedChannels(f) {
+  return checkedValues(f, "ch").map(Number);
+}
+
+function showBotToken(name, token) {
+  copyText(token).catch(function () {});
+  var host = location.origin;
+  return dialog("Token for @" + name,
+    '<p class="modal-note">Copied to the clipboard. It is only displayed once — store it in your CI secrets or bot config.</p>' +
+    '<code class="recovery-key" style="font-size:12px;word-break:break-all">' + esc(token) + "</code>" +
+    '<p class="modal-note">Initialize the bot\'s E2E identity:</p>' +
+    '<code class="recovery-key" style="font-size:12px;word-break:break-all">hytte-bot init --server ' + esc(host) + " --token " + esc(token) + "</code>",
+    null, "Done").then(function () { openAdmin("bots"); });
+}
+
+function adminBotCreate() {
+  var html =
+    '<label class="auth-field"><span>Username</span>' +
+    '<input class="auth-input" name="username" maxlength="32" placeholder="e.g. deploybot" autocomplete="off" required></label>' +
+    '<label class="auth-field"><span>Display name <small>(optional)</small></span>' +
+    '<input class="auth-input" name="fullName" maxlength="80" placeholder="e.g. Deploy Bot" autocomplete="off"></label>' +
+    '<label class="auth-field"><span>Token name <small>(optional)</small></span>' +
+    '<input class="auth-input" name="tokenName" maxlength="64" placeholder="e.g. github-actions" autocomplete="off"></label>' +
+    '<div class="auth-field"><span>Channels</span>' + botChannelPicker([]) + "</div>" +
+    '<p class="modal-note">The bot can only read and post in the channels you assign. Members re-share the channel key with it once it has run <code>hytte-bot init</code>.</p>';
+  dialog("Create bot", html, "Create bot").then(function (f) {
+    if (!f) return openAdmin("bots");
+    return apiPost("/admin/bots", {
+      username: f.username.value.trim(),
+      fullName: f.fullName.value.trim(),
+      tokenName: f.tokenName.value.trim(),
+      channels: pickedChannels(f),
+    }).then(function (res) { return showBotToken(res.username, res.token); });
+  }).catch(function (err) { toast(err.message, "error"); openAdmin("bots"); });
+}
+
+function adminBotChannels(el) {
+  var id = Number(el.dataset.id), name = el.dataset.name;
+  var bot = ((lastAdminState && lastAdminState.bots) || []).find(function (b) { return b.id === id; });
+  var cur = ((bot && bot.channels) || []).map(function (c) { return c.id; });
+  dialog("Channels for @" + name, botChannelPicker(cur) +
+    '<p class="modal-note">Removing a channel rotates its key so the bot can\'t read future messages.</p>', "Save")
+    .then(function (f) {
+      if (!f) return openAdmin("bots");
+      return apiPost("/admin/bots/channels", { userId: id, channels: pickedChannels(f) }).then(function () {
+        toast("Bot channels updated", "success");
+        openAdmin("bots");
+      });
+    }).catch(function (err) { toast(err.message, "error"); openAdmin("bots"); });
+}
+
+function adminBotTokenNew(el) {
+  var id = Number(el.dataset.id), name = el.dataset.name;
+  dialog("New token for @" + name,
+    '<label class="auth-field"><span>Token name</span><input class="auth-input" name="name" maxlength="64" placeholder="e.g. grafana-bridge" autocomplete="off"></label>',
+    "Create token").then(function (f) {
+      if (!f) return openAdmin("bots");
+      return apiPost("/admin/bots/tokens", { userId: id, name: f.name.value.trim() })
+        .then(function (res) { return showBotToken(name, res.token); });
+    }).catch(function (err) { toast(err.message, "error"); openAdmin("bots"); });
+}
+
+function adminBotTokenRevoke(el) {
+  confirmDialog("Revoke bot token?", "Clients using this token are disconnected immediately and can no longer sign in.", "Revoke")
+    .then(function (ok) {
+      if (!ok) return openAdmin("bots");
+      return apiPost("/admin/bots/tokens/revoke", { id: Number(el.dataset.id) }).then(function () {
+        toast("Token revoked", "success");
+        openAdmin("bots");
+      });
+    }).catch(function (err) { toast(err.message, "error"); openAdmin("bots"); });
 }
 
 function loadAdminStorage() {
@@ -7848,6 +8557,10 @@ var ACTIONS = {
   "admin-brand-logo-del": adminBrandLogoDel,
   "admin-invite-create": adminInviteCreate,
   "admin-invite-revoke": function (el) { adminInviteRevoke(Number(el.dataset.id)); },
+  "admin-bot-create": adminBotCreate,
+  "admin-bot-channels": adminBotChannels,
+  "admin-bot-token-new": adminBotTokenNew,
+  "admin-bot-token-revoke": adminBotTokenRevoke,
   "admin-storage-clean": function (el) { adminStorageClean(el.dataset.mode); },
   sessions: openSessionsModal,
   "session-revoke": function (el) {
@@ -8014,6 +8727,14 @@ var ACTIONS = {
       : Promise.resolve(true);
     ask.then(function (ok) { if (ok) wsSend("delMessage", id); });
   },
+  "outbox-retry": function (el, card) {
+    var qid = (card && card.dataset.qid) || el.dataset.qid;
+    retryOutboxItem(qid);
+  },
+  "outbox-cancel": function (el, card) {
+    var qid = (card && card.dataset.qid) || el.dataset.qid;
+    cancelOutboxItem(qid);
+  },
 };
 
 document.addEventListener("click", function (e) {
@@ -8063,10 +8784,13 @@ document.addEventListener("DOMContentLoaded", function () {
     var done = function () { form.submit(); };
     if (S.index) S.index.close();
     if (S.drafts) S.drafts.close();
+    if (S.outbox) S.outbox.close();
+    clearCachedAppShell();
     stopPush().catch(function () {})
       .then(function () { return Keystore.forget(S.me); })
       .then(function () { return SearchStore.wipe(S.me); })
       .then(function () { return window.DraftStore ? DraftStore.wipe(S.me) : null; })
+      .then(function () { return window.OutboxStore ? OutboxStore.wipe(S.me) : null; })
       .then(done, done);
   });
   if (!E2E.supported || !window.isSecureContext) {
@@ -8086,7 +8810,10 @@ document.addEventListener("DOMContentLoaded", function () {
     S.channels.forEach(function (ch) { if (ch.loaded) rerenderChannel(ch); });
   });
   var readyP = metaFlag("needs-e2e-setup") ? setupOIDCKeys() : Promise.resolve();
-  readyP.then(unlockIdentity).then(connectWS);
+  readyP.then(unlockIdentity).then(function () {
+    startOutbox(null);
+    connectWS();
+  });
   // Phones suspend background tabs and drop sockets without a close event:
   // reconnect as soon as the app is back or the network returns.
   window.addEventListener("online", function () { if (S.ident) connectWS(); });

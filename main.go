@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"hyttechat.com/hytte/internal/backup"
 	"hyttechat.com/hytte/internal/banner"
 	"hyttechat.com/hytte/internal/server"
 	"hyttechat.com/hytte/internal/update"
@@ -22,18 +23,21 @@ import (
 var version = ""
 
 const (
-	defaultPort      = 8000
-	defaultBind      = "0.0.0.0"
-	defaultDataDir   = ".hytte"
-	defaultMaxUpload = 50 * 1024 * 1024
-	defaultLEHTTP    = 80
-	defaultLETLS     = 443
+	defaultPort           = 8000
+	defaultBind           = "0.0.0.0"
+	defaultDataDir        = ".hytte"
+	defaultMaxUpload      = 50 * 1024 * 1024
+	defaultLEHTTP         = 80
+	defaultLETLS          = 443
+	defaultBackupInterval = 24 * time.Hour
+	defaultBackupKeep     = 7
 )
 
 func main() {
 	var cfg server.Config
-	var leDomains, newUser, resetMFA, makeAdmin, makeOwner, envFile string
-	var showVersion, doUpdate, allowInsecureEnv bool
+	var leDomains, newUser, newBot, botChannels, resetMFA, makeAdmin, makeOwner, envFile string
+	var backupOut, restoreArchive string
+	var showVersion, doUpdate, allowInsecureEnv, forceRestore bool
 
 	flag.IntVar(&cfg.Port, "p", defaultPort, "")
 	flag.IntVar(&cfg.Port, "port", defaultPort, "")
@@ -58,6 +62,8 @@ func main() {
 	flag.BoolVar(&cfg.OpenRegistration, "open-registration", false, "")
 	flag.StringVar(&newUser, "u", "", "")
 	flag.StringVar(&newUser, "create-user", "", "")
+	flag.StringVar(&newBot, "create-bot", "", "")
+	flag.StringVar(&botChannels, "bot-channels", "", "")
 	flag.StringVar(&resetMFA, "reset-mfa", "", "")
 	flag.StringVar(&makeAdmin, "make-admin", "", "")
 	flag.StringVar(&makeOwner, "make-owner", "", "")
@@ -93,6 +99,14 @@ func main() {
 	flag.StringVar(&cfg.OIDC.AdminValue, "oidc-admin-value", "", "")
 	flag.BoolVar(&cfg.OIDC.TrustIdPMFA, "oidc-trust-idp-mfa", false, "")
 	flag.BoolVar(&cfg.AllowLocalLogin, "allow-local-login", false, "")
+
+	flag.StringVar(&backupOut, "backup", "", "")
+	flag.StringVar(&restoreArchive, "restore", "", "")
+	flag.BoolVar(&forceRestore, "force", false, "")
+	flag.StringVar(&cfg.BackupDir, "backup-dir", "", "")
+	flag.DurationVar(&cfg.BackupInterval, "backup-interval", defaultBackupInterval, "")
+	flag.IntVar(&cfg.BackupKeep, "backup-keep", defaultBackupKeep, "")
+	flag.StringVar(&cfg.MetricsBind, "metrics-bind", "", "")
 
 	flag.StringVar(&envFile, "env-file", "", "")
 	flag.BoolVar(&allowInsecureEnv, "allow-insecure-env", false, "")
@@ -191,8 +205,48 @@ func main() {
 		}
 	}
 
-	if n := countSet(newUser, resetMFA, makeAdmin, makeOwner); n > 1 {
-		log.Fatal("--create-user, --reset-mfa, --make-admin and --make-owner cannot be used together")
+	if forceRestore && restoreArchive == "" {
+		log.Fatal("--force can only be used with --restore")
+	}
+	if botChannels != "" && newBot == "" {
+		log.Fatal("--bot-channels can only be used with --create-bot")
+	}
+	if n := countSet(newUser, newBot, resetMFA, makeAdmin, makeOwner, backupOut, restoreArchive); n > 1 {
+		log.Fatal("--create-user, --create-bot, --reset-mfa, --make-admin, --make-owner, --backup and --restore cannot be used together")
+	}
+	if newBot != "" {
+		if err := server.CreateBot(cfg, newBot, splitList(botChannels)); err != nil {
+			log.Fatalf("Failed to create bot: %v", err)
+		}
+		return
+	}
+	if backupOut != "" {
+		m, err := backup.Create(context.Background(), backup.CreateOptions{
+			DataDir:      cfg.DataDir,
+			DBPath:       cfg.DBPath,
+			OutputPath:   backupOut,
+			HytteVersion: buildVersion(),
+		})
+		if err != nil {
+			log.Fatalf("Backup failed: %v", err)
+		}
+		fmt.Printf("Saved hot backup to %s (hytte %s, schema v%d, %d files).\n",
+			backupOut, m.HytteVersion, m.SchemaVersion, len(m.Files))
+		return
+	}
+	if restoreArchive != "" {
+		m, err := backup.Restore(context.Background(), backup.RestoreOptions{
+			ArchivePath: restoreArchive,
+			DataDir:     cfg.DataDir,
+			DBPath:      cfg.DBPath,
+			Force:       forceRestore,
+		})
+		if err != nil {
+			log.Fatalf("Restore failed: %v", err)
+		}
+		fmt.Printf("Restored backup from %s into %s (hytte %s, schema v%d, %d files).\n",
+			restoreArchive, cfg.DataDir, m.HytteVersion, m.SchemaVersion, len(m.Files))
+		return
 	}
 	if makeOwner != "" {
 		if err := server.MakeOwner(cfg, makeOwner); err != nil {
@@ -264,6 +318,8 @@ Account options:
       --require-mfa        Every account must set up two-factor authentication
                            (default: admin panel; the flag locks it)
   -u, --create-user NAME   Create a user, print a one-time setup link and exit
+      --create-bot NAME    Create a bot account, print its bearer token and exit
+      --bot-channels LIST  Initial channel(s) for --create-bot       (comma separated)
       --make-admin NAME    Make a user an admin and exit (the first account is one)
       --make-owner NAME    Make a user an instance owner and exit (the first account is one)
       --reset-mfa NAME     Remove a user's MFA (TOTP, passkeys, backup codes) and exit
@@ -299,6 +355,16 @@ SSO / OIDC options (Keycloak, Authentik, Authelia, Pocket ID; editable in Admin 
       --oidc-admin-value   Claim value that grants admin role
       --oidc-trust-idp-mfa Satisfy --require-mfa via IdP MFA         (default: false)
       --allow-local-login  Allow password sign-in alongside SSO      (default: true)
+
+Operations, backups & observability:
+      --backup FILE        Create a crash-consistent hot backup (.tar.gz) and exit
+      --restore FILE       Verify and restore a backup archive into --data-dir and exit
+      --force              Allow --restore to overwrite a non-empty --data-dir
+      --backup-dir DIR     Automatic scheduled hot backups directory (env: HYTTE_BACKUP_DIR)
+      --backup-interval    Scheduled backup interval                 (default: 24h)
+      --backup-keep        Scheduled backup archives to retain       (default: 7)
+      --metrics-bind ADDR  Internal Prometheus /metrics bind address (e.g. 127.0.0.1:9090;
+                           env: HYTTE_METRICS_BIND; /healthz is always served)
 
 Misc options:
       --env-file           Env file to load                          (default: ~/.config/hytte/env,

@@ -20,15 +20,15 @@ const (
 // Hub maintains the set of active clients and routes events to them. All
 // client and presence state is changed only inside Run.
 type Hub struct {
-	clients        map[*Client]bool
-	broadcast      chan outbound
-	register       chan *Client
-	unregister     chan *Client
+	clients           map[*Client]bool
+	broadcast         chan outbound
+	register          chan *Client
+	unregister        chan *Client
 	direct            chan directMsg
 	disconnectUser    chan int64
 	disconnectSession chan string
 	setActive         chan activeChange
-	mu             sync.RWMutex
+	mu                sync.RWMutex
 	// presence is each connected user's last announced status.
 	presence map[int64]userPresence
 	chat     *chat.Chat
@@ -70,18 +70,18 @@ type activeChange struct {
 // NewHub will create a new hub
 func NewHub(ch *chat.Chat, giphyKey string) *Hub {
 	return &Hub{
-		broadcast:      make(chan outbound),
-		direct:         make(chan directMsg),
-		giphyKey:       giphyKey,
+		broadcast:         make(chan outbound),
+		direct:            make(chan directMsg),
+		giphyKey:          giphyKey,
 		register:          make(chan *Client),
 		unregister:        make(chan *Client),
 		disconnectUser:    make(chan int64),
 		disconnectSession: make(chan string),
 		setActive:         make(chan activeChange),
-		clients:        make(map[*Client]bool),
-		presence:       make(map[int64]userPresence),
-		chat:           ch,
-		limiter:        newWSLimiter(),
+		clients:           make(map[*Client]bool),
+		presence:          make(map[int64]userPresence),
+		chat:              ch,
+		limiter:           newWSLimiter(),
 	}
 }
 
@@ -112,6 +112,18 @@ func (h *Hub) Presence() map[string]string {
 		out[p.name] = p.status
 	}
 	return out
+}
+
+// Stats returns the current count of open WebSocket connections and distinct
+// connected users (Phase 4.2 /metrics).
+func (h *Hub) Stats() (connections int, activeUsers int) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	seen := make(map[int64]struct{}, len(h.clients))
+	for c := range h.clients {
+		seen[c.UserID] = struct{}{}
+	}
+	return len(h.clients), len(seen)
 }
 
 // UserActive reports whether userID has a tab open that is in use (D8.3:
@@ -325,6 +337,7 @@ type userState struct {
 	Status          string           `json:"status"`
 	Keys            []db.IdentityKey `json:"keys"`
 	Admin           bool             `json:"admin,omitempty"`
+	Bot             bool             `json:"bot,omitempty"`
 	Deleted         bool             `json:"deleted,omitempty"`
 }
 
@@ -347,6 +360,7 @@ func toUserState(u db.UserInfo, status string) userState {
 		Status:          status,
 		Keys:            u.Keys,
 		Admin:           u.Admin,
+		Bot:             u.Bot,
 		Deleted:         u.Deleted,
 	}
 }

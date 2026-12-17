@@ -110,6 +110,16 @@ func Print(w io.Writer, version string, cfg server.Config) {
 		[2]string{"E2E", "always on (open via https:// or localhost)"},
 		[2]string{"Giphy", onOff(cfg.GiphyKey != "")},
 	)
+	if strings.TrimSpace(cfg.MetricsBind) != "" {
+		rows = append(rows, [2]string{"Metrics", fmt.Sprintf("http://%s/metrics", cfg.MetricsBind)})
+	}
+	if strings.TrimSpace(cfg.BackupDir) != "" && cfg.BackupInterval > 0 {
+		keep := "keep all"
+		if cfg.BackupKeep > 0 {
+			keep = fmt.Sprintf("keep %d", cfg.BackupKeep)
+		}
+		rows = append(rows, [2]string{"Backups", fmt.Sprintf("%s (every %s, %s)", cfg.BackupDir, cfg.BackupInterval, keep)})
+	}
 	for _, r := range rows {
 		label := fmt.Sprintf("%-13s", r[0])
 		if color {

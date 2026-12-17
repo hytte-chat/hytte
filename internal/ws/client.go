@@ -917,14 +917,15 @@ func (c *Client) dispatchReadPump(packet Packet) {
 	}
 }
 
-// audience is who receives a channel's events: everyone for a public
-// channel, otherwise its members.
+// audience is who receives a channel's events: its authorized members
+// (for public channels loaded from DB, all human users plus invited bots).
 func audience(ch chat.Channel) map[int64]bool {
-	if ch.Public() {
+	ids := ch.MemberIDs()
+	if ch.Public() && len(ids) == 0 {
 		return nil
 	}
-	to := make(map[int64]bool, len(ch.MemberIDs()))
-	for _, id := range ch.MemberIDs() {
+	to := make(map[int64]bool, len(ids))
+	for _, id := range ids {
 		to[id] = true
 	}
 	return to

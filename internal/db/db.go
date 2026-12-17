@@ -412,6 +412,19 @@ var migrations = []string{
 		created_at INTEGER NOT NULL,
 		revoked_at INTEGER NOT NULL DEFAULT 0
 	 );`,
+	// 24: bot accounts and scoped bearer tokens (Phase 5.2).
+	`ALTER TABLE users ADD COLUMN is_bot INTEGER NOT NULL DEFAULT 0;
+	 CREATE TABLE bot_tokens (
+		id           INTEGER PRIMARY KEY AUTOINCREMENT,
+		user_id      INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		name         TEXT    NOT NULL DEFAULT '',
+		token_hash   TEXT    NOT NULL UNIQUE,
+		created_by   INTEGER REFERENCES users(id) ON DELETE SET NULL,
+		created_at   INTEGER NOT NULL,
+		last_used_at INTEGER NOT NULL DEFAULT 0,
+		revoked_at   INTEGER NOT NULL DEFAULT 0
+	 );
+	 CREATE INDEX bot_tokens_user ON bot_tokens(user_id);`,
 }
 
 // LegacySuffix is appended to a pre-E2E-v2 database (and its uploads

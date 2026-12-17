@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/tls"
 	"embed"
 	"encoding/json"
@@ -21,6 +22,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"hyttechat.com/hytte/internal/backup"
 	"hyttechat.com/hytte/internal/certs"
 	"hyttechat.com/hytte/internal/chat"
 	"hyttechat.com/hytte/internal/db"
@@ -122,6 +124,12 @@ type Config struct {
 	OIDC            oidc.Config
 	OIDCEnabledSet  bool
 	AllowLocalLogin bool
+
+	// Phase 4: operations, automatic backups & observability.
+	MetricsBind    string
+	BackupDir      string
+	BackupInterval time.Duration
+	BackupKeep     int
 }
 
 func (c *Config) dbPath() string {
@@ -235,6 +243,8 @@ func Run(cfg Config) error {
 		return fmt.Errorf("push keys: %w", err)
 	}
 	notify := newNotifier(database, &push.Sender{Keys: vapid, Subject: vapidSubject(cfg.Domain)}, hub.UserActive)
+	metrics := newMetricsCollector(cfg.Version, database, cfg.dbPath(), hub)
+	notify.onSent = metrics.recordPush
 	hub.OnPost = notify.posted
 	go hub.Run()
 
@@ -249,15 +259,15 @@ func Run(cfg Config) error {
 
 	indexTmpl := mustTemplate("index", "static/templates/index.html")
 	auth := &authHandlers{
-		staticVersion:  static.version,
-		db:             database,
-		tmpl:           mustTemplate("login", "static/templates/login.html"),
-		settings:       settings,
-		secureCookies:  cfg.TLS || cfg.Tunnel || (cfg.Domain != "" && cfg.Domain != "localhost"),
-		domain:         cfg.Domain,
-		quickTunnel:    cfg.Tunnel && cfg.TunnelToken == "" && cfg.Domain == "",
-		mfa:            newMFAStore(),
-		limiter:        newAuthLimiter(cfg.Tunnel || cfg.TrustProxy),
+		staticVersion:     static.version,
+		db:                database,
+		tmpl:              mustTemplate("login", "static/templates/login.html"),
+		settings:          settings,
+		secureCookies:     cfg.TLS || cfg.Tunnel || (cfg.Domain != "" && cfg.Domain != "localhost"),
+		domain:            cfg.Domain,
+		quickTunnel:       cfg.Tunnel && cfg.TunnelToken == "" && cfg.Domain == "",
+		mfa:               newMFAStore(),
+		limiter:           newAuthLimiter(cfg.Tunnel || cfg.TrustProxy),
 		disconnectUser:    hub.DisconnectUser,
 		disconnectSession: hub.DisconnectSession,
 		userChanged:       hub.UserChanged,
@@ -275,6 +285,7 @@ func Run(cfg Config) error {
 	}
 
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", healthzHandler(database))
 
 	mediaKey, err := database.Secret("media-proxy")
 	if err != nil {
@@ -312,6 +323,7 @@ func Run(cfg Config) error {
 		return publicURL(r, "/auth/verify-email#"+token)
 	})
 	emojiRoutes(mux, auth, database, emojiDir, hub.BroadcastCustomEmoji)
+	botRoutes(mux, auth, database, hub.UserChanged)
 	notifyRoutes(mux, &notifyHandlers{auth: auth, db: database, chat: ch, vapid: vapid, changed: hub.SendUser})
 	if err := pwaRoutes(mux, static.version, brand); err != nil {
 		return err
@@ -354,6 +366,18 @@ func Run(cfg Config) error {
 			sweep()
 		}
 	}()
+
+	// Background automatic scheduled hot backups (Phase 4.1).
+	if strings.TrimSpace(cfg.BackupDir) != "" && cfg.BackupInterval > 0 {
+		go backup.StartScheduler(context.Background(), backup.ScheduleOptions{
+			DataDir:      cfg.DataDir,
+			DB:           database,
+			BackupDir:    cfg.BackupDir,
+			Interval:     cfg.BackupInterval,
+			Keep:         cfg.BackupKeep,
+			HytteVersion: cfg.Version,
+		})
+	}
 
 	// Auth (JSON; the browser derives keys from the password, see e2e.js)
 	mux.HandleFunc("GET /auth/login", auth.loginPage)
@@ -404,7 +428,17 @@ func Run(cfg Config) error {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		ws.ServeWS(hub, w, r, s.ID, s.Username, time.Unix(s.ExpiresAt, 0), db.TokenHash(tok))
+		if s.IsBot {
+			if kid, err := database.CurrentKeyID(s.ID); err != nil || kid <= 0 {
+				http.Error(w, "bot E2E identity keys not initialized (run hytte-bot init)", http.StatusForbidden)
+				return
+			}
+		}
+		var exp time.Time
+		if s.ExpiresAt > 0 {
+			exp = time.Unix(s.ExpiresAt, 0)
+		}
+		ws.ServeWS(hub, w, r, s.ID, s.Username, exp, db.TokenHash(tok))
 	}), false))
 
 	// Chat download: one channel, access-checked, as stored (ciphertext).
@@ -438,7 +472,7 @@ func Run(cfg Config) error {
 	)
 	mux.HandleFunc("POST /chat/upload", auth.requireAuth(auth.requireMFASetUp(func(w http.ResponseWriter, r *http.Request) {
 		s, _ := sessionFrom(r)
-		if r.Header.Get("X-CSRF-Token") == "" || !checkCSRF(r, s) {
+		if !s.IsBot && (r.Header.Get("X-CSRF-Token") == "" || !checkCSRF(r, s)) {
 			http.Error(w, "invalid CSRF token", http.StatusForbidden)
 			return
 		}
@@ -583,11 +617,28 @@ func Run(cfg Config) error {
 	hsts := cfg.TLS || cfg.Tunnel || (cfg.Domain != "" && cfg.Domain != "localhost")
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           securityHeaders(hsts, mux),
+		Handler:           metrics.wrapHTTP(securityHeaders(hsts, mux)),
 		ReadHeaderTimeout: 10 * time.Second,
 		// Browsers reject a self-signed certificate until the user trusts
 		// it, and each rejected handshake would otherwise be logged.
 		ErrorLog: log.New(dropLines{log.Writer(), "remote error: tls: unknown certificate"}, "", log.LstdFlags),
+	}
+
+	if strings.TrimSpace(cfg.MetricsBind) != "" {
+		metricsLn, err := net.Listen("tcp", cfg.MetricsBind)
+		if err != nil {
+			return fmt.Errorf("metrics listener (%s): %w", cfg.MetricsBind, err)
+		}
+		metricsSrv := &http.Server{
+			Handler:           metrics.mux(),
+			ReadHeaderTimeout: 5 * time.Second,
+		}
+		log.Printf("Prometheus metrics listening on http://%s/metrics", metricsLn.Addr().String())
+		go func() {
+			if err := metricsSrv.Serve(metricsLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Printf("Metrics server stopped: %v", err)
+			}
+		}()
 	}
 
 	scheme := "http"

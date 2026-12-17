@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"hyttechat.com/hytte/internal/db"
 	"hyttechat.com/hytte/internal/mail"
@@ -278,6 +279,20 @@ func applyEnv(cfg *server.Config, leDomains *string, setFlags map[string]bool, e
 		return false, nil
 	}
 
+	setDuration := func(dst *time.Duration, flags []string, key string) error {
+		if isSet(flags...) {
+			return nil
+		}
+		if v, ok := env.get(key); ok {
+			d, err := time.ParseDuration(strings.TrimSpace(v))
+			if err != nil {
+				return fmt.Errorf("invalid %s: %w", key, err)
+			}
+			*dst = d
+		}
+		return nil
+	}
+
 	if err := setInt(&cfg.Port, []string{"p", "port"}, "HYTTE_PORT"); err != nil {
 		return err
 	}
@@ -390,6 +405,23 @@ func applyEnv(cfg *server.Config, leDomains *string, setFlags map[string]bool, e
 	cfg.OIDC.ClientID = strings.TrimSpace(cfg.OIDC.ClientID)
 	if !cfg.OIDCEnabledSet && cfg.OIDC.Issuer != "" && cfg.OIDC.ClientID != "" {
 		cfg.OIDC.Enabled = true
+	}
+
+	setStr(&cfg.BackupDir, []string{"backup-dir"}, "HYTTE_BACKUP_DIR")
+	if err := setDuration(&cfg.BackupInterval, []string{"backup-interval"}, "HYTTE_BACKUP_INTERVAL"); err != nil {
+		return err
+	}
+	if err := setInt(&cfg.BackupKeep, []string{"backup-keep"}, "HYTTE_BACKUP_KEEP"); err != nil {
+		return err
+	}
+	setStr(&cfg.MetricsBind, []string{"metrics-bind"}, "HYTTE_METRICS_BIND")
+	cfg.BackupDir = strings.TrimSpace(cfg.BackupDir)
+	cfg.MetricsBind = strings.TrimSpace(cfg.MetricsBind)
+	if cfg.BackupInterval < 0 {
+		return fmt.Errorf("invalid backup interval %s (must be >= 0)", cfg.BackupInterval)
+	}
+	if cfg.BackupKeep < 0 {
+		return fmt.Errorf("invalid backup keep count %d (must be >= 0)", cfg.BackupKeep)
 	}
 
 	return nil

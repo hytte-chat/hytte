@@ -27,6 +27,7 @@ type notifier struct {
 	db     *db.DB
 	active func(userID int64) bool
 	send   func(ctx context.Context, sub push.Subscription, v any) error
+	onSent func(status string) // optional metrics hook: "ok", "gone", "error"
 	hold   time.Duration
 	slots  chan struct{} // concurrent requests to push services
 
@@ -150,11 +151,21 @@ func (n *notifier) sendAll(subs []db.PushTarget, payload any) {
 		<-n.slots
 		switch {
 		case errors.Is(err, push.ErrGone), errors.Is(err, push.ErrBadSubscription):
+			if n.onSent != nil {
+				n.onSent("gone")
+			}
 			if err := n.db.DropPushSubscription(t.ID); err != nil {
 				log.Printf("push: dropping subscription: %v", err)
 			}
 		case err != nil:
+			if n.onSent != nil {
+				n.onSent("error")
+			}
 			log.Printf("push: %v", err)
+		default:
+			if n.onSent != nil {
+				n.onSent("ok")
+			}
 		}
 	}
 }

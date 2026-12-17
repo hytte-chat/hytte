@@ -1,0 +1,280 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"net"
+	"net/http"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"hyttechat.com/hytte/internal/db"
+	"hyttechat.com/hytte/pkg/client"
+	"hyttechat.com/hytte/pkg/e2e"
+)
+
+// recorder collects client events for assertions.
+type recorder struct {
+	mu   sync.Mutex
+	msgs []*client.Message
+	reac []*client.Message
+	poll map[int]*client.PollState
+}
+
+func (r *recorder) handlers() client.Handlers {
+	return client.Handlers{
+		Message:  func(m *client.Message) { r.mu.Lock(); r.msgs = append(r.msgs, m); r.mu.Unlock() },
+		Reaction: func(m *client.Message) { r.mu.Lock(); r.reac = append(r.reac, m); r.mu.Unlock() },
+		PollUpdate: func(_ int64, id int, st *client.PollState) {
+			r.mu.Lock()
+			if r.poll == nil {
+				r.poll = map[int]*client.PollState{}
+			}
+			r.poll[id] = st
+			r.mu.Unlock()
+		},
+	}
+}
+
+func (r *recorder) find(f func(*client.Message) bool, reactions bool) *client.Message {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	list := r.msgs
+	if reactions {
+		list = r.reac
+	}
+	for _, m := range list {
+		if f(m) {
+			return m
+		}
+	}
+	return nil
+}
+
+func eventually(t *testing.T, what string, f func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		if f() {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+// TestGoClientEndToEnd runs a real server and talks to it with pkg/client:
+// a human (password login) and two bots exchange end-to-end encrypted
+// messages, files, reactions and poll votes, and the channel-key machinery
+// (first key, key requests, sharing) works without a browser.
+func TestGoClientEndToEnd(t *testing.T) {
+	if testing.Short() {
+		t.Skip("starts a full server")
+	}
+	dir := t.TempDir()
+	fastKDF := e2e.KDF{Alg: "argon2id", M: 19456, T: 2, P: 1}
+
+	// Seed: alice (first account: admin), #deploys with two bots.
+	database, err := db.Open(filepath.Join(dir, "hytte.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliceID, _ := e2e.GenerateIdentity()
+	reg, err := e2e.AccountFor("alice", "pw-alice-123", aliceID, &fastKDF)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alice, err := database.CreateUser("alice", db.Account{Salt: reg.Salt, KDF: db.KDF(reg.KDF), Auth: reg.Auth, Bundle: reg.Bundle, PubDH: reg.PubDH, PubSign: reg.PubSign})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deploys, err := database.CreateChannel(db.NewChannel{Name: "deploys", Kind: db.KindChannel}, alice.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, ciTok, _, err := database.CreateBot("ci", "CI", "test", alice.ID, []int64{deploys.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, lateTok, _, err := database.CreateBot("late", "", "test", alice.ID, []int64{deploys.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	database.Close()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	ln.Close()
+	go Run(Config{Port: port, Bind: "127.0.0.1", DataDir: dir, Version: "test"})
+	base := fmt.Sprintf("http://127.0.0.1:%d", port)
+	eventually(t, "server start", func() bool {
+		resp, err := http.Get(base + "/healthz")
+		if err == nil {
+			resp.Body.Close()
+		}
+		return err == nil
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	newBot := func(tok string) *client.Client {
+		id, _ := e2e.GenerateIdentity()
+		c, err := client.New(client.Config{Server: base, BotToken: tok, Identity: id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.RegisterBotKeys(ctx, id, false); err != nil {
+			t.Fatalf("register bot keys: %v", err)
+		}
+		return c
+	}
+
+	// The ci bot has keys before alice creates #deploys' first key, so it
+	// receives a wrapped key directly.
+	ci := newBot(ciTok)
+
+	ac, err := client.New(client.Config{Server: base})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ac.Login(ctx, "alice", "pw-alice-123", nil); err != nil {
+		t.Fatalf("login: %v", err)
+	}
+	if s := ac.Session(); s == nil || s.Token == "" || s.KeyID != ac.Identity().KeyID {
+		t.Fatalf("session = %+v", s)
+	}
+	var aliceEv, ciEv recorder
+	ac.Handle(aliceEv.handlers())
+	ci.Handle(ciEv.handlers())
+	go ac.Run(ctx)
+	go ci.Run(ctx)
+	if err := ac.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := ci.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Bots only see the conversations they were added to.
+	if chs := ci.Channels(); len(chs) != 1 || chs[0].Name != "deploys" {
+		t.Fatalf("bot channels = %+v", chs)
+	}
+	if _, ok := ac.ChannelByName("general"); !ok {
+		t.Fatal("alice can't see #general")
+	}
+
+	// Alice posts first: her client creates #deploys' key (epoch 1).
+	if _, err := ac.Send(ctx, deploys.ID, "hello bots"); err != nil {
+		t.Fatalf("alice send: %v", err)
+	}
+	eventually(t, "ci reads alice's message", func() bool {
+		return ciEv.find(func(m *client.Message) bool { return m.Text == "hello bots" && m.Verified && m.Author == "alice" }, false) != nil
+	})
+
+	// The ci bot replies; alice decrypts and verifies it.
+	sent, err := ci.Send(ctx, deploys.ID, "Deployed v2.4.1 to prod ✅")
+	if err != nil {
+		t.Fatalf("bot send: %v", err)
+	}
+	if sent.ID == 0 || sent.Text != "Deployed v2.4.1 to prod ✅" {
+		t.Fatalf("send echo = %+v", sent)
+	}
+	var got *client.Message
+	eventually(t, "alice reads the bot's message", func() bool {
+		got = aliceEv.find(func(m *client.Message) bool { return m.ID == sent.ID }, false)
+		return got != nil
+	})
+	if !got.Verified || got.Author != "ci" || got.Err != nil {
+		t.Fatalf("alice got %+v", got)
+	}
+
+	// A bot that registers keys later asks for the key; alice's client
+	// shares it automatically, and the late bot can read history.
+	late := newBot(lateTok)
+	go late.Run(ctx)
+	if err := late.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "late bot gets the key via key request", func() bool {
+		msgs, _, err := late.History(ctx, deploys.ID, 0, 0, 50)
+		if err != nil || len(msgs) < 2 {
+			return false
+		}
+		for _, m := range msgs {
+			if m.Err != nil || !m.Verified {
+				return false
+			}
+		}
+		return true
+	})
+	if _, err := late.Send(ctx, deploys.ID, "late but here"); err != nil {
+		t.Fatalf("late send: %v", err)
+	}
+
+	// Encrypted file round trip.
+	blob := bytes.Repeat([]byte("cabin blueprint "), 1000)
+	fm, err := ci.SendFile(ctx, deploys.ID, "report.txt", blob, "Nightly report")
+	if err != nil {
+		t.Fatalf("send file: %v", err)
+	}
+	var fileMsg *client.Message
+	eventually(t, "alice receives the file", func() bool {
+		fileMsg = aliceEv.find(func(m *client.Message) bool { return m.ID == fm.ID }, false)
+		return fileMsg != nil
+	})
+	if len(fileMsg.Attachments) != 1 || fileMsg.Attachments[0].Name != "report.txt" {
+		t.Fatalf("attachments = %+v", fileMsg.Attachments)
+	}
+	data, err := ac.Download(ctx, fileMsg.Attachments[0])
+	if err != nil || !bytes.Equal(data, blob) {
+		t.Fatalf("download: %v (len %d)", err, len(data))
+	}
+
+	// Reactions are encrypted and tagged; the bot sees alice's emoji.
+	if err := ac.React(ctx, got, "🔥"); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "bot sees the reaction", func() bool {
+		return ciEv.find(func(m *client.Message) bool {
+			return m.ID == sent.ID && len(m.Reactions) == 1 && m.Reactions[0].Emoji == "🔥"
+		}, true) != nil
+	})
+
+	// Polls: the bot asks, alice votes, the bot tallies by decrypted option.
+	pm, err := ci.SendPoll(ctx, deploys.ID, "Ship it?", []string{"Yes", "No"}, false, false, time.Time{})
+	if err != nil {
+		t.Fatalf("send poll: %v", err)
+	}
+	var alicePoll *client.Message
+	eventually(t, "alice receives the poll", func() bool {
+		alicePoll = aliceEv.find(func(m *client.Message) bool { return m.ID == pm.ID && m.Poll != nil }, false)
+		return alicePoll != nil
+	})
+	if err := ac.Vote(ctx, alicePoll, alicePoll.Poll.Options[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "bot tallies the vote", func() bool {
+		ciEv.mu.Lock()
+		st := ciEv.poll[pm.ID]
+		ciEv.mu.Unlock()
+		return ci.PollTally(pm, st)["o1"] == 1
+	})
+
+	// Edits keep the envelope UUID and bump its sequence.
+	if err := ci.Edit(ctx, sent, "Deployed v2.4.2 to prod ✅"); err != nil {
+		t.Fatal(err)
+	}
+
+	// A revoked/garbage token is refused at connect without retry loops.
+	bad, _ := client.New(client.Config{Server: base, BotToken: client.BotTokenPrefix + "00", Identity: aliceID})
+	if err := bad.Run(ctx); err == nil {
+		t.Fatal("bad token connected")
+	}
+}

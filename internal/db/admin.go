@@ -27,26 +27,26 @@ const auditKeep = 365 * 24 * time.Hour
 
 // ── Roles & account state ───────────────────────────────────────────────────
 
-// IsAdmin reports whether userID is an admin.
+// IsAdmin reports whether userID is an admin (bots are never admins).
 func (d *DB) IsAdmin(userID int64) (bool, error) {
 	var a bool
-	err := d.sql.QueryRow(`SELECT is_admin FROM users WHERE id = ? AND deleted = 0`, userID).Scan(&a)
+	err := d.sql.QueryRow(`SELECT is_admin != 0 AND is_bot = 0 FROM users WHERE id = ? AND deleted = 0`, userID).Scan(&a)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, ErrNotFound
 	}
 	return a, err
 }
 
-// CountAdmins counts active (not disabled) admins.
+// CountAdmins counts active (not disabled) human admins.
 func (d *DB) CountAdmins() (int, error) {
 	var n int
-	err := d.sql.QueryRow(`SELECT COUNT(*) FROM users WHERE is_admin = 1 AND disabled = 0 AND deleted = 0`).Scan(&n)
+	err := d.sql.QueryRow(`SELECT COUNT(*) FROM users WHERE is_admin = 1 AND is_bot = 0 AND disabled = 0 AND deleted = 0`).Scan(&n)
 	return n, err
 }
 
-// AdminIDs lists the active admins.
+// AdminIDs lists the active human admins.
 func (d *DB) AdminIDs() ([]int64, error) {
-	rows, err := d.sql.Query(`SELECT id FROM users WHERE is_admin = 1 AND disabled = 0 AND deleted = 0`)
+	rows, err := d.sql.Query(`SELECT id FROM users WHERE is_admin = 1 AND is_bot = 0 AND disabled = 0 AND deleted = 0`)
 	if err != nil {
 		return nil, err
 	}
@@ -62,14 +62,19 @@ func (d *DB) AdminIDs() ([]int64, error) {
 	return out, rows.Err()
 }
 
-// SetAdmin promotes or demotes userID; the last active admin stays.
+// SetAdmin promotes or demotes userID; the last active admin stays. Bots
+// cannot hold admin privileges (Phase 5.2).
 func (d *DB) SetAdmin(userID int64, on bool) error {
-	if !on {
+	if on {
+		if isBot, err := d.IsBot(userID); err == nil && isBot {
+			return ErrBotAccount
+		}
+	} else {
 		if err := d.keepAnAdmin(userID); err != nil {
 			return err
 		}
 	}
-	res, err := d.sql.Exec(`UPDATE users SET is_admin = ? WHERE id = ? AND deleted = 0`, on, userID)
+	res, err := d.sql.Exec(`UPDATE users SET is_admin = ? WHERE id = ? AND deleted = 0 AND is_bot = 0`, on, userID)
 	if err != nil {
 		return err
 	}
@@ -82,7 +87,7 @@ func (d *DB) SetAdmin(userID int64, on bool) error {
 // IsOwner reports whether userID holds the instance owner role (HYT-14).
 func (d *DB) IsOwner(userID int64) (bool, error) {
 	var owner bool
-	err := d.sql.QueryRow(`SELECT is_owner FROM users WHERE id = ? AND deleted = 0`, userID).Scan(&owner)
+	err := d.sql.QueryRow(`SELECT is_owner != 0 AND is_bot = 0 FROM users WHERE id = ? AND deleted = 0`, userID).Scan(&owner)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, ErrNotFound
 	}
@@ -91,7 +96,10 @@ func (d *DB) IsOwner(userID int64) (bool, error) {
 
 // SetOwner grants userID the owner (and admin) role (--make-owner, HYT-14).
 func (d *DB) SetOwner(userID int64) error {
-	res, err := d.sql.Exec(`UPDATE users SET is_owner = 1, is_admin = 1 WHERE id = ? AND deleted = 0`, userID)
+	if isBot, err := d.IsBot(userID); err == nil && isBot {
+		return ErrBotAccount
+	}
+	res, err := d.sql.Exec(`UPDATE users SET is_owner = 1, is_admin = 1 WHERE id = ? AND deleted = 0 AND is_bot = 0`, userID)
 	if err != nil {
 		return err
 	}
@@ -146,9 +154,16 @@ func (d *DB) SetDisabled(userID int64, on bool) error {
 		for _, q := range []string{
 			`DELETE FROM sessions WHERE user_id = ?`,
 			`DELETE FROM setup_tokens WHERE user_id = ?`,
-			`UPDATE channels SET rotate_pending = 1 WHERE kind = 'channel' AND key_epoch > 0`,
+			`UPDATE channels SET rotate_pending = 1 WHERE key_epoch > 0 AND (
+				(kind = 'channel' AND (SELECT is_bot FROM users WHERE id = ?) = 0)
+				OR id IN (SELECT channel_id FROM channel_members WHERE user_id = ?)
+			)`,
 		} {
-			if _, err := tx.Exec(q, userID); err != nil {
+			var args []any = []any{userID}
+			if strings.Contains(q, "rotate_pending") {
+				args = []any{userID, userID}
+			}
+			if _, err := tx.Exec(q, args...); err != nil {
 				return err
 			}
 		}
@@ -181,7 +196,8 @@ func (d *DB) DeleteUser(userID int64) (DeletedUser, error) {
 	}
 	defer tx.Rollback()
 	var out DeletedUser
-	if err := tx.QueryRow(`SELECT username, avatar FROM users WHERE id = ? AND deleted = 0`, userID).Scan(&out.Name, &out.Avatar); err != nil {
+	var wasBot bool
+	if err := tx.QueryRow(`SELECT username, avatar, is_bot != 0 FROM users WHERE id = ? AND deleted = 0`, userID).Scan(&out.Name, &out.Avatar, &wasBot); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return DeletedUser{}, ErrNotFound
 		}
@@ -237,6 +253,7 @@ func (d *DB) DeleteUser(userID int64) (DeletedUser, error) {
 		`DELETE FROM email_verifications WHERE user_id = ?`,
 		`DELETE FROM oidc_identities WHERE user_id = ?`,
 		`DELETE FROM bookmarks WHERE user_id = ?`,
+		`DELETE FROM bot_tokens WHERE user_id = ?`,
 		`DELETE FROM channel_keys WHERE recipient_key_id IN (SELECT id FROM identity_keys WHERE user_id = ?)`,
 		`DELETE FROM key_requests WHERE key_id IN (SELECT id FROM identity_keys WHERE user_id = ?)`,
 	} {
@@ -251,8 +268,10 @@ func (d *DB) DeleteUser(userID int64) (DeletedUser, error) {
 		WHERE id = ?`, DeletedPrefix+strconv.FormatInt(userID, 10), userID); err != nil {
 		return DeletedUser{}, err
 	}
-	if _, err := tx.Exec(`UPDATE channels SET rotate_pending = 1 WHERE kind = 'channel' AND key_epoch > 0`); err != nil {
-		return DeletedUser{}, err
+	if !wasBot {
+		if _, err := tx.Exec(`UPDATE channels SET rotate_pending = 1 WHERE kind = 'channel' AND key_epoch > 0`); err != nil {
+			return DeletedUser{}, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return DeletedUser{}, err
@@ -273,8 +292,9 @@ type AdminUser struct {
 	EmailVerified bool   `json:"emailVerified,omitempty"`
 	Admin         bool   `json:"admin"`
 	Owner         bool   `json:"owner,omitempty"`
+	Bot           bool   `json:"bot,omitempty"`
 	Disabled      bool   `json:"disabled"`
-	Pending       bool   `json:"pending"` // hasn't set a password yet
+	Pending       bool   `json:"pending"` // hasn't set a password yet (or bot has no E2E keys yet)
 	MFA           bool   `json:"mfa"`
 	CreatedAt     int64  `json:"createdAt"`
 }
@@ -282,9 +302,12 @@ type AdminUser struct {
 // AdminUsers lists every account that isn't deleted.
 func (d *DB) AdminUsers() ([]AdminUser, error) {
 	rows, err := d.sql.Query(`
-		SELECT u.id, u.username, u.full_name, u.nickname, u.email, u.email_verified != 0, u.is_admin, u.is_owner, u.disabled, u.auth_hash = '', u.created_at,
-			EXISTS (SELECT 1 FROM totp t WHERE t.user_id = u.id) OR EXISTS (SELECT 1 FROM webauthn_credentials w WHERE w.user_id = u.id)
-		FROM users u WHERE u.deleted = 0 ORDER BY u.username COLLATE NOCASE`)
+		SELECT u.id, u.username, u.full_name, u.nickname, u.email, u.email_verified != 0,
+		       u.is_admin != 0, u.is_owner != 0, u.is_bot != 0, u.disabled != 0,
+		       CASE WHEN u.is_bot != 0 THEN u.identity_key_id IS NULL ELSE u.auth_hash = '' END,
+		       u.created_at,
+		       EXISTS (SELECT 1 FROM totp t WHERE t.user_id = u.id) OR EXISTS (SELECT 1 FROM webauthn_credentials w WHERE w.user_id = u.id)
+		FROM users u WHERE u.deleted = 0 ORDER BY u.is_bot != 0, u.username COLLATE NOCASE`)
 	if err != nil {
 		return nil, err
 	}
@@ -292,7 +315,7 @@ func (d *DB) AdminUsers() ([]AdminUser, error) {
 	out := []AdminUser{}
 	for rows.Next() {
 		var u AdminUser
-		if err := rows.Scan(&u.ID, &u.Name, &u.FullName, &u.Nickname, &u.Email, &u.EmailVerified, &u.Admin, &u.Owner, &u.Disabled, &u.Pending, &u.CreatedAt, &u.MFA); err != nil {
+		if err := rows.Scan(&u.ID, &u.Name, &u.FullName, &u.Nickname, &u.Email, &u.EmailVerified, &u.Admin, &u.Owner, &u.Bot, &u.Disabled, &u.Pending, &u.CreatedAt, &u.MFA); err != nil {
 			return nil, err
 		}
 		out = append(out, u)
@@ -302,13 +325,14 @@ func (d *DB) AdminUsers() ([]AdminUser, error) {
 
 // UserFlags is a user's role and state.
 type UserFlags struct {
-	Admin, Disabled, Deleted bool
+	Admin, Bot, Disabled, Deleted bool
 }
 
 // Flags returns userID's role and state.
 func (d *DB) Flags(userID int64) (UserFlags, error) {
 	var f UserFlags
-	err := d.sql.QueryRow(`SELECT is_admin, disabled, deleted FROM users WHERE id = ?`, userID).Scan(&f.Admin, &f.Disabled, &f.Deleted)
+	err := d.sql.QueryRow(`SELECT is_admin != 0 AND is_bot = 0, is_bot != 0, disabled != 0, deleted != 0 FROM users WHERE id = ?`, userID).
+		Scan(&f.Admin, &f.Bot, &f.Disabled, &f.Deleted)
 	if errors.Is(err, sql.ErrNoRows) {
 		return f, ErrNotFound
 	}

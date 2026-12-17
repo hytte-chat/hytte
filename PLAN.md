@@ -14,9 +14,9 @@ This document outlines the next major evolution of **hytte** beyond v1.0.6. Ever
 | **Phase 1** | `v1.1` | Permalinks & jump marks, pins, bookmarks, Activity inbox, Quick Switcher, encrypted drafts | ✅ Completed |
 | **Phase 2** | `v1.2` | Encrypted polls (+ custom expiry picker), custom statuses (+ custom emoji & custom expiry picker), DND / quiet hours, custom server emoji | ✅ Completed |
 | **Phase 3** | `v1.3` | Active sessions & revocation, OIDC/SSO (verified live with Keycloak), per-channel retention, branding, reusable invite links, admin storage dashboard | ✅ Completed |
-| **Phase 4** | `v1.4` | Hot SQLite backups & restore, `/healthz` & optional `/metrics`, offline PWA cache & send queue | ▶ **Next up** |
-| **Phase 5** | `v1.5` | Shared Go E2E SDK (`pkg/e2e`, `pkg/client`), bot accounts, `hytte-bot` & `hytte-tui` (separate repos) | ⏳ Planned |
-| **Phase 6** | `v2.0` | Audio & Video Huddles (WebRTC P2P + optional single-binary TURN / SFU) | ⏳ Planned |
+| **Phase 4** | `v1.4` | Hot SQLite backups & restore, `/healthz` & optional `/metrics`, offline PWA cache & send queue | ✅ Completed |
+| **Phase 5** | `v1.5` | Shared Go E2E SDK (`pkg/e2e`, `pkg/client`), bot accounts, `hytte-bot` & `hytte-tui` (separate repos) | ✅ Completed |
+| **Phase 6** | `v2.0` | Audio & Video Huddles (WebRTC P2P + optional single-binary TURN / SFU) | ▶ **Next up** |
 
 ---
 
@@ -29,7 +29,7 @@ New features live in focused, self-contained vanilla JS modules loaded via `<scr
 - `switcher.js` ✅ — unified `Cmd/Ctrl+K` quick switcher
 - `polls.js` ✅ — encrypted poll composer, renderer & live tallies
 - `sessions.js` ✅ — User-Agent parser & retention formatting helpers
-- `outbox.js` ⏳ — offline IndexedDB cache & send queue (Phase 4)
+- `outbox.js` ✅ — offline IndexedDB cache & send queue (Phase 4)
 - `huddle.js` ⏳ — WebRTC audio/video/screen-share manager & UI (Phase 6)
 
 ### 2. Separate Client Repositories with Shared `pkg/e2e` & `pkg/client`
@@ -227,7 +227,7 @@ Standard OpenID Connect **Authorization Code Flow + PKCE (`S256`)** with OIDC Di
 
 ---
 
-## Phase 4 — Operations, Self-Hosting & Offline Resilience (`v1.4`) ▶ Next Up
+## Phase 4 — Operations, Self-Hosting & Offline Resilience (`v1.4`) ✅ Completed
 
 ### 4.1 Built-in Hot Backups & Restore
 - **CLI & Runtime (`internal/backup`, `main.go`):**
@@ -251,7 +251,18 @@ Standard OpenID Connect **Authorization Code Flow + PKCE (`S256`)** with OIDC Di
 
 ---
 
-## Phase 5 — Go E2E SDK, Bot Client (`hytte-bot`) & TUI Client (`hytte-tui`) (`v1.5`)
+## Phase 5 — Go E2E SDK, Bot Client (`hytte-bot`) & TUI Client (`hytte-tui`) (`v1.5`) ✅ Completed
+
+### Phase 5 decisions (settled 2026-12-17)
+- ✅ Module paths: `hyttechat.com/hytte-bot` and `hyttechat.com/hytte-tui` (vanity, like core).
+- ✅ Core dependency during development: committed `replace hyttechat.com/hytte => ../hytte` in each go.mod; swapped for a tagged version at release.
+- ✅ TUI key persistence: unwrapped key bundle in the OS keyring (`go-keyring`); without a keyring (headless/SSH), ask for the password on every start. Nothing secret on disk.
+- ✅ Bridge adapters in the first release: generic JSON + Go templates, GitHub, GitLab, Forgejo/Gitea, Alertmanager, Grafana (with signature/token verification where supported).
+- ✅ Done so far: `pkg/e2e` + golden cross-language vectors; 5.2 bot accounts (migration 24, bearer tokens, Admin → Bots UI, `--create-bot`, channel isolation, tests).
+- ✅ `pkg/client`: password+TOTP login / resumable session, bot token auth + `/bot/keys`, WS with reconnect, automatic key creation/rotation/unwrap/sharing (TOFU pins, changed keys excluded), send/reply/edit/react/delete/history/polls/files/DMs. Full-server E2E test (`internal/server/client_e2e_test.go`, race-clean).
+- ✅ `hytte-bot` (../hytte-bot): `init` / `send` (files, stdin, threads, @dm, `--wait`) / `bridge` (github, gitlab, forgejo+gitea, alertmanager, grafana, generic+templates; HMAC/token auth, retry de-dup, md-escaping) / `whoami` / `channels` / `export-key` (HYTTE_BOT_KEY for CI). Tests + real-binary smoke test; README, example config, Dockerfile (named build context `hytte`), GoReleaser, CI/release/docker workflows (core checked out alongside).
+- ✅ `hytte-tui` (../hytte-tui): Bubble Tea + Lip Gloss + Glamour Nord-themed terminal client; Argon2id password+TOTP sign-in with OS keyring session persistence & expired-session fallback (no secrets on disk); TOFU `FileTrust` safety-number modal (`Ctrl+V`) & changed-key banners; 3-pane layout (sidebar, Markdown/poll/reaction/jump-mark stream, collapsible thread pane, multi-line composer with `:emoji:` & `@mention` completion); vim navigation, `Ctrl+K` fuzzy quick switcher, `Ctrl+F` local AES-GCM encrypted search (`e2e.SelfKey`), encrypted file upload/download, OSC 52 copy-link & jump marks, bell + `beeep` desktop notifications. Race-clean tests, static `CGO_ENABLED=0` build, README/CHANGELOG/LICENSE/GoReleaser/CI+release workflows.
+- 🐛 Fixed: `e2e.Attachment` JSON keys now match the browser (`{u,k,n,m,s}`), pinned by `TestPayloadWireShape`.
 
 ### 5.1 Shared Go E2E & Client SDK (`pkg/e2e`, `pkg/client`)
 - **`pkg/e2e`:**
@@ -295,7 +306,7 @@ A fast, keyboard-driven terminal chat client built with Bubble Tea + Lip Gloss +
 
 ---
 
-## Phase 6 — Audio & Video Huddles (WebRTC) (`v2.0`)
+## Phase 6 — Audio & Video Huddles (WebRTC) (`v2.0`) ▶ Next Up
 
 "Pull up a chair by the fire" — real-time voice, camera video, and screen sharing inside any channel, private channel, DM, or group DM.
 

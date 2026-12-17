@@ -38,11 +38,11 @@ const (
 )
 
 var (
-	ErrBadConfig    = errors.New("invalid OIDC configuration")
-	ErrBadToken     = errors.New("invalid OIDC ID token")
-	ErrDiscovery    = errors.New("OIDC discovery failed")
-	ErrTokenExch    = errors.New("OIDC code exchange failed")
-	ErrKeyNotFound  = errors.New("signing key not found in JWKS")
+	ErrBadConfig   = errors.New("invalid OIDC configuration")
+	ErrBadToken    = errors.New("invalid OIDC ID token")
+	ErrDiscovery   = errors.New("OIDC discovery failed")
+	ErrTokenExch   = errors.New("OIDC code exchange failed")
+	ErrKeyNotFound = errors.New("signing key not found in JWKS")
 )
 
 // Config holds OIDC provider settings. ClientSecret is optional (public PKCE

@@ -16,7 +16,7 @@ var (
 type InviteLink struct {
 	ID        int64  `json:"id"`
 	Label     string `json:"label"`
-	MaxUses   int    `json:"maxUses"`   // 0 = unlimited
+	MaxUses   int    `json:"maxUses"` // 0 = unlimited
 	UseCount  int    `json:"useCount"`
 	ExpiresAt int64  `json:"expiresAt"` // unix seconds, 0 = never
 	CreatedBy string `json:"createdBy,omitempty"`

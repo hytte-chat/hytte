@@ -48,26 +48,35 @@ type Channel struct {
 	Rotate bool `json:"rotate,omitempty"`
 	// Members (usernames) for private channels, DMs and groups.
 	Members []string `json:"members,omitempty"`
+	// Bots (usernames) explicitly added to a public channel (Phase 5.2).
+	Bots []string `json:"bots,omitempty"`
 	// Per-user state, filled by ChannelsFor.
-	Unread       int `json:"unread,omitempty"`
-	ThreadUnread int `json:"threadUnread,omitempty"`
-	UnreadThread int `json:"unreadThread,omitempty"`
+	Unread           int   `json:"unread,omitempty"`
+	ThreadUnread     int   `json:"threadUnread,omitempty"`
+	UnreadThread     int   `json:"unreadThread,omitempty"`
 	LastID           int   `json:"lastId,omitempty"`
 	PinCount         int   `json:"pinCount,omitempty"`
 	RetentionSeconds int64 `json:"retentionSeconds,omitempty"`
 	CreatedBy        int64 `json:"-"`
 
-	memberIDs []int64
+	memberIDs     []int64
+	membersLoaded bool
 }
 
-// Public reports whether every user can read the channel.
+// Public reports whether every human user can read the channel.
 func (c Channel) Public() bool { return c.Kind == KindChannel }
 
-// MemberIDs lists the member user IDs (nil for public channels).
+// MemberIDs lists the member user IDs (for public channels loaded from DB:
+// all active human users plus explicitly invited bots).
 func (c Channel) MemberIDs() []int64 { return c.memberIDs }
 
 // HasMember reports whether userID may read and post in the channel.
+// Bots only have membership in channels (public or private) they were
+// explicitly added to via channel_members (Phase 5.2).
 func (c Channel) HasMember(userID int64) bool {
+	if c.Public() && c.membersLoaded {
+		return slices.Contains(c.memberIDs, userID)
+	}
 	return c.Public() || slices.Contains(c.memberIDs, userID)
 }
 
@@ -98,8 +107,44 @@ func (d *DB) GetChannel(id int64) (Channel, error) {
 }
 
 func (d *DB) loadMembers(c *Channel) error {
+	c.Members, c.Bots, c.memberIDs, c.membersLoaded = nil, nil, nil, true
 	if c.Public() {
-		return nil
+		hrows, err := d.sql.Query(`SELECT id FROM users WHERE is_bot = 0 AND deleted = 0 AND disabled = 0 ORDER BY id`)
+		if err != nil {
+			return err
+		}
+		for hrows.Next() {
+			var id int64
+			if err := hrows.Scan(&id); err != nil {
+				hrows.Close()
+				return err
+			}
+			c.memberIDs = append(c.memberIDs, id)
+		}
+		hrows.Close()
+		if err := hrows.Err(); err != nil {
+			return err
+		}
+
+		brows, err := d.sql.Query(`
+			SELECT u.id, u.username
+			FROM channel_members m JOIN users u ON u.id = m.user_id
+			WHERE m.channel_id = ? AND u.is_bot = 1 AND u.deleted = 0 AND u.disabled = 0
+			ORDER BY u.username`, c.ID)
+		if err != nil {
+			return err
+		}
+		defer brows.Close()
+		for brows.Next() {
+			var id int64
+			var name string
+			if err := brows.Scan(&id, &name); err != nil {
+				return err
+			}
+			c.memberIDs = append(c.memberIDs, id)
+			c.Bots = append(c.Bots, name)
+		}
+		return brows.Err()
 	}
 	rows, err := d.sql.Query(`
 		SELECT u.id, u.username FROM channel_members m JOIN users u ON u.id = m.user_id
@@ -108,7 +153,6 @@ func (d *DB) loadMembers(c *Channel) error {
 		return err
 	}
 	defer rows.Close()
-	c.Members, c.memberIDs = nil, nil
 	for rows.Next() {
 		var id int64
 		var name string
@@ -121,14 +165,16 @@ func (d *DB) loadMembers(c *Channel) error {
 	return rows.Err()
 }
 
-// ChannelsFor lists the channels userID can see (public ones and those they
-// are a member of) with unread counts: root messages by others after their
-// last read position.
+// ChannelsFor lists the channels userID can see (public ones for human users,
+// and explicit channel_members conversations for everyone including bots)
+// with unread counts: root messages by others after their last read position.
 func (d *DB) ChannelsFor(userID int64) ([]Channel, error) {
 	rows, err := d.sql.Query(channelSelect+`
-		WHERE archived = 0 AND (kind = 'channel'
-		   OR id IN (SELECT channel_id FROM channel_members WHERE user_id = ?))
-		ORDER BY kind != 'channel', name, id`, userID)
+		WHERE archived = 0 AND (
+		   (kind = 'channel' AND EXISTS (SELECT 1 FROM users u WHERE u.id = ? AND u.is_bot = 0))
+		   OR id IN (SELECT channel_id FROM channel_members WHERE user_id = ?)
+		)
+		ORDER BY kind != 'channel', name, id`, userID, userID)
 	if err != nil {
 		return nil, err
 	}
