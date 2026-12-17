@@ -394,6 +394,12 @@ function reactionTag(key, msgId, emoji) {
   });
 }
 
+function pollTag(key, msgId, optionId) {
+  return subtle.sign("HMAC", key.react, te.encode("hytte/poll/v1|" + msgId + "|" + optionId)).then(function (mac) {
+    return b64(new Uint8Array(mac).subarray(0, 16));
+  });
+}
+
 function encryptReaction(key, msgId, emoji) {
   return seal(key.aes, te.encode(emoji), "hytte/react/v1|" + msgId).then(b64);
 }
@@ -486,6 +492,7 @@ var api = {
   parseEnvelope: parseEnvelope,
   decryptMessage: decryptMessage,
   reactionTag: reactionTag,
+  pollTag: pollTag,
   encryptReaction: encryptReaction,
   decryptReaction: decryptReaction,
   encryptFile: encryptFile,

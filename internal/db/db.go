@@ -332,6 +332,99 @@ var migrations = []string{
 		expires_at INTEGER NOT NULL
 	 );
 	 CREATE INDEX email_verifications_user ON email_verifications(user_id);`,
+	// 16: per-channel pinned messages and per-user personal bookmarks (Phase 1.2).
+	`CREATE TABLE channel_pins (
+		channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+		message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+		pinned_by  INTEGER REFERENCES users(id) ON DELETE SET NULL,
+		pinned_at  INTEGER NOT NULL,
+		PRIMARY KEY (channel_id, message_id)
+	 );
+	 CREATE INDEX channel_pins_channel ON channel_pins(channel_id, pinned_at DESC);
+
+	 CREATE TABLE bookmarks (
+		user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+		created_at INTEGER NOT NULL,
+		PRIMARY KEY (user_id, message_id)
+	 );
+	 CREATE INDEX bookmarks_user ON bookmarks(user_id, created_at DESC);`,
+	// 17: encrypted polls (Phase 2.1). Poll questions and options live inside
+	// the E2: message envelope; votes use HMAC(channel_key, "hytte/poll/v1|msgId|optId")
+	// tags so the server counts votes and enforces single/multi-choice without
+	// learning the question or option labels.
+	`CREATE TABLE polls (
+		message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+		channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+		multi      INTEGER NOT NULL DEFAULT 0,
+		anonymous  INTEGER NOT NULL DEFAULT 0,
+		closes_at  INTEGER NOT NULL DEFAULT 0,
+		closed_at  INTEGER NOT NULL DEFAULT 0
+	 );
+	 CREATE TABLE poll_votes (
+		message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+		tag        TEXT    NOT NULL,
+		user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		voted_at   INTEGER NOT NULL,
+		PRIMARY KEY (message_id, tag, user_id)
+	 );
+	 CREATE INDEX poll_votes_msg ON poll_votes(message_id);`,
+	// 18: custom user statuses with optional auto-expiry (Phase 2.2).
+	`ALTER TABLE users ADD COLUMN status_emoji      TEXT    NOT NULL DEFAULT '';
+	 ALTER TABLE users ADD COLUMN status_text       TEXT    NOT NULL DEFAULT '';
+	 ALTER TABLE users ADD COLUMN status_expires_at INTEGER NOT NULL DEFAULT 0;`,
+	// 19: custom server emoji (Phase 2.3).
+	`CREATE TABLE custom_emoji (
+		name         TEXT    PRIMARY KEY COLLATE NOCASE,
+		content_type TEXT    NOT NULL,
+		file_name    TEXT    NOT NULL,
+		created_by   INTEGER REFERENCES users(id) ON DELETE SET NULL,
+		created_at   INTEGER NOT NULL
+	 );`,
+	// 20: active session metadata for device management (Phase 3.1).
+	`ALTER TABLE sessions ADD COLUMN id           TEXT    NOT NULL DEFAULT '';
+	 ALTER TABLE sessions ADD COLUMN user_agent   TEXT    NOT NULL DEFAULT '';
+	 ALTER TABLE sessions ADD COLUMN created_at   INTEGER NOT NULL DEFAULT 0;
+	 ALTER TABLE sessions ADD COLUMN last_seen_at INTEGER NOT NULL DEFAULT 0;
+	 UPDATE sessions SET id = substr(token_hash, 1, 16) WHERE id = '';
+	 CREATE INDEX sessions_id ON sessions(user_id, id);`,
+	// 21: OpenID Connect (OIDC / SSO) linked identities (Phase 3.2).
+	`CREATE TABLE oidc_identities (
+		issuer    TEXT    NOT NULL,
+		subject   TEXT    NOT NULL,
+		user_id   INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		email     TEXT    NOT NULL DEFAULT '',
+		linked_at INTEGER NOT NULL,
+		PRIMARY KEY (issuer, subject)
+	 );
+	 CREATE INDEX oidc_identities_user ON oidc_identities(user_id);`,
+	// 22: per-channel disappearing messages / retention policy (Phase 3.3).
+	`ALTER TABLE channels ADD COLUMN retention_seconds INTEGER NOT NULL DEFAULT 0;`,
+	// 23: reusable multi-use invite links (Phase 3.4).
+	`CREATE TABLE invite_links (
+		id         INTEGER PRIMARY KEY AUTOINCREMENT,
+		token_hash TEXT    NOT NULL UNIQUE,
+		label      TEXT    NOT NULL DEFAULT '',
+		max_uses   INTEGER NOT NULL DEFAULT 0,
+		use_count  INTEGER NOT NULL DEFAULT 0,
+		expires_at INTEGER NOT NULL DEFAULT 0,
+		created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+		created_at INTEGER NOT NULL,
+		revoked_at INTEGER NOT NULL DEFAULT 0
+	 );`,
+	// 24: bot accounts and scoped bearer tokens (Phase 5.2).
+	`ALTER TABLE users ADD COLUMN is_bot INTEGER NOT NULL DEFAULT 0;
+	 CREATE TABLE bot_tokens (
+		id           INTEGER PRIMARY KEY AUTOINCREMENT,
+		user_id      INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		name         TEXT    NOT NULL DEFAULT '',
+		token_hash   TEXT    NOT NULL UNIQUE,
+		created_by   INTEGER REFERENCES users(id) ON DELETE SET NULL,
+		created_at   INTEGER NOT NULL,
+		last_used_at INTEGER NOT NULL DEFAULT 0,
+		revoked_at   INTEGER NOT NULL DEFAULT 0
+	 );
+	 CREATE INDEX bot_tokens_user ON bot_tokens(user_id);`,
 }
 
 // LegacySuffix is appended to a pre-E2E-v2 database (and its uploads

@@ -8,6 +8,19 @@ automatically.
 
 ## [Unreleased]
 
+## [1.0.7] - 2026-12-17
+
+### Added
+- **Shared Go E2E SDK (`pkg/e2e`, `pkg/client`):** Pure-Go implementation of hytte's cryptography (verified byte-for-byte against `e2e.js` via cross-language golden vectors) and a high-level client SDK with password+TOTP or bot-token auth, reconnecting WebSocket, automatic channel key management, TOFU key pinning, messages, threads, reactions, polls, and encrypted file uploads/downloads.
+- **End-to-end encrypted bot accounts:** Server-side bot accounts with scoped `hytte_bot_` bearer tokens, channel isolation, `BOT` badges, **Admin → Bots** management UI, and `--create-bot` / `--bot-channels` CLI flags — powering [`hytte-bot`](https://github.com/hytte-chat/hytte-bot) and [`hytte-tui`](https://github.com/hytte-chat/hytte-tui).
+- **Hot SQLite backups, restore & observability:** Online `VACUUM INTO` backups (`--backup`, `--restore`, scheduled `--backup-dir`/`--backup-interval`/`--backup-keep`, owner-only **Admin → Maintenance** UI), unauthenticated `GET /healthz`, and optional internal Prometheus `/metrics` (`--metrics-bind`).
+- **Offline-first PWA:** Device-local encrypted IndexedDB channel cache (last 50 messages per channel) and persistent outgoing message queue that auto-flushes and re-encrypts across key rotations on reconnect.
+- **Enterprise-lite administration:** Active session management & revocation, optional OIDC/SSO (Keycloak, Authentik, Pocket ID, Okta, etc.) while keeping E2E keys client-side, per-channel message retention, workspace branding, reusable invite links, and an admin storage dashboard.
+- **Team productivity & polish:** Message permalinks & jump marks, pinned messages, personal bookmarks, unified Activity inbox, `Cmd/Ctrl+K` quick switcher, encrypted drafts, encrypted polls with live tallies & custom expiry, custom statuses & server emoji, and Do Not Disturb / quiet hours.
+
+### Fixed
+- Message hover actions (including the Edit pen icon) now use `@media (any-hover: hover)` so hovering works reliably on touchscreen laptops.
+
 ## [1.0.6] - 2026-12-16
 
 ### Added

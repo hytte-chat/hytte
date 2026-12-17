@@ -35,14 +35,16 @@ func validWrapped(s string) bool {
 }
 
 // memberKeys maps the current identity key of every active member of a channel
-// (public: every active user who has set up their account) to the user ID.
+// (public: every active human user plus explicitly added bots) to the user ID.
 func (d *DB) memberKeys(ch Channel) (map[int64]int64, error) {
-	q := `SELECT identity_key_id, id FROM users WHERE identity_key_id IS NOT NULL AND disabled = 0 AND deleted = 0`
-	var args []any
+	q := `SELECT u.identity_key_id, u.id FROM users u
+	      WHERE u.identity_key_id IS NOT NULL AND u.disabled = 0 AND u.deleted = 0
+	        AND (u.is_bot = 0 OR EXISTS (SELECT 1 FROM channel_members m WHERE m.channel_id = ? AND m.user_id = u.id))`
+	args := []any{ch.ID}
 	if !ch.Public() {
 		q = `SELECT u.identity_key_id, u.id FROM users u JOIN channel_members m ON m.user_id = u.id
 		     WHERE m.channel_id = ? AND u.identity_key_id IS NOT NULL AND u.disabled = 0 AND u.deleted = 0`
-		args = append(args, ch.ID)
+		args = []any{ch.ID}
 	}
 	rows, err := d.sql.Query(q, args...)
 	if err != nil {
@@ -203,7 +205,7 @@ func (d *DB) KeysFor(userID, channelID int64) ([]WrappedKey, error) {
 		JOIN users u ON u.identity_key_id = k.recipient_key_id
 		JOIN channels c ON c.id = k.channel_id
 		WHERE u.id = ? AND c.archived = 0
-		  AND (c.kind = 'channel' OR c.id IN (SELECT channel_id FROM channel_members WHERE user_id = u.id))`
+		  AND ((c.kind = 'channel' AND u.is_bot = 0) OR c.id IN (SELECT channel_id FROM channel_members WHERE user_id = u.id))`
 	args := []any{userID}
 	if channelID != 0 {
 		q += ` AND k.channel_id = ?`
@@ -319,9 +321,10 @@ func (d *DB) KeyRequestsFor(userID int64) ([]KeyRequest, error) {
 		FROM key_requests r
 		JOIN channels c ON c.id = r.channel_id
 		JOIN identity_keys k ON k.id = r.key_id
-		WHERE c.archived = 0 AND k.user_id != ?
-		  AND (c.kind = 'channel' OR c.id IN (SELECT channel_id FROM channel_members WHERE user_id = ?))
-		ORDER BY r.channel_id, r.key_id`, userID, userID)
+		JOIN users me ON me.id = ?
+		WHERE c.archived = 0 AND k.user_id != me.id
+		  AND ((c.kind = 'channel' AND me.is_bot = 0) OR c.id IN (SELECT channel_id FROM channel_members WHERE user_id = me.id))
+		ORDER BY r.channel_id, r.key_id`, userID)
 	if err != nil {
 		return nil, err
 	}

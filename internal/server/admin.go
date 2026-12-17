@@ -9,10 +9,12 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"hyttechat.com/hytte/internal/chat"
 	"hyttechat.com/hytte/internal/db"
 	"hyttechat.com/hytte/internal/mail"
+	"hyttechat.com/hytte/internal/oidc"
 	"hyttechat.com/hytte/internal/ws"
 )
 
@@ -77,6 +79,14 @@ func onOff(b bool) string {
 func (a *authHandlers) mfaMissing(userID int64) bool {
 	if a.settings == nil || !a.settings.get().RequireMFA {
 		return false
+	}
+	if isBot, err := a.db.IsBot(userID); err == nil && isBot {
+		return false
+	}
+	if a.oidc != nil && a.oidc.configured() && a.oidc.get().TrustIdPMFA {
+		if has, err := a.db.UserHasOIDC(userID); err == nil && has {
+			return false
+		}
 	}
 	st, err := a.db.MFA(userID)
 	if err != nil {
@@ -149,9 +159,13 @@ type adminHandlers struct {
 	notify    *notifier
 	settings  *settingsStore
 	mail      *mailStore
+	oidc      *oidcStore
+	brand     *brandStore
 	avatarDir string
 	uploadDir string
+	dbPath    string
 	setupURL  func(r *http.Request, token string) string
+	inviteURL func(r *http.Request, token string) string
 }
 
 func adminRoutes(mux *http.ServeMux, h *adminHandlers) {
@@ -162,12 +176,29 @@ func adminRoutes(mux *http.ServeMux, h *adminHandlers) {
 	mux.HandleFunc("POST /admin/report", h.auth.requireAuth(h.admin(h.report), false))
 	mux.HandleFunc("POST /admin/smtp", h.auth.requireAuth(h.admin(h.smtpSave), false))
 	mux.HandleFunc("POST /admin/smtp/test", h.auth.requireAuth(h.admin(h.smtpTest), false))
+	mux.HandleFunc("POST /admin/oidc", h.auth.requireAuth(h.admin(h.oidcSave), false))
+	mux.HandleFunc("POST /admin/oidc/test", h.auth.requireAuth(h.admin(h.oidcTest), false))
+	mux.HandleFunc("POST /admin/branding", h.auth.requireAuth(h.admin(h.brandSave), false))
+	mux.HandleFunc("POST /admin/branding/logo", h.auth.requireAuth(h.admin(h.brandLogoUpload), false))
+	mux.HandleFunc("DELETE /admin/branding/logo", h.auth.requireAuth(h.admin(h.brandLogoDelete), false))
+	mux.HandleFunc("POST /admin/invites", h.auth.requireAuth(h.admin(h.inviteCreate), false))
+	mux.HandleFunc("POST /admin/invites/revoke", h.auth.requireAuth(h.admin(h.inviteRevoke), false))
+	mux.HandleFunc("GET /admin/storage", h.auth.requireAuth(h.admin(h.storageStats), false))
+	mux.HandleFunc("POST /admin/storage/cleanup", h.auth.requireAuth(h.admin(h.storageCleanup), false))
+	mux.HandleFunc("POST /admin/bots", h.auth.requireAuth(h.admin(h.botCreate), false))
+	mux.HandleFunc("POST /admin/bots/channels", h.auth.requireAuth(h.admin(h.botChannels), false))
+	mux.HandleFunc("POST /admin/bots/tokens", h.auth.requireAuth(h.admin(h.botTokenCreate), false))
+	mux.HandleFunc("POST /admin/bots/tokens/revoke", h.auth.requireAuth(h.admin(h.botTokenRevoke), false))
 }
 
-// admin lets only admins through; POSTs need the CSRF token.
+// admin lets only human admins through; POSTs need the CSRF token.
 func (h *adminHandlers) admin(next func(w http.ResponseWriter, r *http.Request, s db.Session)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		s, _ := sessionFrom(r)
+		if s.IsBot {
+			jsonError(w, http.StatusForbidden, "admins only")
+			return
+		}
 		if r.Method != http.MethodGet && !checkCSRF(r, s) {
 			jsonError(w, http.StatusForbidden, "invalid CSRF token")
 			return
@@ -191,7 +222,8 @@ func (h *adminHandlers) fail(w http.ResponseWriter, what string, err error) {
 	case errors.Is(err, db.ErrLastAdmin), errors.Is(err, db.ErrProtected), errors.Is(err, errLocked),
 		errors.Is(err, db.ErrInvalidChannelName), errors.Is(err, db.ErrChannelExists),
 		errors.Is(err, db.ErrInvalidUsername), errors.Is(err, db.ErrUserExists),
-		errors.Is(err, db.ErrBadEmail), errors.Is(err, errBadSMTP):
+		errors.Is(err, db.ErrBadEmail), errors.Is(err, errBadSMTP), errors.Is(err, oidc.ErrBadConfig),
+		errors.Is(err, db.ErrBotAccount), errors.Is(err, db.ErrNotBot):
 		jsonError(w, http.StatusBadRequest, err.Error())
 	default:
 		log.Printf("Admin: %s failed: %v", what, err)
@@ -236,6 +268,24 @@ func (h *adminHandlers) state(w http.ResponseWriter, r *http.Request, s db.Sessi
 	if h.mail != nil {
 		smtp = h.mail.view()
 	}
+	oidcv := oidcView{Scopes: oidc.DefaultScopes, ButtonLabel: oidc.DefaultButtonLabel}
+	if h.oidc != nil {
+		oidcv = h.oidc.view()
+	}
+	brandv := BrandView{Name: defaultBrandName, Welcome: defaultBrandWelcome}
+	if h.brand != nil {
+		brandv = h.brand.get()
+	}
+	invites, err := h.db.ListInviteLinks()
+	if err != nil {
+		h.fail(w, "Loading invite links", err)
+		return
+	}
+	bots, err := h.db.ListBots()
+	if err != nil {
+		h.fail(w, "Loading bots", err)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"users":    users,
 		"channels": channels,
@@ -245,6 +295,10 @@ func (h *adminHandlers) state(w http.ResponseWriter, r *http.Request, s db.Sessi
 		"audit":    audit,
 		"isOwner":  isOwner,
 		"smtp":     smtp,
+		"oidc":     oidcv,
+		"branding": brandv,
+		"invites":  invites,
+		"bots":     bots,
 	})
 }
 
@@ -686,4 +740,310 @@ func (h *adminHandlers) smtpTest(w http.ResponseWriter, r *http.Request, s db.Se
 	}
 	h.audit(s, "smtp test", "sent", "")
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *adminHandlers) oidcSave(w http.ResponseWriter, r *http.Request, s db.Session) {
+	if ok, _ := h.db.IsOwner(s.ID); !ok {
+		jsonError(w, http.StatusForbidden, "only an owner can change SSO settings")
+		return
+	}
+	if h.oidc == nil {
+		jsonError(w, http.StatusInternalServerError, "SSO settings unavailable")
+		return
+	}
+	var in oidcInput
+	if !readJSON(w, r, &in) {
+		return
+	}
+	if h.auth != nil && !h.auth.stepUp(w, r, s.ID, in.Auth) {
+		return
+	}
+	if in.DisableLocalLogin {
+		has, _ := h.db.UserHasOIDC(s.ID)
+		if !has {
+			jsonError(w, http.StatusBadRequest, "link your own owner account to SSO first before disabling local password login")
+			return
+		}
+	}
+	if err := h.oidc.set(in); err != nil {
+		h.fail(w, "Saving SSO settings", err)
+		return
+	}
+	cfg := h.oidc.get()
+	detail := "off"
+	if cfg.Enabled {
+		detail = fmt.Sprintf("on (%s)", cfg.Issuer)
+	}
+	h.audit(s, "oidc", "sso", detail)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *adminHandlers) oidcTest(w http.ResponseWriter, r *http.Request, s db.Session) {
+	if ok, _ := h.db.IsOwner(s.ID); !ok {
+		jsonError(w, http.StatusForbidden, "only an owner can test SSO discovery")
+		return
+	}
+	if h.oidc == nil {
+		jsonError(w, http.StatusInternalServerError, "SSO settings unavailable")
+		return
+	}
+	var in struct {
+		Issuer string `json:"issuer"`
+	}
+	if !readJSON(w, r, &in) {
+		return
+	}
+	issuer := strings.TrimSpace(in.Issuer)
+	if issuer == "" {
+		issuer = h.oidc.get().Issuer
+	}
+	doc, err := h.oidc.client.Discover(r.Context(), issuer, true)
+	if err != nil {
+		jsonError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	keys, err := h.oidc.client.FetchJWKSCount(r.Context(), doc.JWKSURI)
+	if err != nil {
+		jsonError(w, http.StatusBadGateway, "Discovery succeeded, but JWKS fetch failed: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"issuer":                doc.Issuer,
+		"authorizationEndpoint": doc.AuthorizationEndpoint,
+		"tokenEndpoint":         doc.TokenEndpoint,
+		"jwksKeys":              keys,
+	})
+}
+
+func (h *adminHandlers) brandSave(w http.ResponseWriter, r *http.Request, s db.Session) {
+	if ok, _ := h.db.IsOwner(s.ID); !ok {
+		jsonError(w, http.StatusForbidden, "only an owner can change workspace branding")
+		return
+	}
+	if h.brand == nil {
+		jsonError(w, http.StatusInternalServerError, "branding unavailable")
+		return
+	}
+	var in struct {
+		Name    string `json:"name"`
+		Welcome string `json:"welcome"`
+		Auth    string `json:"auth"`
+	}
+	if !readJSON(w, r, &in) {
+		return
+	}
+	if h.auth != nil && !h.auth.stepUp(w, r, s.ID, in.Auth) {
+		return
+	}
+	if err := h.brand.setText(in.Name, in.Welcome); err != nil {
+		jsonError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	h.audit(s, "branding", in.Name, "")
+	writeJSON(w, http.StatusOK, h.brand.get())
+}
+
+func (h *adminHandlers) brandLogoUpload(w http.ResponseWriter, r *http.Request, s db.Session) {
+	if ok, _ := h.db.IsOwner(s.ID); !ok {
+		jsonError(w, http.StatusForbidden, "only an owner can change workspace logo")
+		return
+	}
+	if h.brand == nil {
+		jsonError(w, http.StatusInternalServerError, "branding unavailable")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxBrandLogoBytes+(64<<10))
+	if err := r.ParseMultipartForm(maxBrandLogoBytes); err != nil {
+		jsonError(w, http.StatusRequestEntityTooLarge, "logo too large (max 1 MiB)")
+		return
+	}
+	file, _, err := r.FormFile("file")
+	if err != nil {
+		jsonError(w, http.StatusBadRequest, "no image supplied")
+		return
+	}
+	defer file.Close()
+	logoURL, err := h.brand.setLogo(file)
+	if err != nil {
+		jsonError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	h.audit(s, "branding", "logo", "uploaded")
+	writeJSON(w, http.StatusOK, map[string]string{"logoUrl": logoURL})
+}
+
+func (h *adminHandlers) brandLogoDelete(w http.ResponseWriter, r *http.Request, s db.Session) {
+	if ok, _ := h.db.IsOwner(s.ID); !ok {
+		jsonError(w, http.StatusForbidden, "only an owner can remove workspace logo")
+		return
+	}
+	if h.brand == nil {
+		jsonError(w, http.StatusInternalServerError, "branding unavailable")
+		return
+	}
+	if err := h.brand.clearLogo(); err != nil {
+		h.fail(w, "Removing logo", err)
+		return
+	}
+	h.audit(s, "branding", "logo", "removed")
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *adminHandlers) inviteCreate(w http.ResponseWriter, r *http.Request, s db.Session) {
+	var in struct {
+		Label    string `json:"label"`
+		MaxUses  int    `json:"maxUses"`
+		TTLHours int    `json:"ttlHours"`
+	}
+	if !readJSON(w, r, &in) {
+		return
+	}
+	var ttl time.Duration
+	if in.TTLHours > 0 {
+		if in.TTLHours > 24*365 {
+			in.TTLHours = 24 * 365
+		}
+		ttl = time.Duration(in.TTLHours) * time.Hour
+	}
+	inv, tok, err := h.db.CreateInviteLink(in.Label, in.MaxUses, ttl, s.ID)
+	if err != nil {
+		h.fail(w, "Creating invite link", err)
+		return
+	}
+	link := ""
+	if h.inviteURL != nil {
+		link = h.inviteURL(r, tok)
+	}
+	h.audit(s, "invite create", inv.Label, fmt.Sprintf("max=%d", inv.MaxUses))
+	writeJSON(w, http.StatusCreated, map[string]any{"invite": inv, "link": link})
+}
+
+func (h *adminHandlers) inviteRevoke(w http.ResponseWriter, r *http.Request, s db.Session) {
+	var in struct {
+		ID int64 `json:"id"`
+	}
+	if !readJSON(w, r, &in) || in.ID <= 0 {
+		jsonError(w, http.StatusBadRequest, "missing invite id")
+		return
+	}
+	if err := h.db.RevokeInviteLink(in.ID); err != nil {
+		h.fail(w, "Revoking invite link", err)
+		return
+	}
+	h.audit(s, "invite revoke", fmt.Sprintf("#%d", in.ID), "")
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func fileSizeOrZero(path string) int64 {
+	if path == "" {
+		return 0
+	}
+	fi, err := os.Stat(path)
+	if err != nil || fi.IsDir() {
+		return 0
+	}
+	return fi.Size()
+}
+
+func (h *adminHandlers) scanOrphanUploads() (names []string, totalBytes int64, err error) {
+	if h.uploadDir == "" {
+		return nil, 0, nil
+	}
+	tracked, err := h.db.AllUploadNames()
+	if err != nil {
+		return nil, 0, err
+	}
+	entries, err := os.ReadDir(h.uploadDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, 0, nil
+		}
+		return nil, 0, err
+	}
+	for _, e := range entries {
+		if e.IsDir() || !uploadNameRE.MatchString(e.Name()) {
+			continue
+		}
+		if tracked[e.Name()] {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		names = append(names, e.Name())
+		totalBytes += info.Size()
+	}
+	return names, totalBytes, nil
+}
+
+func (h *adminHandlers) storageStats(w http.ResponseWriter, r *http.Request, s db.Session) {
+	summary, err := h.db.StorageStats()
+	if err != nil {
+		h.fail(w, "Loading storage stats", err)
+		return
+	}
+	orphans, orphanBytes, err := h.scanOrphanUploads()
+	if err != nil {
+		h.fail(w, "Scanning uploads", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"dbBytes":     fileSizeOrZero(h.dbPath),
+		"walBytes":    fileSizeOrZero(h.dbPath + "-wal"),
+		"shmBytes":    fileSizeOrZero(h.dbPath + "-shm"),
+		"uploads":     summary,
+		"orphanCount": len(orphans),
+		"orphanBytes": orphanBytes,
+	})
+}
+
+func (h *adminHandlers) storageCleanup(w http.ResponseWriter, r *http.Request, s db.Session) {
+	var in struct {
+		Orphans       bool   `json:"orphans"`
+		OlderThanDays int    `json:"olderThanDays"`
+		Auth          string `json:"auth"`
+	}
+	if !readJSON(w, r, &in) {
+		return
+	}
+	if h.auth != nil && !h.auth.stepUp(w, r, s.ID, in.Auth) {
+		return
+	}
+	removedFiles := 0
+	var freedBytes int64
+	if in.Orphans {
+		orphans, _, err := h.scanOrphanUploads()
+		if err != nil {
+			h.fail(w, "Scanning orphans", err)
+			return
+		}
+		for _, name := range orphans {
+			p := filepath.Join(h.uploadDir, name)
+			freedBytes += fileSizeOrZero(p)
+			if err := os.Remove(p); err == nil {
+				removedFiles++
+			}
+		}
+	}
+	if in.OlderThanDays > 0 {
+		cutoff := time.Now().Add(-time.Duration(in.OlderThanDays) * 24 * time.Hour).Unix()
+		names, err := h.db.PruneOldUploads(cutoff)
+		if err != nil {
+			h.fail(w, "Pruning old uploads", err)
+			return
+		}
+		for _, name := range names {
+			if !uploadNameRE.MatchString(name) {
+				continue
+			}
+			p := filepath.Join(h.uploadDir, name)
+			freedBytes += fileSizeOrZero(p)
+			if err := os.Remove(p); err == nil {
+				removedFiles++
+			}
+		}
+	}
+	h.audit(s, "storage cleanup", fmt.Sprintf("%d files", removedFiles), fmt.Sprintf("orphans=%v olderThanDays=%d", in.Orphans, in.OlderThanDays))
+	writeJSON(w, http.StatusOK, map[string]any{"removedFiles": removedFiles, "freedBytes": freedBytes})
 }

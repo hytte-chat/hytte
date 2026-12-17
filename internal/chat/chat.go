@@ -281,6 +281,14 @@ func (c *Chat) history(userID int64, channelID int64, parent, before, limit int,
 	if parent == 0 && len(msgs) > 0 {
 		err = c.db.FillThreadUnread(userID, ch.Kind, msgs)
 	}
+	if err == nil {
+		err = c.db.FillPolls(userID, msgs)
+	}
+	if err == nil && root != nil {
+		if p, err2 := c.db.GetPoll(root.ID, userID); err2 == nil {
+			root.Poll = p
+		}
+	}
 	return
 }
 
@@ -524,4 +532,243 @@ func (c *Chat) RemoveMessage(id int) (m Message, root *Message, ch Channel, err 
 		}
 	}
 	return m, root, ch, nil
+}
+
+// GetMessage returns a single message and its channel if userID has access.
+// Non-existent and unauthorized messages both return ErrForbidden so callers
+// can't probe private channels or deleted IDs.
+func (c *Chat) GetMessage(userID int64, id int) (Message, Channel, error) {
+	m, ch, err := c.message(id, userID)
+	if err != nil {
+		return Message{}, Channel{}, err
+	}
+	if p, err2 := c.db.GetPoll(m.ID, userID); err2 == nil {
+		m.Poll = p
+	}
+	return m, ch, nil
+}
+
+// MessageContext returns a window of messages around id (up to half before and
+// half after), along with the target message, its channel, and (if id is a
+// reply) its thread root.
+func (c *Chat) MessageContext(userID int64, id, half int) (msgs []Message, moreBefore, moreAfter bool, target Message, root *Message, ch Channel, err error) {
+	target, ch, err = c.message(id, userID)
+	if err != nil {
+		return
+	}
+	if target.Parent > 0 {
+		r, err2 := c.Root(target.Parent)
+		if err2 != nil || r.Channel != ch.ID || r.Parent != 0 {
+			err = ErrForbidden
+			return
+		}
+		root = &r
+	}
+	msgs, moreBefore, moreAfter, err = c.db.MessageContext(ch.ID, target.Parent, target.ID, half)
+	if err != nil {
+		return
+	}
+	if target.Parent == 0 && len(msgs) > 0 {
+		err = c.db.FillThreadUnread(userID, ch.Kind, msgs)
+	}
+	if err == nil {
+		err = c.db.FillPolls(userID, msgs)
+	}
+	if err == nil && root != nil {
+		if p, err2 := c.db.GetPoll(root.ID, userID); err2 == nil {
+			root.Poll = p
+		}
+	}
+	return
+}
+
+// HistoryAfter returns up to limit messages strictly newer than after in a
+// channel (parent 0) or thread (parent > 0).
+func (c *Chat) HistoryAfter(userID int64, channelID int64, parent, after, limit int) (msgs []Message, more bool, err error) {
+	ch, err := c.Channel(channelID, userID)
+	if err != nil {
+		return nil, false, err
+	}
+	if parent > 0 {
+		r, err2 := c.Root(parent)
+		if err2 != nil || r.Channel != channelID || r.Parent != 0 {
+			return nil, false, ErrForbidden
+		}
+	}
+	msgs, more, err = c.db.HistoryAfter(channelID, parent, after, limit)
+	if err != nil {
+		return nil, false, err
+	}
+	if parent == 0 && len(msgs) > 0 {
+		err = c.db.FillThreadUnread(userID, ch.Kind, msgs)
+	}
+	if err == nil {
+		err = c.db.FillPolls(userID, msgs)
+	}
+	return msgs, more, err
+}
+
+// PinMessage pins message id in its channel. In public channels, respects the
+// server's pinning policy; in private channels and DMs, any member may pin.
+func (c *Chat) PinMessage(userID int64, id int) (db.Pin, int, Channel, error) {
+	m, ch, err := c.message(id, userID)
+	if err != nil {
+		return db.Pin{}, 0, Channel{}, err
+	}
+	if ch.Public() {
+		if err := c.adminsOnly(userID, func(s db.ServerSettings) bool { return s.Pinning == "admins" }); err != nil {
+			return db.Pin{}, 0, Channel{}, err
+		}
+	}
+	pin, count, err := c.db.PinMessage(ch.ID, m.ID, userID)
+	return pin, count, ch, err
+}
+
+// UnpinMessage removes a pin from message id.
+func (c *Chat) UnpinMessage(userID int64, id int) (int, Channel, error) {
+	m, ch, err := c.message(id, userID)
+	if err != nil {
+		return 0, Channel{}, err
+	}
+	if ch.Public() {
+		if err := c.adminsOnly(userID, func(s db.ServerSettings) bool { return s.Pinning == "admins" }); err != nil {
+			return 0, Channel{}, err
+		}
+	}
+	count, err := c.db.UnpinMessage(ch.ID, m.ID)
+	return count, ch, err
+}
+
+// PinCount returns the current number of pinned messages in channelID.
+func (c *Chat) PinCount(channelID int64) (int, error) { return c.db.PinCount(channelID) }
+
+// ListPins returns all pinned messages in channelID if userID has access.
+func (c *Chat) ListPins(userID, channelID int64) ([]db.Pin, error) {
+	if _, err := c.Channel(channelID, userID); err != nil {
+		return nil, err
+	}
+	return c.db.ListPins(channelID)
+}
+
+// AddBookmark saves message id personally for userID.
+func (c *Chat) AddBookmark(userID int64, id int) (db.Bookmark, error) {
+	if _, _, err := c.message(id, userID); err != nil {
+		return db.Bookmark{}, err
+	}
+	return c.db.AddBookmark(userID, id)
+}
+
+// RemoveBookmark removes userID's personal bookmark for message id.
+func (c *Chat) RemoveBookmark(userID int64, id int) error {
+	return c.db.RemoveBookmark(userID, id)
+}
+
+// ListBookmarks lists userID's saved messages across accessible channels.
+func (c *Chat) ListBookmarks(userID int64) ([]db.Bookmark, error) {
+	return c.db.ListBookmarks(userID)
+}
+
+// BookmarkedIDs lists the IDs of messages saved by userID.
+func (c *Chat) BookmarkedIDs(userID int64) ([]int, error) {
+	return c.db.BookmarkedIDs(userID)
+}
+
+// UnreadThreads lists followed thread roots with unread replies for userID.
+func (c *Chat) UnreadThreads(userID int64, limit int) ([]Message, error) {
+	return c.db.UnreadThreads(userID, limit)
+}
+
+// CreatePoll posts an encrypted poll message and records its server-side vote rules.
+func (c *Chat) CreatePoll(userID, channelID int64, parent int, content string, multi, anonymous bool, closesAt int64) (Message, *Message, Channel, error) {
+	m, root, ch, err := c.Post(userID, channelID, parent, content)
+	if err != nil {
+		return Message{}, nil, Channel{}, err
+	}
+	if err := c.db.CreatePoll(m.ID, ch.ID, multi, anonymous, closesAt); err != nil {
+		return Message{}, nil, Channel{}, err
+	}
+	p, err := c.db.GetPoll(m.ID, 0)
+	if err != nil {
+		return Message{}, nil, Channel{}, err
+	}
+	m.Poll = p
+	return m, root, ch, nil
+}
+
+// VotePoll toggles userID's vote for an HMAC option tag on a poll. Returns both
+// a broadcast-safe PollState (no per-user MyTags) and userID's own PollState.
+func (c *Chat) VotePoll(userID int64, messageID int, tag string) (pubState, userState *db.PollState, ch Channel, err error) {
+	if !validB64(tag, 16, 16) {
+		return nil, nil, Channel{}, ErrBadReaction
+	}
+	_, ch, err = c.message(messageID, userID)
+	if err != nil {
+		return nil, nil, Channel{}, err
+	}
+	userState, err = c.db.TogglePollVote(messageID, tag, userID)
+	if err != nil {
+		return nil, nil, Channel{}, err
+	}
+	pubState, err = c.db.GetPoll(messageID, 0)
+	return pubState, userState, ch, err
+}
+
+// ClosePoll closes a poll early; only the poll's author or a server admin may close it.
+func (c *Chat) ClosePoll(userID int64, messageID int) (*db.PollState, Channel, error) {
+	m, ch, err := c.message(messageID, userID)
+	if err != nil {
+		return nil, Channel{}, err
+	}
+	if m.AuthorID() != userID {
+		admin, err := c.db.IsAdmin(userID)
+		if err != nil {
+			return nil, Channel{}, err
+		}
+		if !admin {
+			return nil, Channel{}, ErrForbidden
+		}
+	}
+	pub, err := c.db.ClosePoll(messageID, 0)
+	return pub, ch, err
+}
+
+// SetStatus sets or clears userID's custom status message.
+func (c *Chat) SetStatus(userID int64, emoji, text string, expiresAt int64) (db.UserStatus, error) {
+	return c.db.SetUserStatus(userID, emoji, text, expiresAt)
+}
+
+// ListCustomEmoji lists all custom server emoji.
+func (c *Chat) ListCustomEmoji() ([]db.CustomEmoji, error) {
+	return c.db.ListCustomEmoji()
+}
+
+// SetRetention configures disappearing-message retention for channelID (0 = off).
+// Public channels require admin; private channels require creator or admin;
+// DMs/groups allow any member.
+func (c *Chat) SetRetention(userID, channelID, seconds int64) (Channel, error) {
+	ch, err := c.Channel(channelID, userID)
+	if err != nil {
+		return Channel{}, err
+	}
+	if ch.Public() {
+		admin, err := c.db.IsAdmin(userID)
+		if err != nil {
+			return Channel{}, err
+		}
+		if !admin {
+			return Channel{}, ErrAdminsOnly
+		}
+	} else if ch.Kind == db.KindPrivate && ch.CreatedBy != 0 && ch.CreatedBy != userID {
+		admin, err := c.db.IsAdmin(userID)
+		if err != nil {
+			return Channel{}, err
+		}
+		if !admin {
+			return Channel{}, ErrForbidden
+		}
+	}
+	if err := c.db.SetChannelRetention(channelID, seconds); err != nil {
+		return Channel{}, err
+	}
+	return c.db.GetChannel(channelID)
 }

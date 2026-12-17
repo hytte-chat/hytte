@@ -104,13 +104,17 @@ type IdentityKey struct {
 // public identities, oldest first; the last one is current. A user without
 // keys hasn't set up the account yet.
 type UserInfo struct {
-	ID       int64         `json:"-"`
-	Name     string        `json:"name"`
-	FullName string        `json:"fullName,omitempty"`
-	Nickname string        `json:"nickname,omitempty"`
-	Avatar   string        `json:"avatar,omitempty"`
-	Keys     []IdentityKey `json:"keys"`
-	Admin    bool          `json:"admin,omitempty"`
+	ID              int64         `json:"-"`
+	Name            string        `json:"name"`
+	FullName        string        `json:"fullName,omitempty"`
+	Nickname        string        `json:"nickname,omitempty"`
+	Avatar          string        `json:"avatar,omitempty"`
+	StatusEmoji     string        `json:"statusEmoji,omitempty"`
+	StatusText      string        `json:"statusText,omitempty"`
+	StatusExpiresAt int64         `json:"statusExpiresAt,omitempty"`
+	Keys            []IdentityKey `json:"keys"`
+	Admin           bool          `json:"admin,omitempty"`
+	Bot             bool          `json:"bot,omitempty"`
 	// Deleted accounts stay listed (as "~deleted-<id>") so their old
 	// messages keep an author and verifiable signatures.
 	Deleted bool `json:"deleted,omitempty"`
@@ -191,8 +195,8 @@ func insertUser(tx *sql.Tx, username string) (User, error) {
 	if err != nil {
 		return User{}, err
 	}
-	// The server's first account is its admin and owner (D10.1, HYT-14).
-	if _, err := tx.Exec(`UPDATE users SET is_admin = 1, is_owner = 1 WHERE id = ? AND NOT EXISTS (SELECT 1 FROM users WHERE is_admin = 1)`, id); err != nil {
+	// The server's first human account is its admin and owner (D10.1, HYT-14).
+	if _, err := tx.Exec(`UPDATE users SET is_admin = 1, is_owner = 1 WHERE id = ? AND is_bot = 0 AND NOT EXISTS (SELECT 1 FROM users WHERE is_admin = 1 AND is_bot = 0)`, id); err != nil {
 		return User{}, err
 	}
 	// A new user starts with every public channel read, not with "99+".
@@ -314,13 +318,21 @@ func (d *DB) Keys(userID int64) (AccountKeys, error) {
 	var k AccountKeys
 	var kdf, rec string
 	var kid sql.NullInt64
-	err := d.sql.QueryRow(`SELECT salt, kdf, key_bundle, recovery_bundle, identity_key_id, link_previews FROM users WHERE id = ?`, userID).
-		Scan(&k.Salt, &kdf, &k.Bundle, &rec, &kid, &k.LinkPreviews)
+	var isBot bool
+	err := d.sql.QueryRow(`SELECT salt, kdf, key_bundle, recovery_bundle, identity_key_id, link_previews, is_bot != 0 FROM users WHERE id = ?`, userID).
+		Scan(&k.Salt, &kdf, &k.Bundle, &rec, &kid, &k.LinkPreviews, &isBot)
 	if errors.Is(err, sql.ErrNoRows) {
 		return AccountKeys{}, ErrNotFound
 	}
 	if err != nil {
 		return AccountKeys{}, err
+	}
+	if isBot {
+		if !kid.Valid || kid.Int64 <= 0 {
+			return AccountKeys{}, ErrNotSetUp
+		}
+		k.KeyID = kid.Int64
+		return k, nil
 	}
 	if err := json.Unmarshal([]byte(kdf), &k.KDF); err != nil {
 		return AccountKeys{}, ErrNotSetUp
@@ -404,6 +416,9 @@ func (d *DB) SetRecovery(userID int64, bundle string) error {
 // NewSetupToken creates a one-time setup link token for userID, replacing any
 // earlier unused setup tokens for that user (HYT-16).
 func (d *DB) NewSetupToken(userID int64) (string, error) {
+	if isBot, err := d.IsBot(userID); err == nil && isBot {
+		return "", ErrBotAccount
+	}
 	token, err := randomHex(32)
 	if err != nil {
 		return "", err
@@ -729,27 +744,35 @@ func (d *DB) UserByName(name string) (User, error) {
 // Users lists every user with their profile and identity keys, sorted by name.
 func (d *DB) Users() ([]UserInfo, error) {
 	rows, err := d.sql.Query(`
-		SELECT u.id, u.username, u.full_name, u.nickname, u.avatar, u.is_admin, u.deleted, k.id, k.dh, k.sign
+		SELECT u.id, u.username, u.full_name, u.nickname, u.avatar,
+		       u.status_emoji, u.status_text, u.status_expires_at,
+		       u.is_admin, u.is_bot != 0, u.deleted, k.id, k.dh, k.sign
 		FROM users u LEFT JOIN identity_keys k ON k.user_id = u.id
 		ORDER BY u.username COLLATE NOCASE, k.id`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
+	nowMs := time.Now().UnixMilli()
 	var out []UserInfo
 	for rows.Next() {
 		var id int64
-		var name, fullName, nickname, avatar string
-		var admin, deleted bool
+		var name, fullName, nickname, avatar, stEmoji, stText string
+		var stExp int64
+		var admin, bot, deleted bool
 		var kid sql.NullInt64
 		var dh, sign sql.NullString
-		if err := rows.Scan(&id, &name, &fullName, &nickname, &avatar, &admin, &deleted, &kid, &dh, &sign); err != nil {
+		if err := rows.Scan(&id, &name, &fullName, &nickname, &avatar, &stEmoji, &stText, &stExp, &admin, &bot, &deleted, &kid, &dh, &sign); err != nil {
 			return nil, err
+		}
+		if stExp > 0 && stExp <= nowMs {
+			stEmoji, stText, stExp = "", "", 0
 		}
 		if len(out) == 0 || out[len(out)-1].ID != id {
 			out = append(out, UserInfo{
 				ID: id, Name: name, FullName: fullName, Nickname: nickname, Avatar: avatar,
-				Keys: []IdentityKey{}, Admin: admin, Deleted: deleted,
+				StatusEmoji: stEmoji, StatusText: stText, StatusExpiresAt: stExp,
+				Keys: []IdentityKey{}, Admin: admin, Bot: bot, Deleted: deleted,
 			})
 		}
 		if kid.Valid {

@@ -10,9 +10,71 @@ import (
 )
 
 const (
-	MaxFullName = 80
-	MaxNickname = 40
+	MaxFullName    = 80
+	MaxNickname    = 40
+	MaxStatusEmoji = 34 // fits standard emoji sequences and :custom_emoji_name: (max 32 + 2 colons)
+	MaxStatusText  = 100
 )
+
+// UserStatus is a user's custom status message and optional expiry (unix ms).
+type UserStatus struct {
+	Emoji     string `json:"emoji,omitempty"`
+	Text      string `json:"text,omitempty"`
+	ExpiresAt int64  `json:"expiresAt,omitempty"`
+}
+
+func cleanStatusEmoji(s string) (string, error) {
+	if !utf8.ValidString(s) {
+		return "", fmt.Errorf("%w: status emoji is not valid text", ErrBadProfile)
+	}
+	// Strip control characters but keep ZWJ / variation selectors needed by emoji sequences.
+	var b strings.Builder
+	for _, r := range s {
+		if unicode.Is(unicode.Cc, r) || unicode.IsSpace(r) {
+			continue
+		}
+		// Reject bidi override/isolate code points (I-7).
+		if (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069) || r == 0x200E || r == 0x200F || r == 0x061C {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	out := b.String()
+	if utf8.RuneCountInString(out) > MaxStatusEmoji {
+		return "", fmt.Errorf("%w: status emoji is too long", ErrBadProfile)
+	}
+	return out, nil
+}
+
+// SetUserStatus sets or clears userID's custom status. When both emoji and text
+// are empty, expiresAt is cleared too.
+func (d *DB) SetUserStatus(userID int64, emoji, text string, expiresAt int64) (UserStatus, error) {
+	ce, err := cleanStatusEmoji(emoji)
+	if err != nil {
+		return UserStatus{}, err
+	}
+	ct, err := cleanField("status", text, MaxStatusText)
+	if err != nil {
+		return UserStatus{}, err
+	}
+	if ce == "" && ct == "" {
+		expiresAt = 0
+	}
+	if expiresAt < 0 {
+		expiresAt = 0
+	}
+	res, err := d.sql.Exec(
+		`UPDATE users SET status_emoji = ?, status_text = ?, status_expires_at = ? WHERE id = ? AND deleted = 0`,
+		ce, ct, expiresAt, userID,
+	)
+	if err != nil {
+		return UserStatus{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return UserStatus{}, ErrNotFound
+	}
+	return UserStatus{Emoji: ce, Text: ct, ExpiresAt: expiresAt}, nil
+}
 
 // ErrBadProfile rejects overlong or malformed profile fields.
 var ErrBadProfile = errors.New("invalid profile")

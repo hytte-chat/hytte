@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"hyttechat.com/hytte/internal/server"
 )
@@ -183,6 +184,10 @@ func TestApplyEnvPrecedenceAndFields(t *testing.T) {
 		"HYTTE_SMTP_PASS":         "s3cr3t!",
 		"HYTTE_SMTP_FROM":         "chat@example.com",
 		"HYTTE_SMTP_FROM_NAME":    "hytte notifications",
+		"HYTTE_BACKUP_DIR":        "/var/backups/hytte",
+		"HYTTE_BACKUP_INTERVAL":   "6h",
+		"HYTTE_BACKUP_KEEP":       "14",
+		"HYTTE_METRICS_BIND":      "127.0.0.1:9090",
 	}
 
 	procEnv := map[string]string{
@@ -259,6 +264,10 @@ func TestApplyEnvPrecedenceAndFields(t *testing.T) {
 		cfg.SMTP.Username != "mailer" || cfg.SMTP.Password != "s3cr3t!" || cfg.SMTP.From != "chat@example.com" || cfg.SMTP.FromName != "hytte notifications" {
 		t.Errorf("SMTP config mismatch: %+v", cfg.SMTP)
 	}
+	if cfg.BackupDir != "/var/backups/hytte" || cfg.BackupInterval != 6*time.Hour || cfg.BackupKeep != 14 || cfg.MetricsBind != "127.0.0.1:9090" {
+		t.Errorf("Phase 4 ops config mismatch: dir=%q interval=%s keep=%d metrics=%q",
+			cfg.BackupDir, cfg.BackupInterval, cfg.BackupKeep, cfg.MetricsBind)
+	}
 }
 
 func TestApplyEnvInvalidValues(t *testing.T) {
@@ -273,6 +282,9 @@ func TestApplyEnvInvalidValues(t *testing.T) {
 		{"bad smtp tls", map[string]string{"HYTTE_SMTP_TLS": "ssl2"}},
 		{"bad smtp port", map[string]string{"HYTTE_SMTP_PORT": "70000"}},
 		{"bad smtp from", map[string]string{"HYTTE_SMTP_FROM": "not-an-email"}},
+		{"bad backup interval", map[string]string{"HYTTE_BACKUP_INTERVAL": "not-a-duration"}},
+		{"negative backup interval", map[string]string{"HYTTE_BACKUP_INTERVAL": "-1h"}},
+		{"negative backup keep", map[string]string{"HYTTE_BACKUP_KEEP": "-2"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

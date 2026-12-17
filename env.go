@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"hyttechat.com/hytte/internal/db"
 	"hyttechat.com/hytte/internal/mail"
@@ -278,6 +279,20 @@ func applyEnv(cfg *server.Config, leDomains *string, setFlags map[string]bool, e
 		return false, nil
 	}
 
+	setDuration := func(dst *time.Duration, flags []string, key string) error {
+		if isSet(flags...) {
+			return nil
+		}
+		if v, ok := env.get(key); ok {
+			d, err := time.ParseDuration(strings.TrimSpace(v))
+			if err != nil {
+				return fmt.Errorf("invalid %s: %w", key, err)
+			}
+			*dst = d
+		}
+		return nil
+	}
+
 	if err := setInt(&cfg.Port, []string{"p", "port"}, "HYTTE_PORT"); err != nil {
 		return err
 	}
@@ -363,6 +378,50 @@ func applyEnv(cfg *server.Config, leDomains *string, setFlags map[string]bool, e
 	}
 	if !cfg.SMTPEnabledSet && cfg.SMTP.Host != "" && cfg.SMTP.From != "" {
 		cfg.SMTP.Enabled = true
+	}
+
+	if applied, err := setBool(&cfg.OIDC.Enabled, []string{"oidc-enabled"}, "HYTTE_OIDC_ENABLED"); err != nil {
+		return err
+	} else if applied {
+		cfg.OIDCEnabledSet = true
+	}
+	setStr(&cfg.OIDC.Issuer, []string{"oidc-issuer"}, "HYTTE_OIDC_ISSUER")
+	setStr(&cfg.OIDC.ClientID, []string{"oidc-client-id"}, "HYTTE_OIDC_CLIENT_ID")
+	setStr(&cfg.OIDC.ClientSecret, nil, "HYTTE_OIDC_CLIENT_SECRET")
+	setStr(&cfg.OIDC.Scopes, []string{"oidc-scopes"}, "HYTTE_OIDC_SCOPES")
+	setStr(&cfg.OIDC.ButtonLabel, []string{"oidc-button-label"}, "HYTTE_OIDC_BUTTON_LABEL")
+	if _, err := setBool(&cfg.OIDC.AutoRegister, []string{"oidc-auto-register"}, "HYTTE_OIDC_AUTO_REGISTER"); err != nil {
+		return err
+	}
+	setStr(&cfg.OIDC.AdminClaim, []string{"oidc-admin-claim"}, "HYTTE_OIDC_ADMIN_CLAIM")
+	setStr(&cfg.OIDC.AdminValue, []string{"oidc-admin-value"}, "HYTTE_OIDC_ADMIN_VALUE")
+	if _, err := setBool(&cfg.OIDC.TrustIdPMFA, []string{"oidc-trust-idp-mfa"}, "HYTTE_OIDC_TRUST_IDP_MFA"); err != nil {
+		return err
+	}
+	if _, err := setBool(&cfg.AllowLocalLogin, []string{"allow-local-login"}, "HYTTE_ALLOW_LOCAL_LOGIN"); err != nil {
+		return err
+	}
+	cfg.OIDC.Issuer = strings.TrimRight(strings.TrimSpace(cfg.OIDC.Issuer), "/")
+	cfg.OIDC.ClientID = strings.TrimSpace(cfg.OIDC.ClientID)
+	if !cfg.OIDCEnabledSet && cfg.OIDC.Issuer != "" && cfg.OIDC.ClientID != "" {
+		cfg.OIDC.Enabled = true
+	}
+
+	setStr(&cfg.BackupDir, []string{"backup-dir"}, "HYTTE_BACKUP_DIR")
+	if err := setDuration(&cfg.BackupInterval, []string{"backup-interval"}, "HYTTE_BACKUP_INTERVAL"); err != nil {
+		return err
+	}
+	if err := setInt(&cfg.BackupKeep, []string{"backup-keep"}, "HYTTE_BACKUP_KEEP"); err != nil {
+		return err
+	}
+	setStr(&cfg.MetricsBind, []string{"metrics-bind"}, "HYTTE_METRICS_BIND")
+	cfg.BackupDir = strings.TrimSpace(cfg.BackupDir)
+	cfg.MetricsBind = strings.TrimSpace(cfg.MetricsBind)
+	if cfg.BackupInterval < 0 {
+		return fmt.Errorf("invalid backup interval %s (must be >= 0)", cfg.BackupInterval)
+	}
+	if cfg.BackupKeep < 0 {
+		return fmt.Errorf("invalid backup keep count %d (must be >= 0)", cfg.BackupKeep)
 	}
 
 	return nil

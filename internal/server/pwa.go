@@ -16,7 +16,7 @@ import (
 // stamped in, so any front-end change makes the browser update the worker
 // and drop the old shell cache.
 
-func pwaRoutes(mux *http.ServeMux, version string) error {
+func pwaRoutes(mux *http.ServeMux, version string, brand *brandStore) error {
 	shell, err := shellFiles(version)
 	if err != nil {
 		return err
@@ -26,16 +26,38 @@ func pwaRoutes(mux *http.ServeMux, version string) error {
 	if err != nil {
 		return err
 	}
-	manifest, err := stamped("static/manifest.webmanifest", "application/manifest+json", version, nil)
+	manifestSrc, err := fs.ReadFile(staticFS, "static/manifest.webmanifest")
 	if err != nil {
-		return err
+		return fmt.Errorf("static/manifest.webmanifest: %w", err)
 	}
+	manifestBase := bytes.ReplaceAll(manifestSrc, []byte("__V__"), []byte(version))
 	offline, err := stamped("static/offline.html", "text/html; charset=utf-8", version, nil)
 	if err != nil {
 		return err
 	}
 	mux.HandleFunc("GET /sw.js", sw)
-	mux.HandleFunc("GET /manifest.webmanifest", manifest)
+	mux.HandleFunc("GET /manifest.webmanifest", func(w http.ResponseWriter, r *http.Request) {
+		body := manifestBase
+		if brand != nil {
+			b := brand.get()
+			if b.Name != "" && b.Name != "hytte" {
+				var doc map[string]any
+				if json.Unmarshal(manifestBase, &doc) == nil {
+					doc["name"] = b.Name
+					doc["short_name"] = b.Name
+					if b.Welcome != "" {
+						doc["description"] = b.Welcome
+					}
+					if enc, err := json.Marshal(doc); err == nil {
+						body = enc
+					}
+				}
+			}
+		}
+		w.Header().Set("Content-Type", "application/manifest+json")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Write(body)
+	})
 	// More specific than GET /static/, so __V__ in offline.html is replaced
 	// and its stylesheet/scripts hit the service worker's versioned cache.
 	mux.HandleFunc("GET /static/offline.html", offline)

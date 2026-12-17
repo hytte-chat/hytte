@@ -51,11 +51,16 @@ type authHandlers struct {
 	httpsHost func(host string) bool
 	// disconnectUser, when set, closes a user's live websockets so a revoked
 	// session can't keep an already-open socket. Set to hub.DisconnectUser.
-	disconnectUser func(userID int64)
+	disconnectUser    func(userID int64)
+	disconnectSession func(sessionHash string)
 	// userChanged, when set, announces a new user or identity to connected
 	// browsers (hub.UserChanged), which then share channel keys with it.
 	userChanged   func(userID int64)
 	staticVersion string
+	oidc          *oidcStore
+	oidcSecret    []byte
+	brand         *brandStore
+	publicURL     func(r *http.Request, tail string) string
 }
 
 // openRegistration reports whether anyone may sign up (a server setting).
@@ -64,18 +69,37 @@ func (a *authHandlers) openRegistration() bool {
 }
 
 type loginPageData struct {
-	Notice           string
-	OpenRegistration bool
-	Register         bool
-	Setup            bool
-	VerifyEmail      bool
-	Passkeys         bool
-	V                string
+	Notice            string
+	Error             string
+	OpenRegistration  bool
+	Register          bool
+	Setup             bool
+	Invite            bool
+	VerifyEmail       bool
+	Passkeys          bool
+	OIDCEnabled       bool
+	OIDCButtonLabel   string
+	DisableLocalLogin bool
+	Brand             BrandView
+	V                 string
 }
 
-// currentSession validates the request's session cookie, preferring the
-// host-only __Host- cookie when served securely (HYT-18).
+// currentSession validates the request's session cookie (preferring the
+// host-only __Host- cookie when served securely, HYT-18) or a scoped bot
+// bearer token ("Authorization: Bearer hytte_bot_...", Phase 5.2).
 func (a *authHandlers) currentSession(r *http.Request) (db.Session, string, bool) {
+	if raw, ok := bearerBotToken(r); ok {
+		s, err := a.db.ValidateBotToken(raw)
+		if err != nil {
+			return db.Session{}, "", false
+		}
+		a.db.TouchBotToken(raw)
+		return s, raw, true
+	}
+	if strings.TrimSpace(r.Header.Get("Authorization")) != "" {
+		return db.Session{}, "", false
+	}
+
 	var c *http.Cookie
 	var err error
 	if a.secure(r) {
@@ -97,6 +121,7 @@ func (a *authHandlers) currentSession(r *http.Request) (db.Session, string, bool
 		}
 		return db.Session{}, "", false
 	}
+	a.db.TouchSession(c.Value, r.UserAgent())
 	return s, c.Value, true
 }
 
@@ -110,6 +135,7 @@ func mfaGateAllowed(path string) bool {
 		// MFA enrolment. Without it, a user who must set up MFA can never fetch
 		// their keys to do so — the gate would deadlock its own prerequisite.
 		"/auth/keys",
+		"/auth/oidc/setup-keys",
 		"/auth/mfa/totp/begin", "/auth/mfa/totp/finish",
 		"/auth/mfa/webauthn/begin", "/auth/mfa/webauthn/finish", "/auth/mfa/webauthn/prf":
 		return true
@@ -131,7 +157,11 @@ func (a *authHandlers) requireAuth(h http.HandlerFunc, redirect bool) http.Handl
 			}
 			return
 		}
-		if !mfaGateAllowed(r.URL.Path) && a.mfaMissing(s.ID) {
+		if s.IsBot && (redirect || strings.HasPrefix(r.URL.Path, "/auth/") || strings.HasPrefix(r.URL.Path, "/admin/")) {
+			http.Error(w, "not permitted for bot accounts", http.StatusForbidden)
+			return
+		}
+		if !s.IsBot && !mfaGateAllowed(r.URL.Path) && a.mfaMissing(s.ID) {
 			http.Error(w, "two-factor authentication required", http.StatusForbidden)
 			return
 		}
@@ -230,6 +260,17 @@ func (a *authHandlers) clearSessionCookie(w http.ResponseWriter, r *http.Request
 func (a *authHandlers) render(w http.ResponseWriter, data loginPageData) {
 	data.OpenRegistration = a.openRegistration()
 	data.V = a.staticVersion
+	if a.brand != nil {
+		data.Brand = a.brand.get()
+	} else {
+		data.Brand = BrandView{Name: defaultBrandName, Welcome: defaultBrandWelcome}
+	}
+	if a.oidc != nil && a.oidc.configured() {
+		c := a.oidc.get()
+		data.OIDCEnabled = true
+		data.OIDCButtonLabel = c.EffectiveButtonLabel()
+		data.DisableLocalLogin = a.oidc.localLoginDisabled()
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	if err := a.tmpl.Execute(w, data); err != nil {
@@ -249,6 +290,12 @@ func (a *authHandlers) loginPage(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Query().Get("loggedout") == "1" {
 		data.Notice = "You have been logged out."
 	}
+	if oe := strings.TrimSpace(r.URL.Query().Get("oidc_error")); oe != "" {
+		if len(oe) > 300 {
+			oe = oe[:300]
+		}
+		data.Error = oe
+	}
 	a.render(w, data)
 }
 
@@ -256,6 +303,12 @@ func (a *authHandlers) loginPage(w http.ResponseWriter, r *http.Request) {
 // fragment, so it never shows up in logs or Referer headers.
 func (a *authHandlers) setupPage(w http.ResponseWriter, r *http.Request) {
 	a.render(w, loginPageData{Setup: true})
+}
+
+// invitePage serves the registration page behind a reusable invite link
+// (/auth/invite#<token>, Phase 3.4).
+func (a *authHandlers) invitePage(w http.ResponseWriter, r *http.Request) {
+	a.render(w, loginPageData{Invite: true})
 }
 
 // verifyEmailPage serves the page behind an email-verification link; like
@@ -308,6 +361,14 @@ func (a *authHandlers) session(w http.ResponseWriter, r *http.Request) (db.Sessi
 		jsonError(w, http.StatusUnauthorized, "unauthorized")
 		return db.Session{}, "", false
 	}
+	if s.IsBot {
+		if strings.HasPrefix(r.URL.Path, "/auth/") || strings.HasPrefix(r.URL.Path, "/admin/") ||
+			strings.HasPrefix(r.URL.Path, "/push/") || strings.HasPrefix(r.URL.Path, "/notify") {
+			jsonError(w, http.StatusForbidden, "not permitted for bot accounts")
+			return db.Session{}, "", false
+		}
+		return s, token, true
+	}
 	if !checkCSRF(r, s) {
 		jsonError(w, http.StatusForbidden, "invalid CSRF token")
 		return db.Session{}, "", false
@@ -327,7 +388,7 @@ func (a *authHandlers) startSession(w http.ResponseWriter, r *http.Request, u db
 			_ = a.db.DeleteSession(c.Value)
 		}
 	}
-	token, err := a.db.CreateSession(u.ID)
+	token, err := a.db.CreateSessionWithMeta(u.ID, r.UserAgent())
 	var s db.Session
 	if err == nil {
 		s, err = a.db.ValidateSession(token)
@@ -452,6 +513,10 @@ func (a *authHandlers) prelogin(w http.ResponseWriter, r *http.Request) {
 // with the wrapped private keys; with MFA it returns a short-lived challenge
 // token instead, and the wrapped keys are released only after MFA succeeds.
 func (a *authHandlers) login(w http.ResponseWriter, r *http.Request) {
+	if a.oidc != nil && a.oidc.localLoginDisabled() {
+		jsonError(w, http.StatusForbidden, "local password login is disabled; use single sign-on")
+		return
+	}
 	if !a.rateLimitIP(w, r, "login", 30, 15) {
 		return
 	}
@@ -537,6 +602,59 @@ func (a *authHandlers) register(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	log.Printf("Registered new user %q", u.Username)
+	if a.userChanged != nil {
+		a.userChanged(u.ID)
+	}
+	a.startSession(w, r, u)
+}
+
+// inviteInfo validates a reusable invite token before showing the signup form.
+func (a *authHandlers) inviteInfo(w http.ResponseWriter, r *http.Request) {
+	if !a.rateLimitIP(w, r, "invite", 20, 10) {
+		return
+	}
+	var in struct {
+		Token string `json:"token"`
+	}
+	if !preLogin(w, r, &in) {
+		return
+	}
+	inv, err := a.db.ValidateInviteToken(in.Token)
+	if err != nil {
+		jsonError(w, http.StatusBadRequest, db.ErrBadInvite.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"label": inv.Label})
+}
+
+// inviteRegister registers a new account using a reusable invite token.
+func (a *authHandlers) inviteRegister(w http.ResponseWriter, r *http.Request) {
+	if !a.rateLimitIP(w, r, "register", 10, 5) {
+		return
+	}
+	var in struct {
+		Token    string `json:"token"`
+		Username string `json:"username"`
+		db.Account
+	}
+	if !preLogin(w, r, &in) {
+		return
+	}
+	release, ok := a.acquireBcrypt(w, r)
+	if !ok {
+		return
+	}
+	u, err := a.db.RegisterWithInvite(in.Token, in.Username, in.Account)
+	release()
+	if err != nil {
+		if errors.Is(err, db.ErrBadInvite) {
+			jsonError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		accountError(w, "Registration", err)
+		return
+	}
+	log.Printf("Registered new user %q via invite link", u.Username)
 	if a.userChanged != nil {
 		a.userChanged(u.ID)
 	}
@@ -714,7 +832,7 @@ func (a *authHandlers) changePassword(w http.ResponseWriter, r *http.Request) {
 	// Rotate the current session token and revoke all other sessions, pending
 	// setup tokens, and in-memory MFA challenges (HYT-16).
 	csrf := s.CSRFToken
-	if newTok, err := a.db.CreateSession(s.ID); err == nil {
+	if newTok, err := a.db.CreateSessionWithMeta(s.ID, r.UserAgent()); err == nil {
 		if ns, err := a.db.ValidateSession(newTok); err == nil {
 			token = newTok
 			csrf = ns.CSRFToken
@@ -723,4 +841,73 @@ func (a *authHandlers) changePassword(w http.ResponseWriter, r *http.Request) {
 	}
 	a.revokeOtherAccess(s.ID, token)
 	writeJSON(w, http.StatusOK, map[string]string{"csrf": csrf})
+}
+
+// listSessions returns all active sessions of the logged-in user (Phase 3.1).
+func (a *authHandlers) listSessions(w http.ResponseWriter, r *http.Request) {
+	s, tok, ok := a.currentSession(r)
+	if !ok {
+		jsonError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	list, err := a.db.ListSessions(s.ID, tok)
+	if err != nil {
+		log.Printf("Listing sessions for %s: %v", s.Username, err)
+		jsonError(w, http.StatusInternalServerError, "could not load sessions")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"sessions": list})
+}
+
+// revokeSession revokes one device session by its public ID and disconnects
+// only that device's open WebSockets.
+func (a *authHandlers) revokeSession(w http.ResponseWriter, r *http.Request) {
+	s, tok, ok := a.session(w, r)
+	if !ok {
+		return
+	}
+	var in struct {
+		ID string `json:"id"`
+	}
+	if !readJSON(w, r, &in) {
+		return
+	}
+	if in.ID == "" {
+		jsonError(w, http.StatusBadRequest, "missing session id")
+		return
+	}
+	hash, err := a.db.RevokeSession(s.ID, in.ID)
+	if errors.Is(err, db.ErrNotFound) {
+		jsonError(w, http.StatusNotFound, "session not found")
+		return
+	}
+	if err != nil {
+		log.Printf("Revoking session %s for %s: %v", in.ID, s.Username, err)
+		jsonError(w, http.StatusInternalServerError, "could not revoke session")
+		return
+	}
+	if a.disconnectSession != nil {
+		a.disconnectSession(hash)
+	}
+	if hash == db.TokenHash(tok) {
+		a.clearSessionCookie(w, r)
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// revokeOtherSessions ends every session of the logged-in user except this one.
+func (a *authHandlers) revokeOtherSessions(w http.ResponseWriter, r *http.Request) {
+	s, tok, ok := a.session(w, r)
+	if !ok {
+		return
+	}
+	if err := a.db.DeleteOtherSessions(s.ID, tok); err != nil {
+		log.Printf("Revoking other sessions for %s: %v", s.Username, err)
+		jsonError(w, http.StatusInternalServerError, "could not revoke sessions")
+		return
+	}
+	if a.disconnectUser != nil {
+		a.disconnectUser(s.ID)
+	}
+	w.WriteHeader(http.StatusNoContent)
 }

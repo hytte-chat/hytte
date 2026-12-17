@@ -218,9 +218,14 @@ function applyLinkPreviews(on) {
 }
 
 function updateMenuLabels() {
-  $("notify-level").textContent = NOTIFY_LABELS[notifySettings().desktop] || "";
+  var st = notifySettings();
+  var muted = window.NotifyRules && NotifyRules.isMutedNow(st);
+  $("notify-level").textContent = muted ? "Paused 🌙" : (NOTIFY_LABELS[st.desktop] || "");
+  var dndEl = $("user-chip-dnd");
+  if (dndEl) dndEl.hidden = !muted;
   $("density-label").textContent = document.body.classList.contains("density-cards") ? "Cards" : "Compact";
   $("theme-label").textContent = document.documentElement.dataset.theme === "light" ? "Light" : "Dark";
+  updateMyStatusUI();
 }
 
 function initPrefs() {
@@ -334,11 +339,27 @@ var S = {
   setupNoticeBy: metaContent("setup-notice-by") || "",
   // Admin & moderation (Phase 10)
   admin: false,
-  policy: { channelCreation: "everyone", broadcast: "everyone" },
+  policy: { channelCreation: "everyone", broadcast: "everyone", pinning: "everyone", customEmoji: "admins" },
   admins: new Set(),   // usernames of admins
+  bots: new Set(),     // usernames of bot accounts (Phase 5.2)
   deleted: new Set(),  // usernames of deleted accounts ("~deleted-<id>")
   reports: 0,          // open reports (admins only)
   mfaRequired: metaContent("mfa-required") === "true",
+  // Phase 1: permalinks/refs, pins, bookmarks, activity, drafts
+  bookmarks: new Set(),
+  refCache: new Map(), // msgId -> Promise<{ message } | { unavailable: true }>
+  refPending: new Map(), // msgId -> [resolve, ...]
+  drafts: null,
+  activeDrawer: null,  // "pins" | "saved" | "activity" | null
+  activityThreads: [],
+  // Phase 2: custom server emoji & poll local vote tags
+  customEmoji: new Map(), // name -> { name, url, createdBy, createdAt }
+  pollMyTags: new Map(),  // msgId -> [tag, ...]
+  // Phase 4.3: offline encrypted channel cache & outgoing send queue
+  outbox: null,
+  outboxInFlight: null,
+  outboxTimer: null,
+  hydratedCache: false,
 };
 
 var BROADCAST = ["channel", "all", "here"];
@@ -355,8 +376,27 @@ function channelName(ch) {
 
 function channelLabel(ch) { return isDM(ch) ? channelName(ch) : "#" + ch.name; }
 
+function isBotUser(name) {
+  return !!(name && S && S.bots && S.bots.has(name));
+}
+
+function botBadgeHTML(name) {
+  return isBotUser(name) ? ' <span class="bot-badge" title="Automated bot account">BOT</span>' : "";
+}
+
+function channelMemberNames(ch) {
+  if (!ch) return [];
+  if (ch.kind !== "channel") return (ch.members || []).slice();
+  var allowedBots = new Set(ch.bots || []);
+  var out = [];
+  S.users.forEach(function (_, n) {
+    if (!isBotUser(n) || allowedBots.has(n)) out.push(n);
+  });
+  return out;
+}
+
 function memberCount(ch) {
-  return ch.kind === "channel" ? S.users.size : (ch.members || []).length;
+  return channelMemberNames(ch).length;
 }
 
 function hashFor(ch, threadId) {
@@ -385,14 +425,47 @@ function setStatus(ok, text) {
 var wsRetry = null;
 var offlineTimer = null;
 
+function wsOnline() {
+  return !!(ws && ws.readyState === WebSocket.OPEN);
+}
+
+function offlineBannerText() {
+  var qCount = S.outbox ? S.outbox.listQueue().length : 0;
+  var suffix = qCount > 0 ? " · " + qCount + (qCount === 1 ? " message queued" : " messages queued") : "";
+  return (navigator.onLine === false
+    ? "No internet connection — hytte reconnects when you're back online"
+    : "Connection lost — reconnecting…") + suffix;
+}
+
+function updateOfflineBanner(immediate) {
+  var el = $("offline-banner");
+  if (!el) return;
+  if (wsOnline()) {
+    clearTimeout(offlineTimer);
+    el.hidden = true;
+    return;
+  }
+  if (immediate || !el.hidden) {
+    clearTimeout(offlineTimer);
+    el.textContent = offlineBannerText();
+    el.hidden = false;
+  }
+}
+
 // setOffline shows the "reconnecting" banner after a few seconds without a
 // connection (short blips don't flash it).
 function setOffline(on) {
   clearTimeout(offlineTimer);
   var el = $("offline-banner");
   if (!on) { el.hidden = true; return; }
+  var hasQueued = S.outbox && S.outbox.listQueue().length > 0;
+  if (hasQueued) {
+    el.textContent = offlineBannerText();
+    el.hidden = false;
+    return;
+  }
   offlineTimer = setTimeout(function () {
-    el.textContent = navigator.onLine === false ? "No internet connection — hytte reconnects when you're back online" : "Connection lost — reconnecting…";
+    el.textContent = offlineBannerText();
     el.hidden = false;
   }, 3000);
 }
@@ -407,12 +480,15 @@ function connectWS() {
   ws.onopen = function () { setStatus(true, "Connected"); setOffline(false); };
   ws.onclose = function () {
     if (sock !== ws) return; // an old socket
+    resetInFlightOutbox();
     setStatus(false, "Disconnected — reconnecting…");
     setOffline(true);
     wsRetry = setTimeout(connectWS, navigator.onLine === false ? 5000 : 2500);
     // An admin may have made MFA required: the socket is refused until it's
     // set up, and the page shows how.
-    mfaGet().then(function (st) { if (st.required) location.reload(); }, function () {});
+    if (navigator.onLine !== false) {
+      mfaGet().then(function (st) { if (st.required) location.reload(); }, function () {});
+    }
   };
   ws.onmessage = function (e) {
     var msg;
@@ -434,6 +510,19 @@ function wsSend(type, content) {
 var HANDLERS = {
   hello: onHello,
   history: onHistory,
+  historyAfter: onHistoryAfter,
+  messageContext: onMessageContext,
+  message: onRefMessage,
+  channelPin: onChannelPin,
+  pins: onPinsList,
+  bookmark: onBookmarkEvent,
+  bookmarks: onBookmarksList,
+  activity: onActivityList,
+  pollUpdate: onPollUpdate,
+  pollMyVotes: onPollMyVotes,
+  userStatus: onUserStatus,
+  customEmoji: onCustomEmojiEvent,
+  channelPruned: onChannelPruned,
   chatMessage: onChatMessage,
   chatEdit: onChatUpdate,
   chatReaction: onChatUpdate,
@@ -464,6 +553,9 @@ function storeProfile(u) {
     fullName: u.fullName || "",
     nickname: u.nickname || "",
     avatar: u.avatar || "",
+    statusEmoji: u.statusEmoji || "",
+    statusText: u.statusText || "",
+    statusExpiresAt: u.statusExpiresAt || 0,
   });
 }
 
@@ -514,6 +606,7 @@ function onHello(h) {
   S.users = new Map();
   S.profiles = new Map();
   S.admins = new Set();
+  S.bots = new Set();
   S.deleted = new Set();
   (h.users || []).forEach(function (u) {
     noteFlags(u);
@@ -523,15 +616,23 @@ function onHello(h) {
     storeProfile(u);
   });
   S.admin = !!h.admin;
-  S.policy = h.settings || S.policy;
+  S.policy = Object.assign({ channelCreation: "everyone", broadcast: "everyone", pinning: "everyone", customEmoji: "admins" }, h.settings || {});
   S.reports = h.reports || 0;
+  S.bookmarks = new Set(h.bookmarks || []);
+  setCustomEmojiList(h.customEmoji || []);
+  S.pollMyTags = new Map();
+  S.refCache = new Map();
+  S.refPending = new Map();
   updateAdminUI();
+  updateMenuLabels();
   rebuildKeyIndex(h.users || []);
   S.wrapped = new Map();
   S.keyCache = new Map();
   addWrapped(h.keys || []);
   S.requests = h.requests || [];
   S.helloSeen = true;
+  S.hydratedCache = false;
+  resetInFlightOutbox();
   if (!S.notify) loadNotify();
   sendPresence(true);
   updateTopbarMe();
@@ -546,14 +647,19 @@ function onHello(h) {
   scheduleFulfil();
   S.channels.forEach(autoKeys);
   startIndex();
+  startDrafts();
+  startOutbox(h);
 }
 
 function fresh(c) {
   c.pane = null;
   c.loaded = false;
   c.more = false;
+  c.moreAfter = false;
   c.loading = false;
+  c.loadingAfter = false;
   c.mentions = 0;
+  c.pinCount = c.pinCount || 0;
   c.threadUnread = c.threadUnread || 0;
   c.unreadThread = c.unreadThread || 0;
   c.threads = new Map();
@@ -567,6 +673,13 @@ function fresh(c) {
 window.addEventListener("hashchange", function () { route(); });
 
 function parseHash() {
+  if (window.HytteRefs) {
+    var ref = HytteRefs.parseHashRef(location.hash);
+    if (ref) {
+      var targetCh = S.channels.get(ref.channel) || null;
+      return { ch: targetCh, thread: ref.parent || 0, targetMsg: ref.id, refChannel: ref.channel };
+    }
+  }
   var m = /^#\/(c|d)\/([^/]+)(?:\/t\/(\d+))?$/.exec(location.hash);
   if (!m) return null;
   var ch = null;
@@ -576,12 +689,25 @@ function parseHash() {
   } else {
     ch = S.channels.get(Number(m[2])) || null;
   }
-  return ch ? { ch: ch, thread: m[3] ? Number(m[3]) : 0 } : null;
+  return ch ? { ch: ch, thread: m[3] ? Number(m[3]) : 0, targetMsg: 0 } : null;
 }
 
 function route(fallbackId) {
-  if (!S.helloSeen) return;
+  if (!S.helloSeen && !S.hydratedCache) return;
   var r = parseHash();
+  if (r && r.targetMsg && S.helloSeen) {
+    if (!r.ch) {
+      // Fall back to server lookup (in case channel wasn't known or ID mismatch).
+      var fb = S.channels.get(fallbackId) || S.channels.get(1) || S.channels.values().next().value;
+      if (fb && !S.current) openChannel(fb);
+      jumpToMessage(r.targetMsg, r.refChannel, r.thread);
+      document.body.classList.remove("nav-open");
+      return;
+    }
+    jumpToMessage(r.targetMsg, r.ch.id, r.thread);
+    document.body.classList.remove("nav-open");
+    return;
+  }
   if (!r) {
     var ch = S.channels.get(fallbackId) || S.channels.get(1) || S.channels.values().next().value;
     if (!ch) return;
@@ -637,7 +763,10 @@ function sideItem(ch) {
   }
   var sec = ch.kind === "dm" && keyChanged(dmPeer(ch))
     ? '<span class="side-warn" title="Security key changed">' + WARN_SVG + "</span>" : "";
-  a.innerHTML = icon + '<span class="side-name">' + esc(channelName(ch)) + "</span>" + sec + badge;
+  var peerStatus = ch.kind === "dm" ? userStatusBadgeHTML(dmPeer(ch)) : "";
+  var draft = S.drafts && S.drafts.hasChannel(ch.id)
+    ? '<span class="side-draft" title="Unsent draft">' + EDIT_SVG + "</span>" : "";
+  a.innerHTML = icon + '<span class="side-name">' + esc(channelName(ch)) + "</span>" + peerStatus + draft + sec + badge;
   return a;
 }
 
@@ -668,11 +797,36 @@ function renderSidebar() {
     b.dataset.user = n;
     b.title = shown === n ? "@" + n : shown + " (@" + n + ")";
     b.innerHTML = '<span class="side-avatar">' + avatarHTML(n, "avatar-xs") + presenceDot(n) + "</span>" +
-      '<span class="side-name">' + esc(shown) + "</span>";
+      '<span class="side-name">' + esc(shown) + "</span>" + botBadgeHTML(n) + userStatusBadgeHTML(n);
     people.appendChild(b);
   });
   paintAvatars($("sidebar"));
   updateTitle();
+  updateSidebarShortcuts();
+}
+
+function updateSidebarShortcuts() {
+  var actCount = 0;
+  S.channels.forEach(function (c) {
+    actCount += c.mentions || 0;
+    if (isDM(c)) actCount += (c.unread || 0) + (c.threadUnread || 0);
+    else actCount += c.threadUnread || 0;
+  });
+  var ab = $("side-activity-badge");
+  if (ab) {
+    ab.hidden = actCount <= 0;
+    if (actCount > 0) ab.textContent = Math.min(actCount, 99);
+  }
+  var sc = $("side-saved-count");
+  if (sc) {
+    var n = S.bookmarks ? S.bookmarks.size : 0;
+    sc.hidden = n <= 0;
+    if (n > 0) sc.textContent = n;
+  }
+  var actBtn = $("side-activity-btn");
+  if (actBtn) actBtn.classList.toggle("active", S.activeDrawer === "activity");
+  var savBtn = $("side-saved-btn");
+  if (savBtn) savBtn.classList.toggle("active", S.activeDrawer === "saved");
 }
 
 function updateTitle() {
@@ -682,7 +836,8 @@ function updateTitle() {
     if (isDM(c)) mentions += (c.unread || 0) + (c.threadUnread || 0);
     if ((c.unread || 0) > 0 || (c.threadUnread || 0) > 0) unread = true;
   });
-  document.title = (mentions ? "(" + mentions + ") " : unread ? "• " : "") + "hytte";
+  var brandName = metaContent("brand-name") || "hytte";
+  document.title = (mentions ? "(" + mentions + ") " : unread ? "• " : "") + brandName;
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
@@ -700,7 +855,8 @@ function paneFor(ch) {
   p.innerHTML = '<div class="pane-start" hidden></div><div class="msgs"></div>';
   p.addEventListener("scroll", function () {
     if (p.scrollTop < 150 && ch.more && !ch.loading) loadHistory(ch, true);
-    if (atBottom(p)) $("new-below").hidden = true;
+    if (ch.moreAfter && !ch.loadingAfter && p.scrollHeight - p.clientHeight - p.scrollTop < 150) loadHistoryAfter(ch);
+    if (atBottom(p) && !ch.moreAfter) $("new-below").hidden = true;
   });
   $("panes").appendChild(p);
   ch.pane = p;
@@ -709,20 +865,30 @@ function paneFor(ch) {
 
 function atBottom(el) { return el.scrollHeight - el.clientHeight - el.scrollTop < 60; }
 
-function openChannel(ch) {
-  var changed = S.current !== ch.id;
+function openChannel(ch, opts) {
+  opts = opts || {};
+  var prevId = S.current;
+  var changed = prevId !== ch.id;
+  if (changed && prevId && COMPOSERS.main && COMPOSERS.main.editingId === null) {
+    saveComposerDraft(COMPOSERS.main, prevId, 0);
+  }
   S.current = ch.id;
   var pane = paneFor(ch);
   document.querySelectorAll("#panes .pane").forEach(function (p) { p.hidden = p !== pane; });
   if (changed) {
-    $("new-below").hidden = true;
+    $("new-below").hidden = !ch.moreAfter;
     var main = COMPOSERS.main;
     if (main.editingId !== null) exitEdit(main);
     main.input.placeholder = "Message " + channelLabel(ch);
+    restoreComposerDraft(main, ch.id, 0);
+    if (S.activeDrawer === "pins") openPinsDrawer();
   }
   renderHeader();
-  if (!ch.loaded && !ch.loading) loadHistory(ch, false);
-  markSeen(ch);
+  if (!ch.loaded && !ch.cacheRendered && S.outbox && (S.outbox.hasChannel(ch.id) || S.outbox.listQueue(ch.id, 0).length > 0)) {
+    renderCachedChannel(ch);
+  }
+  if (!opts.skipLoad && !ch.loaded && !ch.loading && S.helloSeen && wsOnline()) loadHistory(ch, false);
+  if (S.helloSeen && wsOnline()) markSeen(ch);
   renderSidebar();
   renderTyping();
   renderThreadJump();
@@ -732,9 +898,17 @@ function renderHeader() {
   var ch = currentChannel();
   if (!ch) return;
   $("conv-title").textContent = channelLabel(ch);
-  $("conv-topic").textContent = ch.topic || "";
-  var badge = $("conv-badge");
   var peer = dmPeer(ch);
+  var peerSt = peer ? activeUserStatus(peer) : null;
+  var topicEl = $("conv-topic");
+  if (ch.topic) {
+    topicEl.textContent = ch.topic;
+  } else if (peerSt) {
+    topicEl.innerHTML = (peerSt.emoji ? statusEmojiHTML(peerSt.emoji) + (peerSt.text ? " " : "") : "") + esc(peerSt.text);
+  } else {
+    topicEl.textContent = "";
+  }
+  var badge = $("conv-badge");
   badge.hidden = false;
   delete badge.dataset.act;
   if (ch.epoch > 0 && !hasWrapped(ch.id, ch.epoch)) {
@@ -753,6 +927,22 @@ function renderHeader() {
     badge.dataset.act = "verify-dm";
   } else {
     badge.hidden = true;
+  }
+  var retEl = $("conv-retention");
+  if (retEl) {
+    var retLabel = window.HytteSessions ? HytteSessions.fmtRetention(ch.retentionSeconds) : "";
+    retEl.hidden = !retLabel;
+    if (retLabel) {
+      retEl.textContent = "⏱ " + retLabel;
+      retEl.title = "Messages older than " + retLabel + " are automatically deleted (pinned messages are kept)";
+    }
+  }
+  var pinsBtn = $("conv-pins");
+  if (pinsBtn) {
+    var pc = ch.pinCount || 0;
+    pinsBtn.innerHTML = PIN_SVG + (pc > 0 ? " " + pc : "");
+    pinsBtn.classList.toggle("active", S.activeDrawer === "pins");
+    pinsBtn.title = pc > 0 ? pc + (pc === 1 ? " pinned message" : " pinned messages") : "Pinned messages";
   }
   var mem = $("conv-members");
   mem.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><path d="M17 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 00-3-3.87"/><path d="M16 3.13a4 4 0 010 7.75"/></svg> ' + memberCount(ch);
@@ -782,11 +972,14 @@ function onHistory(h) {
   if (h.tag === "index") return onIndexHistory(h);
   var ch = S.channels.get(h.channel);
   if (!ch) return;
+  ackHistoryMessages((h.root ? [h.root] : []).concat(h.messages || []));
   indexMessages((h.root ? [h.root] : []).concat(h.messages || []), ch);
   if (h.parent) return onThreadHistory(ch, h);
   ch.loading = false;
   ch.more = h.more;
+  ch.cacheRendered = false;
   var pane = paneFor(ch);
+  clearCachedBanner(pane);
   var list = pane.querySelector(".msgs");
   var cards = h.messages.map(function (m) { return buildMessage(m, ch, "channel"); });
   var start = pane.querySelector(".pane-start");
@@ -802,12 +995,16 @@ function onHistory(h) {
     });
     list.innerHTML = "";
     cards.forEach(function (c) { list.appendChild(c); });
+    appendOutboxCards(list, ch, 0);
     ch.loaded = true;
     regroup(list);
     renderThreadJump();
     var settle = function () { pane.scrollTop = pane.scrollHeight; };
     settle();
-    Promise.all(cards.map(function (c) { return c._rendered; })).then(settle);
+    Promise.all(cards.map(function (c) { return c._rendered; })).then(function () {
+      settle();
+      saveChannelHistoryToOutbox(ch.id, cards);
+    });
     return;
   }
   h.messages.forEach(function (m) {
@@ -874,6 +1071,16 @@ var FLAG_SVG =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><path d="M4 22V4"/><path d="M4 4h13l-2 4 2 4H4"/></svg>';
 var DEL_SVG =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14H6L5 6"/></svg>';
+var LINK_SVG =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><path d="M10 13a5 5 0 007.54.54l3-3a5 5 0 00-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 00-7.54-.54l-3 3a5 5 0 007.07 7.07l1.71-1.71"/></svg>';
+var PIN_SVG =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 01-1.11 1.79l-1.78.9A2 2 0 005 15.24V16a1 1 0 001 1h12a1 1 0 001-1v-.76a2 2 0 00-1.11-1.79l-1.78-.9A2 2 0 0115 10.76V7a1 1 0 011-1 2 2 0 000-4H8a2 2 0 000 4 1 1 0 011 1z"/></svg>';
+var BOOKMARK_SVG =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><path d="M19 21l-7-5-7 5V5a2 2 0 012-2h10a2 2 0 012 2z"/></svg>';
+
+function canPinIn(ch) {
+  return !!ch && (ch.kind !== "channel" || S.policy.pinning !== "admins" || S.admin);
+}
 
 // buildMessage renders msg for a context: "channel" (a root in the channel
 // stream), "root" (the root on top of a thread) or "reply".
@@ -889,26 +1096,38 @@ function buildMessage(msg, ch, ctx) {
   var time = msg.ts ? fmtTime(msg.ts) : esc(msg.time || "");
   var full = msg.ts ? fmtFull(msg.ts) : msg.time || "";
   var shownAuthor = displayName(msg.author);
+  var saved = S.bookmarks && S.bookmarks.has(msg.id);
+  card.classList.toggle("pinned", !!msg.pinned);
   card.innerHTML =
     '<div class="msg-gutter"><button type="button" class="user-link" data-act="user-card" data-user="' + esc(msg.author) + '" title="@' + esc(msg.author) + '">' + avatarHTML(msg.author) + "</button>" +
     '<span class="msg-hover-time" title="' + esc(full) + '">' + time + "</span></div>" +
     '<div class="msg-main">' +
     '<div class="msg-head"><button type="button" class="msg-author user-link" data-act="user-card" data-user="' + esc(msg.author) + '" title="@' + esc(msg.author) + '">' + esc(shownAuthor) + "</button>" +
+    botBadgeHTML(msg.author) +
     '<span class="msg-ts" title="' + esc(full) + '">' + time + "</span>" +
     '<span class="msg-edited"' + (msg.edited ? "" : " hidden") + ">(edited)</span>" +
+    '<span class="msg-pinned-badge"' + (msg.pinned ? "" : " hidden") + ' title="Pinned in this conversation">' + PIN_SVG + " pinned</span>" +
     '<span class="msg-warn" hidden title="The signature doesn\'t match the sender: this message may not be from ' + esc(msg.author) + '">' + WARN_SVG + " unverified</span></div>" +
     '<div class="msg-body"></div>' +
+    '<div class="msg-poll"></div>' +
+    '<div class="msg-refs"></div>' +
     '<div class="msg-reactions"></div>' +
     '<button type="button" class="msg-thread" data-act="open-thread" hidden></button>' +
     "</div>" +
     '<div class="msg-actions">' +
-    '<button class="btn btn-sm btn-ghost" data-act="react" title="Add reaction">' + REACT_SVG + "</button>" +
-    (ctx === "channel" ? '<button class="btn btn-sm btn-ghost" data-act="reply" title="Reply in thread">' + REPLY_SVG + "</button>" : "") +
-    '<button class="btn btn-sm btn-ghost" data-act="copy" title="Copy">' + COPY_SVG + "</button>" +
-    (isOwn(msg.author)
-      ? '<button class="btn btn-sm btn-ghost" data-act="edit" title="Edit">' + EDIT_SVG + "</button>" +
-        '<button class="btn btn-sm btn-ghost btn-danger-ghost" data-act="delete" title="Delete">' + DEL_SVG + "</button>"
-      : '<button class="btn btn-sm btn-ghost" data-act="report" title="Report to admins">' + FLAG_SVG + "</button>") +
+    (msg._cached
+      ? '<button class="btn btn-sm btn-ghost" data-act="copy-link" title="Copy message link">' + LINK_SVG + "</button>" +
+        '<button class="btn btn-sm btn-ghost" data-act="copy" title="Copy text">' + COPY_SVG + "</button>"
+      : '<button class="btn btn-sm btn-ghost" data-act="react" title="Add reaction">' + REACT_SVG + "</button>" +
+        (ctx === "channel" ? '<button class="btn btn-sm btn-ghost" data-act="reply" title="Reply in thread">' + REPLY_SVG + "</button>" : "") +
+        '<button class="btn btn-sm btn-ghost" data-act="copy-link" title="Copy message link">' + LINK_SVG + "</button>" +
+        (canPinIn(ch) ? '<button class="btn btn-sm btn-ghost' + (msg.pinned ? " active" : "") + '" data-act="pin" title="' + (msg.pinned ? "Unpin message" : "Pin message") + '">' + PIN_SVG + "</button>" : "") +
+        '<button class="btn btn-sm btn-ghost' + (saved ? " active" : "") + '" data-act="bookmark" title="' + (saved ? "Remove from Saved" : "Save message") + '">' + BOOKMARK_SVG + "</button>" +
+        '<button class="btn btn-sm btn-ghost" data-act="copy" title="Copy text">' + COPY_SVG + "</button>" +
+        (isOwn(msg.author)
+          ? '<button class="btn btn-sm btn-ghost" data-act="edit" title="Edit">' + EDIT_SVG + "</button>" +
+            '<button class="btn btn-sm btn-ghost btn-danger-ghost" data-act="delete" title="Delete">' + DEL_SVG + "</button>"
+          : '<button class="btn btn-sm btn-ghost" data-act="report" title="Report to admins">' + FLAG_SVG + "</button>")) +
     "</div>";
   card._msg = msg;
   paintAvatars(card);
@@ -948,6 +1167,7 @@ function renderThreadLink(card, msg) {
 // openMessage decrypts a message: { text, att, verified } or { error:
 // "nokey" (the key hasn't reached this device) | "bad" (can't be opened) }.
 function openMessage(msg, ch) {
+  if (msg && msg._cached) return Promise.resolve(msg._cached);
   var env = E2E.parseEnvelope(msg.content);
   if (!env) return Promise.resolve({ error: "bad" });
   return keyFor(ch.id, env.e).then(function (key) {
@@ -973,6 +1193,7 @@ function openMessage(msg, ch) {
           att: Array.isArray(p.a) ? p.a : [],
           prev: Array.isArray(p.p) ? p.p.slice(0, Media.MAX_PREVIEWS) : [],
           imgs: p.i && typeof p.i === "object" && !Array.isArray(p.i) ? p.i : {},
+          poll: p.poll && typeof p.poll === "object" && !Array.isArray(p.poll) ? p.poll : null,
           verified: verified,
           uuid: r.uuid || "",
           seq: r.seq || 0,
@@ -1021,9 +1242,20 @@ function renderBody(bodyEl, ch) {
     bodyEl._uuid = r.uuid;
     bodyEl._seq = r.seq;
     if (warn) warn.hidden = r.verified;
-    renderMarkdown(bodyEl, r.text, r.imgs);
+    bodyEl._poll = r.poll;
+    if (r.poll && card && card._msg && card._msg.poll) {
+      bodyEl.innerHTML = "";
+      renderPoll(card, ch, r.poll);
+    } else {
+      if (card) {
+        var pb = card.querySelector(".msg-poll");
+        if (pb) pb.innerHTML = "";
+      }
+      renderMarkdown(bodyEl, r.text, r.imgs);
+    }
     renderFiles(bodyEl, r.att);
     renderPreviews(bodyEl, r.prev);
+    if (card) renderRefs(card, r.text);
     return plain;
   });
 }
@@ -1073,6 +1305,19 @@ function renderMarkdown(bodyEl, raw, imgs) {
   bodyEl.querySelectorAll("pre code").forEach(function (code) { hljs.highlightElement(code); });
   collapseLongCode(bodyEl);
   decorateMentions(bodyEl);
+  decorateCustomEmoji(bodyEl);
+  if (window.HytteRefs) {
+    bodyEl.querySelectorAll("a[href]").forEach(function (a) {
+      var ref = HytteRefs.parsePermalink(a.getAttribute("href"), location.origin);
+      if (!ref) return;
+      a.classList.add("msg-permalink");
+      a.removeAttribute("target");
+      a.addEventListener("click", function (ev) {
+        ev.preventDefault();
+        jumpToMessage(ref.id, ref.channel, ref.parent);
+      });
+    });
+  }
   bodyEl.querySelectorAll("img").forEach(function (img) {
     var ext = img.getAttribute("data-ext-src");
     if (ext !== null) {
@@ -1240,7 +1485,7 @@ function showReactionTip(chip, emoji, authors) {
   var tip = reactionTip();
   var names = (authors || []).map(function (a) { return esc(a); }).join(", ");
   tip.innerHTML =
-    '<span class="chat-reaction-tip-emoji">' + esc(emoji) + "</span>" +
+    '<span class="chat-reaction-tip-emoji">' + reactionEmojiHTML(emoji) + "</span>" +
     '<span class="chat-reaction-tip-who">' + names + "</span>";
   tip.hidden = false;
   var r = chip.getBoundingClientRect();
@@ -1288,7 +1533,16 @@ function renderReactions(card, reactions) {
       chip.addEventListener("blur", hideReactionTip);
       var em = document.createElement("span");
       em.className = "chat-reaction-emoji";
-      em.textContent = emoji;
+      var ce = customEmojiFromReaction(emoji);
+      if (ce) {
+        var img = document.createElement("img");
+        img.className = "custom-emoji";
+        img.src = ce.url;
+        img.alt = emoji;
+        em.appendChild(img);
+      } else {
+        em.textContent = emoji;
+      }
       var ct = document.createElement("span");
       ct.className = "chat-reaction-count";
       ct.textContent = authors.length;
@@ -1310,7 +1564,7 @@ function reactionEmoji(ch, epoch, msgId, enc, expectedTag) {
       if (!key) return attempt(i + 1);
       return E2E.decryptReaction(key, msgId, enc).then(function (emoji) {
         // I-8: reject spoofed or malformed reactions whose HMAC tag does not match.
-        if (typeof emoji !== "string" || !emoji || emoji.length > 32 || /[\x00-\x1f\x7f]/.test(emoji)) return null;
+        if (typeof emoji !== "string" || !emoji || emoji.length > 36 || /[\x00-\x1f\x7f]/.test(emoji)) return null;
         if (!expectedTag) return emoji;
         return E2E.reactionTag(key, msgId, emoji).then(function (actualTag) {
           return actualTag === expectedTag ? emoji : null;
@@ -1371,6 +1625,11 @@ function emojiCatalog() {
   if (_emojiCatalog) return _emojiCatalog;
   var seen = new Set();
   var out = [];
+  if (S.customEmoji && S.customEmoji.size) {
+    S.customEmoji.forEach(function (ce) {
+      out.push({ emoji: ":" + ce.name + ":", code: ce.name, custom: ce });
+    });
+  }
   var push = function (code, emoji) {
     if (!emoji || seen.has(emoji)) return;
     seen.add(emoji);
@@ -1410,6 +1669,11 @@ function ensureReactionPicker() {
 function emojiSearch(q) {
   var seen = new Set();
   var out = [];
+  if (S.customEmoji && S.customEmoji.size) {
+    S.customEmoji.forEach(function (ce) {
+      if (ce.name.includes(q)) out.push({ emoji: ":" + ce.name + ":", code: ce.name, custom: ce });
+    });
+  }
   for (var idx = 0; idx < EMOJI_NAMES.length; idx++) {
     var name = EMOJI_NAMES[idx];
     if (!name.includes(q)) continue;
@@ -1440,21 +1704,62 @@ function renderEmojiGrid(query) {
     var b = document.createElement("button");
     b.type = "button";
     b.className = "chat-emoji-pick";
-    b.textContent = e.emoji;
+    if (e.custom) {
+      var img = document.createElement("img");
+      img.className = "custom-emoji";
+      img.src = e.custom.url;
+      img.alt = ":" + e.code + ":";
+      b.appendChild(img);
+    } else {
+      b.textContent = e.emoji;
+    }
     b.title = ":" + e.code + ":";
     b.onmousedown = function (ev) {
       ev.preventDefault();
-      if (reactionTargetId !== null) reactMessage(reactionTargetId, e.emoji);
+      if (emojiPickerOnPick) emojiPickerOnPick(e.emoji);
+      else if (reactionTargetId !== null) reactMessage(reactionTargetId, e.emoji);
       closeReactionPicker();
     };
     grid.appendChild(b);
   });
 }
 
+var emojiPickerOnPick = null;
+var emojiPickerAnchor = null;
+
 function closeReactionPicker() {
   var pick = $("chat-emoji-picker");
   if (pick) pick.hidden = true;
   reactionTargetId = null;
+  emojiPickerOnPick = null;
+  emojiPickerAnchor = null;
+}
+
+function positionEmojiPicker(pick, anchor) {
+  var r = anchor.getBoundingClientRect();
+  var pr = pick.getBoundingClientRect();
+  var left = Math.max(8, Math.min(r.left, window.innerWidth - pr.width - 8));
+  var top = r.bottom + 6;
+  if (top + pr.height > window.innerHeight - 8) top = r.top - pr.height - 6;
+  pick.style.left = left + "px";
+  pick.style.top = Math.max(8, top) + "px";
+}
+
+function toggleEmojiPicker(anchor, onPick) {
+  var pick = ensureReactionPicker();
+  if (!pick.hidden && emojiPickerAnchor === anchor) {
+    closeReactionPicker();
+    return;
+  }
+  reactionTargetId = null;
+  emojiPickerOnPick = onPick;
+  emojiPickerAnchor = anchor;
+  var search = pick.querySelector(".chat-emoji-search");
+  search.value = "";
+  renderEmojiGrid("");
+  pick.hidden = false;
+  positionEmojiPicker(pick, anchor);
+  search.focus();
 }
 
 function toggleReactionPicker(id, anchor) {
@@ -1464,17 +1769,13 @@ function toggleReactionPicker(id, anchor) {
     return;
   }
   reactionTargetId = id;
+  emojiPickerOnPick = null;
+  emojiPickerAnchor = anchor;
   var search = pick.querySelector(".chat-emoji-search");
   search.value = "";
   renderEmojiGrid("");
   pick.hidden = false;
-  var r = anchor.getBoundingClientRect();
-  var pr = pick.getBoundingClientRect();
-  var left = Math.max(8, Math.min(r.left, window.innerWidth - pr.width - 8));
-  var top = r.bottom + 6;
-  if (top + pr.height > window.innerHeight - 8) top = r.top - pr.height - 6;
-  pick.style.left = left + "px";
-  pick.style.top = Math.max(8, top) + "px";
+  positionEmojiPicker(pick, anchor);
   search.focus();
 }
 
@@ -1485,6 +1786,7 @@ function toggleReactionPicker(id, anchor) {
 function onChatMessage(msg) {
   var ch = S.channels.get(msg.channel);
   if (!ch) return;
+  ackIncomingEnvelope(msg);
   indexMsg(msg, ch);
   clearTyper(ch.id, msg.parent || 0, msg.author);
   if (msg.parent) return onReply(ch, msg);
@@ -1492,21 +1794,28 @@ function onChatMessage(msg) {
   ch.lastId = Math.max(ch.lastId || 0, msg.id);
   var viewing = S.current === ch.id && pageVisible();
   var plainP;
-  if (ch.loaded) {
+  if (ch.loaded && !ch.moreAfter) {
     var pane = paneFor(ch);
     var list = pane.querySelector(".msgs");
     var stick = atBottom(pane) || isOwn(msg.author);
     var card = buildMessage(msg, ch, "channel");
-    list.appendChild(card);
+    insertLiveMessageCard(list, card);
     regroup(list);
     if (stick) pane.scrollTop = pane.scrollHeight;
     else if (S.current === ch.id) $("new-below").hidden = false;
     plainP = card._rendered.then(function (plain) {
       if (stick) pane.scrollTop = pane.scrollHeight;
+      upsertCardToOutbox(ch.id, card);
       return plain;
     });
   } else {
-    plainP = plaintextOf(msg, ch);
+    if (ch.loaded && ch.moreAfter && S.current === ch.id) $("new-below").hidden = false;
+    plainP = openMessage(msg, ch).then(function (r) {
+      if (!r.error && S.outbox && S.outbox.hasChannel(ch.id)) {
+        S.outbox.upsertChannelMessage(ch.id, Object.assign({}, msg, r));
+      }
+      return r.error ? null : r.text;
+    });
   }
   if (!isOwn(msg.author) && !viewing) {
     ch.unread = (ch.unread || 0) + 1;
@@ -1581,7 +1890,7 @@ function onReply(ch, msg) {
     var list = body.querySelector(".thread-replies");
     var stick = atBottom(body) || isOwn(msg.author);
     var card = buildMessage(msg, ch, "reply");
-    list.appendChild(card);
+    insertLiveMessageCard(list, card);
     regroup(list);
     if (stick) body.scrollTop = body.scrollHeight;
     plainP = card._rendered.then(function (plain) {
@@ -1618,6 +1927,7 @@ function onReply(ch, msg) {
 function onChatUpdate(msg) {
   var ch = S.channels.get(msg.channel);
   if (!ch) return;
+  if (S.refCache) S.refCache.delete(msg.id);
   var known = S.index && S.index.docs.get(msg.id);
   if (known && known.v !== envVersion(msg)) indexMsg(msg, ch);
   cardsFor(msg.id).forEach(function (card) {
@@ -1625,7 +1935,13 @@ function onChatUpdate(msg) {
     card._msg = Object.assign(card._msg || {}, msg);
     var body = card.querySelector(".msg-body");
     body._msg = card._msg;
-    if (before !== msg.content) renderBody(body, ch);
+    if (before !== msg.content) {
+      renderBody(body, ch).then(function () {
+        if (card.dataset.ctx === "channel") upsertCardToOutbox(ch.id, card);
+      });
+    } else if (card.dataset.ctx === "channel") {
+      upsertCardToOutbox(ch.id, card);
+    }
     card.querySelector(".msg-edited").hidden = !msg.edited;
     renderReactions(card, msg.reactions || {});
     renderThreadLink(card, card._msg);
@@ -1644,6 +1960,11 @@ function onChatThread(root) {
       renderSidebar();
       renderThreadJump();
     }
+  }
+  if (S.outbox) {
+    S.outbox.updateThreadSummary(root.channel, root.id, {
+      replies: root.replies, lastReply: root.lastReply, followers: root.followers,
+    });
   }
   cardsFor(root.id).forEach(function (card) {
     card._msg = Object.assign(card._msg || {}, {
@@ -1665,6 +1986,9 @@ function onChatThread(root) {
 
 function onChatDelete(msg) {
   if (S.index) S.index.remove(msg.id);
+  if (S.outbox) S.outbox.removeMessage(msg.channel, msg.id);
+  if (S.refCache) S.refCache.delete(msg.id);
+  if (S.bookmarks && S.bookmarks.delete(msg.id)) updateSidebarShortcuts();
   [COMPOSERS.main, COMPOSERS.thread].forEach(function (c) {
     if (c.editingId === msg.id) exitEdit(c);
   });
@@ -1712,6 +2036,7 @@ function onChannel(ev) {
 
 function onChannelRemoved(ev) {
   if (S.index) S.index.removeChannel(ev.id);
+  if (S.outbox) S.outbox.removeChannel(ev.id);
   var ch = S.channels.get(ev.id);
   if (!ch) return;
   if (ch.pane) ch.pane.remove();
@@ -1746,6 +2071,14 @@ function onChatError(msg) {
     pendingGiphy = null;
     clearTimeout(p.timer);
     p.reject(new Error("")); // the toast below already reports it
+  }
+  if (S.outboxInFlight && S.outbox) {
+    var qid = S.outboxInFlight;
+    clearTimeout(S.outboxTimer);
+    S.outboxInFlight = null;
+    var failed = S.outbox.setStatus(qid, "failed", msg.message || "Rejected by server");
+    if (failed) refreshOutboxCard(failed);
+    flushOutbox();
   }
   var ch = currentChannel();
   if (ch) ch.loading = false;
@@ -1878,6 +2211,8 @@ function plainPreview(raw) {
 
 function maybeNotify(ch, msg, plain) {
   if (isOwn(msg.author)) return;
+  var st = notifySettings();
+  if (window.NotifyRules && NotifyRules.isMutedNow(st)) return;
   var threadOpen = S.thread && S.thread.root === msg.parent;
   var viewing = pageVisible() && S.current === ch.id && (!msg.parent || threadOpen);
   if (viewing) return;
@@ -1889,7 +2224,6 @@ function maybeNotify(ch, msg, plain) {
     keyword: plain !== null && !!keywordMe(plain),
   });
   if (verdict !== "loud") return;
-  var st = notifySettings();
   if (st.sound && window.Sounds) Sounds.play(st.soundName, st.volume);
   if (!desktopAllowed()) return;
   try {
@@ -1922,29 +2256,37 @@ function maybeNotify(ch, msg, plain) {
 // THREADS
 // ══════════════════════════════════════════════════════════════════════════════
 
-function openThread(ch, rootId) {
-  closeSearchPanel(); // the thread takes the results' place
+function openThread(ch, rootId, opts) {
+  opts = opts || {};
+  closeRightPanels("thread");
   var t = S.thread;
+  if (t && (t.root !== rootId || t.channel !== ch.id) && COMPOSERS.thread && COMPOSERS.thread.editingId === null) {
+    saveComposerDraft(COMPOSERS.thread, t.channel, t.root);
+  }
   var panel = $("thread");
   panel.hidden = false;
   document.body.classList.add("thread-open");
   clearThreadUnread(ch, rootId);
   renderSidebar();
   renderThreadJump();
-  if (t && t.root === rootId && t.channel === ch.id && t.loaded) return;
-  S.thread = { channel: ch.id, root: rootId, more: false, loading: true, loaded: false, followers: [] };
+  if (!opts.forceReload && t && t.root === rootId && t.channel === ch.id && t.loaded) return;
+  S.thread = { channel: ch.id, root: rootId, more: false, moreAfter: false, loading: true, loadingAfter: false, loaded: false, followers: [] };
   $("thread-where").textContent = channelLabel(ch);
   var body = $("thread-body");
   body.innerHTML = '<div class="thread-root"></div><div class="thread-sep"></div><div class="thread-replies msgs"></div>';
   body.onscroll = function () {
     if (body.scrollTop < 120) loadOlderThread();
+    if (S.thread && S.thread.moreAfter && !S.thread.loadingAfter && body.scrollHeight - body.clientHeight - body.scrollTop < 120) {
+      loadNewerThread();
+    }
   };
   var comp = COMPOSERS.thread;
   if (comp.editingId !== null) exitEdit(comp);
   comp.input.placeholder = "Reply in thread…";
+  restoreComposerDraft(comp, ch.id, rootId);
   renderFollow();
   renderTyping();
-  wsSend("history", { channel: ch.id, parent: rootId, limit: S.pageSize });
+  if (!opts.skipLoad) wsSend("history", { channel: ch.id, parent: rootId, limit: S.pageSize });
 }
 
 // loadOlderThread loads the previous page of the open thread's replies.
@@ -1977,6 +2319,7 @@ function onThreadHistory(ch, h) {
   if (!h.before) {
     list.innerHTML = "";
     cards.forEach(function (c) { list.appendChild(c); });
+    appendOutboxCards(list, ch, h.parent);
     t.loaded = true;
     regroup(list);
     var settle = function () { body.scrollTop = body.scrollHeight; };
@@ -2003,6 +2346,9 @@ function renderFollow() {
 }
 
 function closeThreadPanel() {
+  if (S.thread && COMPOSERS.thread && COMPOSERS.thread.editingId === null) {
+    saveComposerDraft(COMPOSERS.thread, S.thread.channel, S.thread.root);
+  }
   S.thread = null;
   $("thread").hidden = true;
   document.body.classList.remove("thread-open");
@@ -2029,6 +2375,8 @@ function makeComposer(slot, kind) {
     '<div class="chat-suggest" hidden></div>' +
     '<textarea class="chat-textarea" rows="1"></textarea>' +
     '<div class="composer-tools">' +
+    '<button type="button" class="btn btn-sm btn-ghost" data-act="new-poll" title="Create encrypted poll (/poll)">' +
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg></button>' +
     (metaFlag("chat-upload")
       ? '<button type="button" class="btn btn-sm btn-ghost" data-act="attach" title="Attach a file">' +
         '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16"><path d="M21.44 11.05l-9.19 9.19a6 6 0 01-8.49-8.49l9.19-9.19a4 4 0 015.66 5.66l-9.2 9.19a2 2 0 01-2.83-2.83l8.49-8.48"/></svg></button>'
@@ -2037,7 +2385,7 @@ function makeComposer(slot, kind) {
     '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg></button>' +
     "</div></div>" +
     (kind === "main"
-      ? '<div class="composer-hint"><b>Enter</b> send · <b>Shift+Enter</b> newline · <b>↑</b> edit last · <b>@</b> mention · <b>:</b> emoji' +
+      ? '<div class="composer-hint"><b>Enter</b> send · <b>Shift+Enter</b> newline · <b>↑</b> edit last · <b>@</b> mention · <b>:</b> emoji · <code>/poll</code>' +
         (metaFlag("giphy-enabled") ? " · <code>/giphy &lt;search&gt;</code>" : "") + "</div>"
       : "") +
     "</div>";
@@ -2062,7 +2410,13 @@ function makeComposer(slot, kind) {
   var input = comp.input;
   input.addEventListener("keydown", function (e) { handleComposerKey(comp, e); });
   input.addEventListener("paste", function (e) { handleComposerPaste(comp, e); });
-  input.addEventListener("input", function () { autosize(input); updateSuggest(comp); sendTyping(comp); schedulePreviews(comp); });
+  input.addEventListener("input", function () {
+    autosize(input);
+    updateSuggest(comp);
+    sendTyping(comp);
+    schedulePreviews(comp);
+    onComposerDraftInput(comp);
+  });
   input.addEventListener("keyup", function (e) {
     if (e.key.startsWith("Arrow") || e.key === "Home" || e.key === "End") {
       if (!suggestOpen(comp)) updateSuggest(comp);
@@ -2161,15 +2515,30 @@ function updateSuggest(comp) {
     matches = mentionCandidates(tok.query);
   } else {
     var q = tok.query;
-    matches = EMOJI_NAMES
-      .filter(function (name) { return name.includes(q); })
+    var customHits = [];
+    if (S.customEmoji && S.customEmoji.size) {
+      S.customEmoji.forEach(function (ce) {
+        if (ce.name.includes(q)) customHits.push(ce);
+      });
+      customHits.sort(function (a, b) {
+        return (a.name.startsWith(q) ? 0 : 1) - (b.name.startsWith(q) ? 0 : 1) || a.name.localeCompare(b.name);
+      });
+    }
+    var stdHits = EMOJI_NAMES
+      .filter(function (name) { return name.includes(q) && (!S.customEmoji || !S.customEmoji.has(name)); })
       .sort(function (a, b) {
         return (a.startsWith(q) ? 0 : 1) - (b.startsWith(q) ? 0 : 1) || a.localeCompare(b);
-      })
-      .slice(0, 8)
-      .map(function (name) {
-        return { insert: EMOJI[name] + " ", label: ":" + name + ":", icon: '<span class="chat-suggest-emoji">' + EMOJI[name] + "</span>" };
       });
+    matches = customHits.slice(0, 6).map(function (ce) {
+      return {
+        insert: ":" + ce.name + ": ",
+        label: ":" + ce.name + ":",
+        note: "custom",
+        icon: '<span class="chat-suggest-emoji"><img class="custom-emoji" src="' + esc(ce.url) + '" alt=":' + esc(ce.name) + ':"></span>',
+      };
+    }).concat(stdHits.slice(0, 8).map(function (name) {
+      return { insert: EMOJI[name] + " ", label: ":" + name + ":", icon: '<span class="chat-suggest-emoji">' + EMOJI[name] + "</span>" };
+    })).slice(0, 8);
   }
   if (!matches.length) {
     closeSuggest(comp);
@@ -2581,8 +2950,14 @@ function schedulePreviews(comp) {
   comp.previewTimer = setTimeout(function () { updatePreviews(comp); }, 600);
 }
 
+function extractExternalLinks(text) {
+  var links = Media.extractLinks(text).links;
+  if (!window.HytteRefs) return links;
+  return links.filter(function (u) { return !HytteRefs.parsePermalink(u, location.origin); });
+}
+
 function updatePreviews(comp) {
-  var links = Media.extractLinks(comp.input.value).links;
+  var links = extractExternalLinks(comp.input.value);
   Object.keys(comp.previews).forEach(function (u) { if (links.indexOf(u) < 0) delete comp.previews[u]; });
   links.forEach(function (u) {
     if (comp.previews[u] || comp.removedPreviews[u]) return;
@@ -2669,16 +3044,17 @@ function previewEntry(url, d) {
 // message's payload for its text.
 function payloadExtras(comp, text, opts) {
   opts = opts || {};
-  if (comp) {
+  if (comp && !opts.offline) {
     clearTimeout(comp.previewTimer);
     updatePreviews(comp);
   }
   var found = Media.extractLinks(text);
-  var waitLoaded = comp ? waitFor(function () {
+  var extLinks = extractExternalLinks(text);
+  var waitLoaded = (comp && !opts.offline) ? waitFor(function () {
     return Object.keys(comp.previews).every(function (u) { return comp.previews[u].state !== "loading"; });
   }, 4000) : Promise.resolve(true);
   return waitLoaded.then(function () {
-    var prev = Promise.all(found.links.filter(function (u) {
+    var prev = Promise.all(extLinks.filter(function (u) {
       var p = comp && comp.previews[u];
       return p && (p.state === "ready" || p.state === "kept");
     }).map(function (u) {
@@ -2687,7 +3063,7 @@ function payloadExtras(comp, text, opts) {
     }));
     var imgs = {};
     var have = opts.imgs || {};
-    var allowFetch = previewsOn() || opts.giphy;
+    var allowFetch = !opts.offline && (previewsOn() || opts.giphy);
     var caps = found.images.map(function (u) {
       if (validAttachment(have[u])) { imgs[u] = have[u]; return null; }
       if (!allowFetch) return null;
@@ -2947,11 +3323,30 @@ function send(comp) {
   }
   var payload = composePayload(comp, txt);
   if (!payload.t && !payload.a.length) return;
-  if (!ws || ws.readyState !== WebSocket.OPEN) {
+  var online = wsOnline() && S.helloSeen;
+  if (!online && (comp.editingId !== null || (!comp.pending.length && giphyCommand(txt) !== null))) {
     toast("Not connected — try again in a moment", "error");
     return;
   }
   closeSuggest(comp);
+
+  if (!online) {
+    comp.sending = true;
+    payloadExtras(comp, payload.t, { offline: true })
+      .then(function (extra) {
+        enqueueOfflineMessage(t.ch, t.parent, Object.assign(payload, extra));
+        input.value = "";
+        clearComposerDraft(t.ch.id, t.parent);
+        autosize(input);
+        comp.pending = [];
+        renderAttachments(comp);
+        resetPreviews(comp);
+        input.focus();
+      })
+      .catch(function (err) { if (err && err.message) toast(err.message, "error"); })
+      .then(function () { comp.sending = false; });
+    return;
+  }
 
   if (comp.editingId !== null) {
     var id = comp.editingId;
@@ -2972,6 +3367,17 @@ function send(comp) {
       .catch(function (err) { toast(err.message, "error"); })
       .then(function () { comp.sending = false; });
     return;
+  }
+
+  if (comp.editingId === null && !comp.pending.length && window.HyttePolls) {
+    var pollCmd = HyttePolls.parsePollCommand(txt);
+    if (pollCmd) {
+      input.value = "";
+      clearComposerDraft(t.ch.id, t.parent);
+      autosize(input);
+      openPollModal(comp, pollCmd);
+      return;
+    }
   }
 
   var broadcast = hasBroadcastMention(txt);
@@ -3015,6 +3421,7 @@ function send(comp) {
         if (!content) { input.focus(); return; }
         wsSend("newMessage", { channel: t.ch.id, parent: t.parent, content: content });
         input.value = "";
+        clearComposerDraft(t.ch.id, t.parent);
         autosize(input);
         comp.pending = [];
         renderAttachments(comp);
@@ -3164,7 +3571,10 @@ function keyFor(chId, epoch) {
 
 function isChannelMember(ch, name) {
   if (!ch || !name) return false;
-  if (ch.kind === "channel") return S.users.has(name);
+  if (ch.kind === "channel") {
+    if (isBotUser(name)) return (ch.bots || []).indexOf(name) >= 0;
+    return S.users.has(name);
+  }
   return (ch.members || []).indexOf(name) >= 0;
 }
 
@@ -3172,7 +3582,7 @@ function isChannelMember(ch, name) {
 // Skips members whose identity key changed until explicitly approved (HYT-01b),
 // unless includeChanged is true.
 function memberRecipients(ch, includeChanged) {
-  var names = ch.kind === "channel" ? Array.from(S.users.keys()) : (ch.members || []);
+  var names = channelMemberNames(ch);
   var out = [];
   names.forEach(function (n) {
     if (!includeChanged && n !== S.me && keyChanged(n)) return;
@@ -3248,14 +3658,17 @@ function readyKey(ch) {
 
 function onChannelKeys(ev) {
   var changed = addWrapped(ev.keys || []);
-  if (changed.length) retryPendingIndex();
+  if (changed.size) retryPendingIndex();
   changed.forEach(function (id) {
     var ch = S.channels.get(id);
     if (!ch) return;
-    rerenderChannel(ch);
+    rerenderChannel(ch).then(function () {
+      if (ch.pane) saveChannelHistoryToOutbox(ch.id, Array.from(ch.pane.querySelectorAll(".msgs > .msg:not(.msg-pending)")));
+    });
     if (S.current === id) renderHeader();
   });
   scheduleFulfil();
+  if (changed.size) flushOutbox();
 }
 
 function onKeyRequests(ev) {
@@ -3775,7 +4188,26 @@ function levelOptions(selected) {
 function openNotifySettings() {
   if (!S.notify) { loadNotify(); toast("Loading settings…", "info"); return; }
   var st = notifySettings();
+  var qh = st.quietHours || { enabled: false, start: "22:00", end: "08:00", tz: detectedTZ() };
+  var dndActive = st.dndUntil > Date.now();
+  var dndText = dndActive ? "Paused until " + fmtFull(st.dndUntil) : "Not paused";
   var html = '<div class="mfa notify">' +
+    '<section class="mfa-section"><div class="mfa-row"><div><b>Do Not Disturb</b><div class="mfa-sub" id="dnd-status-text">' + esc(dndText) + "</div></div>" +
+    (dndActive ? '<button type="button" class="btn btn-sm btn-accent" data-act="dnd-preset" data-mins="0">Resume</button>' : "") +
+    '</div><div class="dnd-presets">' +
+    '<button type="button" class="btn btn-sm" data-act="dnd-preset" data-mins="30">30 min</button>' +
+    '<button type="button" class="btn btn-sm" data-act="dnd-preset" data-mins="60">1 hour</button>' +
+    '<button type="button" class="btn btn-sm" data-act="dnd-preset" data-mins="240">4 hours</button>' +
+    '<button type="button" class="btn btn-sm" data-act="dnd-preset" data-mins="tomorrow">Until tomorrow 9:00</button>' +
+    '<input type="hidden" name="dndUntil" value="' + Number(st.dndUntil || 0) + '"></div></section>' +
+
+    '<section class="mfa-section"><label class="modal-check"><input type="checkbox" name="qhEnabled"' + (qh.enabled ? " checked" : "") + "><span>Quiet hours (daily schedule)</span></label>" +
+    '<div class="qh-row">' +
+    '<label class="auth-field"><span>From</span><input class="auth-input" type="time" name="qhStart" value="' + esc(qh.start || "22:00") + '"></label>' +
+    '<label class="auth-field"><span>To</span><input class="auth-input" type="time" name="qhEnd" value="' + esc(qh.end || "08:00") + '"></label>' +
+    '<label class="auth-field"><span>Timezone</span><input class="auth-input" type="text" name="qhTZ" maxlength="64" value="' + esc(qh.tz || detectedTZ()) + '" placeholder="UTC"></label>' +
+    "</div><p class=\"modal-note\">Desktop sounds, popups, and Web Push wakeups are paused during Do Not Disturb and Quiet Hours.</p></section>" +
+
     '<section class="mfa-section"><label class="auth-field"><span>Desktop notifications (open tab)</span>' +
     '<select class="auth-input" name="desktop">' + levelOptions(st.desktop) + "</select></label>" +
     '<div class="mfa-row" id="desktop-status"><div class="mfa-sub">' + esc(desktopStatusText()) + "</div>" +
@@ -3800,9 +4232,17 @@ function openNotifySettings() {
     if (!f) return;
     var list = NotifyRules.parseKeywords(f.keywords.value);
     return sealKeywords(list).then(function (sealed) {
+      var qhEnabled = !!f.qhEnabled.checked;
       var next = {
         desktop: f.desktop.value, push: f.push.value, sound: f.sound.checked,
         soundName: f.soundName.value, volume: Number(f.volume.value), keywords: sealed,
+        dndUntil: Number(f.dndUntil.value) || 0,
+        quietHours: {
+          enabled: qhEnabled,
+          start: f.qhStart.value || "22:00",
+          end: f.qhEnd.value || "08:00",
+          tz: (f.qhTZ.value || "").trim(),
+        },
       };
       return apiPost("/notify", next).then(function () {
         S.keywords = list;
@@ -4217,6 +4657,10 @@ function convMenuItems(ch) {
   items.push(["members", "Members"]);
   var own = S.notify && S.notify.channels[ch.id];
   items.push(["channel-notify", "Notifications: " + (own ? NOTIFY_LABELS[own] : "Default")]);
+  if (ch.kind !== "channel" || S.admin) {
+    var ret = window.HytteSessions && HytteSessions.fmtRetention(ch.retentionSeconds);
+    items.push(["set-retention", "Message retention: " + (ret || "Off")]);
+  }
   if (dmPeer(ch)) items.push(["verify-dm", "Safety number"]);
   items.push(["export", "Export (JSON)"]);
   if (ch.kind === "private" || ch.kind === "group") items.push(["leave", "Leave", "danger"]);
@@ -4234,7 +4678,7 @@ function openConvMenu() {
 }
 
 function showMembers(ch) {
-  var names = ch.kind === "channel" ? Array.from(S.users.keys()) : (ch.members || []).slice();
+  var names = channelMemberNames(ch);
   names.sort(function (a, b) { return displayName(a).localeCompare(displayName(b)); });
   var html = '<div class="people-list">' + names.map(function (n) {
     var shown = displayName(n);
@@ -4245,7 +4689,7 @@ function showMembers(ch) {
       : "";
     return '<div class="people-row">' + avatarHTML(n, "avatar-xs") + presenceDot(n) +
       '<button type="button" class="user-link" data-act="user-card" data-user="' + esc(n) + '">' + esc(shown) + handle + (n === S.me ? " (you)" : "") +
-      '</button><span class="people-status">' + esc(S.users.get(n) || "offline") + "</span>" + verify + "</div>";
+      "</button>" + botBadgeHTML(n) + '<span class="people-status">' + esc(S.users.get(n) || "offline") + "</span>" + verify + "</div>";
   }).join("") + "</div>";
   dialog(channelLabel(ch) + " · " + names.length + (names.length === 1 ? " member" : " members"), html, null);
 }
@@ -4267,9 +4711,13 @@ function showUserCard(name) {
   else trust = '<p class="modal-note">Compare this safety number in person or on a call to be sure your messages reach the right person.</p>';
 
   var fullLine = p.nickname && p.fullName ? '<div class="user-card-fullname">' + esc(p.fullName) + "</div>" : "";
+  var curSt = activeUserStatus(name);
+  var customStLine = curSt
+    ? '<div class="user-card-custom-status">' + (curSt.emoji ? statusEmojiHTML(curSt.emoji) + (curSt.text ? " " : "") : "") + esc(curSt.text) + "</div>"
+    : "";
   var safetySlot = !me && meKey && hasKey ? '<div class="user-card-safety" id="user-card-safety"></div>' : "";
   var actions = me
-    ? '<div class="user-card-actions"><button type="button" class="btn btn-accent" data-act="profile">Edit profile</button></div>'
+    ? '<div class="user-card-actions"><button type="button" class="btn" data-act="set-status">Set status</button><button type="button" class="btn btn-accent" data-act="profile">Edit profile</button></div>'
     : '<div class="user-card-actions">' +
       '<button type="button" class="btn" data-act="dm-user" data-user="' + esc(name) + '">Message</button>' +
       (hasKey ? '<button type="button" class="btn btn-accent" data-act="toggle-verify" data-user="' + esc(name) + '">' +
@@ -4277,7 +4725,7 @@ function showUserCard(name) {
       "</div>";
   var html =
     '<div class="user-card">' + avatarHTML(name, "avatar-lg") +
-    '<div><div class="user-card-name">' + esc(shown) + "</div>" + fullLine +
+    '<div><div class="user-card-name">' + esc(shown) + botBadgeHTML(name) + "</div>" + fullLine + customStLine +
     '<div class="user-card-status"><span class="auth-mono">@' + esc(name) + "</span> · " + presenceDot(name) + " " + esc(status) + "</div></div></div>" +
     trust + safetySlot + actions;
   dialog(shown, html, null);
@@ -4675,6 +5123,7 @@ function initProfileModal() {
 
 function noteFlags(u) {
   if (u.admin) S.admins.add(u.name); else S.admins.delete(u.name);
+  if (u.bot) S.bots.add(u.name); else S.bots.delete(u.name);
   if (u.deleted) S.deleted.add(u.name); else S.deleted.delete(u.name);
 }
 
@@ -4721,7 +5170,8 @@ function reportMessage(card) {
 var adminTab = "users";
 var lastAdminState = null;
 var smtpDraft = null;
-var ADMIN_TABS = [["users", "Users"], ["channels", "Channels"], ["reports", "Reports"], ["settings", "Settings"], ["audit", "Audit log"]];
+var oidcDraft = null;
+var ADMIN_TABS = [["users", "Users"], ["bots", "Bots"], ["channels", "Channels"], ["reports", "Reports"], ["storage", "Storage"], ["settings", "Settings"], ["audit", "Audit log"]];
 
 function adminGet() {
   return fetch("/admin/state", { credentials: "same-origin", cache: "no-store" }).then(function (r) {
@@ -4747,6 +5197,7 @@ function openAdmin(tab) {
       dialog("Admin", html, null, "Close", "large");
     }
     if (adminTab === "reports") verifyAdminReports(st.reports);
+    if (adminTab === "storage") loadAdminStorage();
   }).catch(function (err) { toast(err.message, "error"); });
 }
 
@@ -4758,7 +5209,8 @@ function adminBtn(act, label, data, danger) {
 var ADMIN_VIEWS = {
   users: function (st) {
     var smtpOn = !!(st.smtp && st.smtp.configured);
-    var rows = st.users.map(function (u) {
+    var humanUsers = (st.users || []).filter(function (u) { return !u.bot; });
+    var rows = humanUsers.map(function (u) {
       var me = u.name === S.me;
       var tags = (u.owner ? '<span class="admin-tag">owner</span>' : "") +
         (u.admin ? '<span class="admin-tag">admin</span>' : "") +
@@ -4786,8 +5238,67 @@ var ADMIN_VIEWS = {
         '<div class="admin-sub">' + tags + emailInfo + "joined " + esc(fmtDate(u.createdAt)) + "</div></div></div>" +
         '<div class="admin-acts">' + acts.join("") + "</div></div>";
     }).join("");
-    return '<div class="admin-bar"><span class="admin-sub">' + st.users.length + " accounts</span>" +
-      adminBtn("admin-create-user", "Add user", {}) + "</div>" + rows;
+    var invites = st.invites || [];
+    var invRows = invites.map(function (iv) {
+      var now = Math.floor(Date.now() / 1000);
+      var revoked = iv.revokedAt > 0;
+      var expired = !revoked && iv.expiresAt > 0 && now > iv.expiresAt;
+      var maxed = !revoked && iv.maxUses > 0 && iv.useCount >= iv.maxUses;
+      var active = !revoked && !expired && !maxed;
+      var status = revoked ? '<span class="admin-tag warn">revoked</span>'
+        : expired ? '<span class="admin-tag warn">expired</span>'
+        : maxed ? '<span class="admin-tag">limit reached</span>'
+        : '<span class="admin-tag">active</span>';
+      var uses = iv.useCount + (iv.maxUses > 0 ? " / " + iv.maxUses : "") + " used";
+      var exp = iv.expiresAt > 0 ? " · expires " + fmtDate(iv.expiresAt) : "";
+      return '<div class="admin-row' + (active ? "" : " muted") + '"><div><b>' + esc(iv.label || "Invite #" + iv.id) + "</b> " + status +
+        '<div class="admin-sub">' + esc(uses + exp) + (iv.createdBy ? " · by " + esc(iv.createdBy) : "") + "</div></div>" +
+        '<div class="admin-acts">' + (active ? adminBtn("admin-invite-revoke", "Revoke", { id: iv.id }, true) : "") + "</div></div>";
+    }).join("");
+    var inviteSection =
+      '<div class="admin-smtp" style="margin-top:16px"><div class="admin-bar"><div><b>Reusable invite links</b>' +
+      '<div class="admin-sub">Share one link to let multiple people create accounts even when open sign-up is off.</div></div>' +
+      adminBtn("admin-invite-create", "New invite link", {}) + "</div>" +
+      (invRows || '<p class="modal-note">No invite links yet.</p>') + "</div>";
+    return '<div class="admin-bar"><span class="admin-sub">' + humanUsers.length + " accounts</span>" +
+      adminBtn("admin-create-user", "Add user", {}) + "</div>" + rows + inviteSection;
+  },
+
+  bots: function (st) {
+    var bots = st.bots || [];
+    var rows = bots.map(function (b) {
+      var keyStatus = b.keyId > 0
+        ? '<span class="admin-tag">E2E key #' + b.keyId + "</span>"
+        : '<span class="admin-tag warn">awaiting hytte-bot init</span>';
+      var disTag = b.disabled ? ' <span class="admin-tag warn">disabled</span>' : "";
+      var chLabels = (b.channels || []).map(function (c) {
+        return (c.kind === "private" ? "🔒 " : "#") + c.name;
+      });
+      var chText = chLabels.length ? esc(chLabels.join(", ")) : "<em>no channels assigned</em>";
+      var activeTokens = (b.tokens || []).filter(function (t) { return !t.revokedAt; });
+      var tokRows = activeTokens.map(function (t) {
+        var used = t.lastUsedAt > 0 ? " · last used " + fmtDate(t.lastUsedAt) : " · never used";
+        return '<div class="bot-token-row"><span class="auth-mono">' + esc(t.name) + "</span>" +
+          '<span class="admin-sub">created ' + esc(fmtDate(t.createdAt) + used) + "</span>" +
+          adminBtn("admin-bot-token-revoke", "Revoke", { id: t.id }, true) + "</div>";
+      }).join("");
+      var acts = [
+        adminBtn("admin-bot-channels", "Channels", { id: b.id, name: b.username }),
+        adminBtn("admin-bot-token-new", "New token", { id: b.id, name: b.username }),
+        adminBtn("admin-user", b.disabled ? "Enable" : "Disable", { id: b.id, op: b.disabled ? "enable" : "disable", name: b.username, admin: "0" }),
+        adminBtn("admin-user", "Delete", { id: b.id, op: "delete", name: b.username, admin: "0" }, true),
+      ];
+      return '<div class="admin-row bot-admin-row"><div class="admin-who">' + avatarHTML(b.username, "avatar-xs") +
+        "<div><b>" + esc(b.fullName || b.username) + '</b> <span class="bot-badge">BOT</span>' +
+        (b.fullName ? ' <small class="people-handle">@' + esc(b.username) + "</small>" : "") + " " + keyStatus + disTag +
+        '<div class="admin-sub">Channels: ' + chText + " · created " + esc(fmtDate(b.createdAt)) + "</div>" +
+        (tokRows ? '<div class="bot-token-list">' + tokRows + "</div>" : '<div class="admin-sub">No active tokens</div>') +
+        '</div></div><div class="admin-acts">' + acts.join("") + "</div></div>";
+    }).join("");
+    return '<div class="admin-bar"><div><b>Bot accounts</b>' +
+      '<div class="admin-sub">Bots have their own X25519/Ed25519 keys and only receive wrapped channel keys for conversations you explicitly assign.</div></div>' +
+      adminBtn("admin-bot-create", "Create bot", {}) + "</div>" +
+      (rows || '<p class="modal-note">No bots yet. Create one for CI notifications or webhook bridges (<code>hytte-bot</code>).</p>');
   },
 
   channels: function (st) {
@@ -4827,6 +5338,10 @@ var ADMIN_VIEWS = {
           : '<div class="admin-sub">' + (r.resolution === "removed" ? "Removed" : "Dismissed") + " by " + esc(r.resolvedBy) + " · " + esc(relTime(r.resolvedAt * 1000)) + "</div>") +
         "</div>";
     }).join("");
+  },
+
+  storage: function () {
+    return '<div id="admin-storage-box"><p class="modal-note">Loading storage usage…</p></div>';
   },
 
   settings: function (st) {
@@ -4886,7 +5401,13 @@ var ADMIN_VIEWS = {
         [["off", "Optional"], ["on", "Required"]]) +
       row("broadcast", "@channel, @all, @here", "Whose mentions of everyone notify people.", s.broadcast,
         [["everyone", "Everyone"], ["admins", "Admins only"]]) +
-      smtpBox;
+      row("pinning", "Pinning messages", "Who can pin and unpin messages in public channels.", s.pinning || "everyone",
+        [["everyone", "Everyone"], ["admins", "Admins only"]]) +
+      row("custom_emoji", "Custom server emoji", "Who can upload new custom emoji for this server.", s.customEmoji || "admins",
+        [["admins", "Admins only"], ["everyone", "Everyone"]]) +
+      smtpBox +
+      renderAdminOIDCBox(st) +
+      renderAdminBrandingBox(st);
   },
 
   audit: function (st) {
@@ -5352,7 +5873,7 @@ var lastQuery = null;
 function searchOpen() { return !$("search-panel").hidden; }
 
 function openSearchPanel() {
-  if (S.thread) { var ch = currentChannel(); if (ch) go(ch); } // the results take the thread's place
+  closeRightPanels("search");
   $("search-panel").hidden = false;
   document.body.classList.add("search-open");
 }
@@ -5463,40 +5984,12 @@ function renderResults(res, p) {
   paintAvatars(box);
 }
 
-// revealMessage opens a message in its conversation (or thread), loading
-// older pages until it's there, and highlights it.
+// revealMessage opens a message in its conversation (or thread) using
+// jumpToMessage (server context window when needed) and highlights it.
 function revealMessage(chId, id, parent) {
-  var ch = S.channels.get(chId);
-  if (!ch) return;
   if (parent) closeSearchPanel();
   else if (window.innerWidth < 1100) closeSearchPanel();
-  go(ch, parent || 0);
-  var tries = 0;
-  var tick = function () {
-    tries++;
-    var scope = parent ? $("thread-body") : ch.pane;
-    var card = scope && scope.querySelector('.msg[data-id="' + id + '"]');
-    if (card) {
-      card.scrollIntoView({ block: "center" });
-      card.classList.remove("flash");
-      void card.offsetWidth;
-      card.classList.add("flash");
-      return;
-    }
-    if (tries > 600) return toast("Couldn't find that message any more", "error");
-    if (parent) {
-      var th = S.thread;
-      if (th && th.loaded && !th.loading) {
-        if (!th.more) return toast("Couldn't find that message any more", "error");
-        loadOlderThread();
-      }
-    } else if (ch.loaded && !ch.loading) {
-      if (!ch.more) return toast("Couldn't find that message any more", "error");
-      loadHistory(ch, true);
-    }
-    setTimeout(tick, 120);
-  };
-  setTimeout(tick, 60);
+  jumpToMessage(id, chId, parent || 0);
 }
 
 // ── Autocomplete for from: and in: ──────────────────────────────────────────
@@ -5585,12 +6078,2309 @@ function initSearch() {
   });
   input.addEventListener("blur", function () { setTimeout(closeSearchSuggest, 150); });
   document.addEventListener("keydown", function (e) {
-    if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "k") {
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      openSwitcher();
+    } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && e.key.toLowerCase() === "f") {
       e.preventDefault();
       input.focus();
       input.select();
     }
   });
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// PHASE 1: PERMALINKS, JUMP MARKS, PINS, BOOKMARKS, ACTIVITY, SWITCHER, DRAFTS
+// ══════════════════════════════════════════════════════════════════════════════
+
+function closeRightPanels(except) {
+  if (except !== "thread" && S.thread) {
+    closeThreadPanel();
+    var cur = currentChannel();
+    if (cur && /\/t\/\d+$/.test(location.hash)) history.replaceState(null, "", hashFor(cur));
+  }
+  if (except !== "search" && searchOpen()) closeSearchPanel();
+  ["pins", "saved", "activity"].forEach(function (name) {
+    if (name === except) return;
+    var p = $(name + "-panel");
+    if (p) p.hidden = true;
+  });
+  if (except === "pins" || except === "saved" || except === "activity") {
+    S.activeDrawer = except;
+    document.body.classList.add("drawer-open");
+  } else {
+    S.activeDrawer = null;
+    document.body.classList.remove("drawer-open");
+  }
+  renderHeader();
+  updateSidebarShortcuts();
+}
+
+function flashCard(card) {
+  if (!card) return;
+  card.scrollIntoView({ block: "center" });
+  card.classList.remove("flash");
+  void card.offsetWidth;
+  card.classList.add("flash");
+}
+
+function jumpToMessage(msgId, chId, parentId) {
+  msgId = Number(msgId) || 0;
+  chId = Number(chId) || 0;
+  parentId = Number(parentId) || 0;
+  if (!msgId) return;
+  if (window.innerWidth < 1100 && S.activeDrawer) closeRightPanels(null);
+  var ch = chId ? S.channels.get(chId) : null;
+  if (ch) {
+    if (parentId) {
+      if (S.thread && S.thread.channel === ch.id && S.thread.root === parentId && S.thread.loaded) {
+        var existingReply = $("thread-body").querySelector('.msg[data-id="' + msgId + '"]');
+        if (existingReply) {
+          openChannel(ch);
+          flashCard(existingReply);
+          return;
+        }
+      }
+    } else if (ch.loaded && ch.pane) {
+      var existing = ch.pane.querySelector('.msg[data-id="' + msgId + '"]');
+      if (existing) {
+        openChannel(ch);
+        history.replaceState(null, "", hashFor(ch));
+        flashCard(existing);
+        return;
+      }
+    }
+  }
+  wsSend("messageContext", { id: msgId, half: 25 });
+}
+
+function onMessageContext(ev) {
+  if (ev.unavailable) {
+    toast("That message is no longer available", "error");
+    return;
+  }
+  var ch = S.channels.get(ev.channel);
+  if (!ch) {
+    toast("You don't have access to that conversation", "error");
+    return;
+  }
+  indexMessages((ev.root ? [ev.root] : []).concat(ev.messages || []), ch);
+  if (ev.parent) {
+    openChannel(ch);
+    openThread(ch, ev.parent, { skipLoad: true, forceReload: true });
+    var t = S.thread;
+    t.loading = false;
+    t.more = !!ev.moreBefore;
+    t.moreAfter = !!ev.moreAfter;
+    t.loaded = true;
+    var tbody = $("thread-body");
+    var tlist = tbody.querySelector(".thread-replies");
+    if (ev.root) {
+      var rootWrap = tbody.querySelector(".thread-root");
+      rootWrap.innerHTML = "";
+      rootWrap.appendChild(buildMessage(ev.root, ch, "root"));
+      t.followers = ev.root.followers || [];
+      var rn = ev.root.replies || 0;
+      tbody.querySelector(".thread-sep").innerHTML = "<span>" + rn + (rn === 1 ? " reply" : " replies") + "</span>";
+      renderFollow();
+    }
+    var rcards = (ev.messages || []).map(function (m) { return buildMessage(m, ch, "reply"); });
+    tlist.innerHTML = "";
+    rcards.forEach(function (c) { tlist.appendChild(c); });
+    regroup(tlist);
+    history.replaceState(null, "", hashFor(ch, ev.parent));
+    var rtarget = tbody.querySelector('.msg[data-id="' + ev.target + '"]');
+    var settleReply = function () { flashCard(rtarget); };
+    settleReply();
+    Promise.all(rcards.map(function (c) { return c._rendered; })).then(settleReply);
+    return;
+  }
+
+  openChannel(ch, { skipLoad: true });
+  closeThreadPanel();
+  ch.loading = false;
+  ch.loadingAfter = false;
+  ch.more = !!ev.moreBefore;
+  ch.moreAfter = !!ev.moreAfter;
+  ch.loaded = true;
+  var pane = paneFor(ch);
+  var list = pane.querySelector(".msgs");
+  var start = pane.querySelector(".pane-start");
+  start.hidden = ch.more;
+  start.innerHTML = startText(ch);
+  var cards = (ev.messages || []).map(function (m) { return buildMessage(m, ch, "channel"); });
+  list.innerHTML = "";
+  cards.forEach(function (c) { list.appendChild(c); });
+  regroup(list);
+  $("new-below").hidden = !ch.moreAfter;
+  history.replaceState(null, "", hashFor(ch));
+  var target = list.querySelector('.msg[data-id="' + ev.target + '"]');
+  var settle = function () { flashCard(target); };
+  settle();
+  Promise.all(cards.map(function (c) { return c._rendered; })).then(settle);
+}
+
+function loadHistoryAfter(ch) {
+  if (!ch || !ch.moreAfter || ch.loadingAfter || !ch.pane) return;
+  var msgs = ch.pane.querySelectorAll(".msgs .msg");
+  var last = msgs[msgs.length - 1];
+  if (!last) return;
+  ch.loadingAfter = true;
+  if (!wsSend("historyAfter", { channel: ch.id, after: Number(last.dataset.id), limit: S.pageSize })) ch.loadingAfter = false;
+}
+
+function loadNewerThread() {
+  var th = S.thread;
+  if (!th || !th.moreAfter || th.loadingAfter) return;
+  var msgs = $("thread-body").querySelectorAll(".thread-replies .msg");
+  var last = msgs[msgs.length - 1];
+  if (!last) return;
+  th.loadingAfter = true;
+  if (!wsSend("historyAfter", { channel: th.channel, parent: th.root, after: Number(last.dataset.id), limit: S.pageSize })) th.loadingAfter = false;
+}
+
+function onHistoryAfter(ev) {
+  var ch = S.channels.get(ev.channel);
+  if (!ch) return;
+  indexMessages(ev.messages || [], ch);
+  if (ev.parent) {
+    var t = S.thread;
+    if (!t || t.channel !== ch.id || t.root !== ev.parent) return;
+    t.loadingAfter = false;
+    t.moreAfter = !!ev.more;
+    var list = $("thread-body").querySelector(".thread-replies");
+    (ev.messages || []).forEach(function (m) {
+      if (!list.querySelector('.msg[data-id="' + m.id + '"]')) list.appendChild(buildMessage(m, ch, "reply"));
+    });
+    regroup(list);
+    return;
+  }
+  ch.loadingAfter = false;
+  ch.moreAfter = !!ev.more;
+  var pane = paneFor(ch);
+  var clist = pane.querySelector(".msgs");
+  (ev.messages || []).forEach(function (m) {
+    if (!clist.querySelector('.msg[data-id="' + m.id + '"]')) clist.appendChild(buildMessage(m, ch, "channel"));
+  });
+  regroup(clist);
+  if (!ch.moreAfter && S.current === ch.id && atBottom(pane)) $("new-below").hidden = true;
+}
+
+// ── Inline Jump-Mark Reference Cards (Phase 1.1) ────────────────────────────
+
+function fetchRefMessage(id) {
+  id = Number(id);
+  if (!id) return Promise.resolve({ unavailable: true });
+  if (S.refCache.has(id)) return S.refCache.get(id);
+  var p = new Promise(function (resolve) {
+    var list = S.refPending.get(id);
+    if (!list) {
+      list = [];
+      S.refPending.set(id, list);
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        S.refPending.delete(id);
+        resolve({ unavailable: true });
+        return;
+      }
+      ws.send(JSON.stringify({ type: "getMessage", content: { id: id } }));
+      setTimeout(function () {
+        var waiters = S.refPending.get(id);
+        if (!waiters) return;
+        S.refPending.delete(id);
+        waiters.forEach(function (fn) { fn({ unavailable: true }); });
+      }, 8000);
+    }
+    list.push(resolve);
+  });
+  S.refCache.set(id, p);
+  return p;
+}
+
+function onRefMessage(ev) {
+  var waiters = S.refPending.get(ev.id);
+  if (!waiters) return;
+  S.refPending.delete(ev.id);
+  var res = ev.unavailable || !ev.message ? { unavailable: true } : { message: ev.message };
+  if (res.unavailable) S.refCache.delete(ev.id);
+  waiters.forEach(function (fn) { fn(res); });
+}
+
+function renderRefs(card, plainText) {
+  var box = card.querySelector(".msg-refs");
+  if (!box) return;
+  if (!window.HytteRefs || !plainText) {
+    box.innerHTML = "";
+    return;
+  }
+  var refs = HytteRefs.extractPermalinks(plainText, location.origin);
+  var selfId = Number(card.dataset.id);
+  refs = refs.filter(function (r) { return r.id !== selfId; });
+  if (!refs.length) {
+    box.innerHTML = "";
+    return;
+  }
+  var seq = (box._seq || 0) + 1;
+  box._seq = seq;
+  box.innerHTML = "";
+  refs.forEach(function (ref) {
+    var holder = el("div", "msg-ref msg-ref-loading");
+    holder.textContent = "Loading referenced message…";
+    box.appendChild(holder);
+    fetchRefMessage(ref.id).then(function (res) {
+      if (box._seq !== seq) return;
+      if (res.unavailable || !res.message) {
+        holder.className = "msg-ref msg-ref-unavail";
+        holder.textContent = "Referenced message unavailable";
+        return;
+      }
+      var m = res.message;
+      var ch = S.channels.get(m.channel);
+      if (!ch) {
+        holder.className = "msg-ref msg-ref-unavail";
+        holder.textContent = "Referenced message unavailable";
+        return;
+      }
+      return openMessage(m, ch).then(function (dec) {
+        if (box._seq !== seq) return;
+        holder.className = "msg-ref";
+        holder.innerHTML = "";
+        var head = el("div", "msg-ref-head");
+        var who = el("span", "msg-ref-author");
+        who.innerHTML = avatarHTML(m.author, "avatar-xs") + "<b>" + esc(displayName(m.author)) + "</b>";
+        head.appendChild(who);
+        head.appendChild(el("span", "msg-ref-where", channelLabel(ch) + (m.parent ? " · thread" : "")));
+        if (m.ts) {
+          var ts = el("span", "msg-ref-time", fmtDay(m.ts) + " " + fmtTime(m.ts));
+          ts.title = fmtFull(m.ts);
+          head.appendChild(ts);
+        }
+        var jump = el("button", "btn btn-sm btn-ghost msg-ref-jump", "Jump →");
+        jump.type = "button";
+        jump.dataset.act = "jump-ref";
+        jump.dataset.channel = String(m.channel);
+        jump.dataset.parent = String(m.parent || 0);
+        jump.dataset.id = String(m.id);
+        head.appendChild(jump);
+        holder.appendChild(head);
+
+        var snip = el("div", "msg-ref-text");
+        if (dec.error) {
+          snip.classList.add("muted");
+          snip.textContent = dec.error === "nokey"
+            ? "🔒 Encrypted message (key not on this device)"
+            : "⚠ Referenced message can't be decrypted";
+        } else {
+          var preview = window.NotifyRules ? NotifyRules.preview(dec.text, 240) : String(dec.text || "").slice(0, 240);
+          if (preview) {
+            snip.textContent = preview;
+          } else if (dec.att && dec.att.length) {
+            snip.classList.add("muted");
+            snip.textContent = "📎 " + dec.att.length + (dec.att.length === 1 ? " attachment" : " attachments");
+          } else {
+            snip.classList.add("muted");
+            snip.textContent = "(empty message)";
+          }
+          if (preview && dec.att && dec.att.length) {
+            var attNote = el("span", "msg-ref-att", " · 📎 " + dec.att.length);
+            snip.appendChild(attNote);
+          }
+        }
+        holder.appendChild(snip);
+        paintAvatars(holder);
+      });
+    });
+  });
+}
+
+// ── Pinned Messages & Personal Bookmarks (Phase 1.2) ────────────────────────
+
+function openPinsDrawer() {
+  var ch = currentChannel();
+  if (!ch) return;
+  closeRightPanels("pins");
+  $("pins-panel").hidden = false;
+  $("pins-where").textContent = channelLabel(ch);
+  $("pins-list").innerHTML = '<p class="drawer-empty">Loading pinned messages…</p>';
+  wsSend("listPins", { channel: ch.id });
+}
+
+function onPinsList(ev) {
+  var ch = S.channels.get(ev.channel);
+  if (!ch) return;
+  ch.pinCount = (ev.pins || []).length;
+  renderHeader();
+  if (S.activeDrawer !== "pins" || S.current !== ch.id) return;
+  var box = $("pins-list");
+  var pins = ev.pins || [];
+  if (!pins.length) {
+    box.innerHTML = '<p class="drawer-empty">No pinned messages in ' + esc(channelLabel(ch)) + ' yet.</p>';
+    return;
+  }
+  renderDrawerCards(box, pins.map(function (p) {
+    return {
+      msg: p.message,
+      ch: ch,
+      meta: p.pinnedBy ? "Pinned by " + displayName(p.pinnedBy) : "Pinned",
+      action: canPinIn(ch) ? { act: "unpin-item", label: "Unpin", id: p.message.id } : null,
+    };
+  }));
+}
+
+function onChannelPin(ev) {
+  var ch = S.channels.get(ev.channel);
+  if (ch) {
+    ch.pinCount = ev.pinCount || 0;
+    if (S.current === ch.id) renderHeader();
+  }
+  cardsFor(ev.messageId).forEach(function (card) {
+    if (card._msg) card._msg.pinned = !!ev.pinned;
+    card.classList.toggle("pinned", !!ev.pinned);
+    var badge = card.querySelector(".msg-pinned-badge");
+    if (badge) badge.hidden = !ev.pinned;
+    var btn = card.querySelector('[data-act="pin"]');
+    if (btn) {
+      btn.classList.toggle("active", !!ev.pinned);
+      btn.title = ev.pinned ? "Unpin message" : "Pin message";
+    }
+  });
+  if (S.activeDrawer === "pins" && S.current === ev.channel) {
+    wsSend("listPins", { channel: ev.channel });
+  }
+}
+
+function openSavedDrawer() {
+  closeRightPanels("saved");
+  $("saved-panel").hidden = false;
+  $("saved-list").innerHTML = '<p class="drawer-empty">Loading saved messages…</p>';
+  wsSend("listBookmarks", {});
+}
+
+function onBookmarksList(ev) {
+  var bms = ev.bookmarks || [];
+  S.bookmarks = new Set(bms.map(function (b) { return b.message.id; }));
+  updateSidebarShortcuts();
+  if (S.activeDrawer !== "saved") return;
+  var box = $("saved-list");
+  if (!bms.length) {
+    box.innerHTML = '<p class="drawer-empty">No saved messages yet. Click the bookmark icon on any message to save it here.</p>';
+    return;
+  }
+  var items = [];
+  bms.forEach(function (b) {
+    var ch = S.channels.get(b.message.channel);
+    if (!ch) return;
+    items.push({
+      msg: b.message,
+      ch: ch,
+      meta: channelLabel(ch) + (b.message.parent ? " · thread" : ""),
+      action: { act: "remove-bookmark-item", label: "Remove", id: b.message.id },
+    });
+  });
+  if (!items.length) {
+    box.innerHTML = '<p class="drawer-empty">No saved messages yet.</p>';
+    return;
+  }
+  renderDrawerCards(box, items);
+}
+
+function onBookmarkEvent(ev) {
+  if (ev.saved) S.bookmarks.add(ev.id);
+  else S.bookmarks.delete(ev.id);
+  updateSidebarShortcuts();
+  cardsFor(ev.id).forEach(function (card) {
+    var btn = card.querySelector('[data-act="bookmark"]');
+    if (btn) {
+      btn.classList.toggle("active", !!ev.saved);
+      btn.title = ev.saved ? "Remove from Saved" : "Save message";
+    }
+  });
+  if (S.activeDrawer === "saved") wsSend("listBookmarks", {});
+}
+
+function renderDrawerCards(box, items) {
+  box.innerHTML = "";
+  Promise.all(items.map(function (it) {
+    return openMessage(it.msg, it.ch).then(function (dec) { return { it: it, dec: dec }; });
+  })).then(function (rows) {
+    box.innerHTML = "";
+    rows.forEach(function (row) {
+      var it = row.it, m = it.msg, dec = row.dec;
+      var card = el("div", "drawer-card");
+      var head = el("div", "drawer-card-head");
+      head.innerHTML = avatarHTML(m.author, "avatar-xs") +
+        '<span class="drawer-card-who"><b>' + esc(displayName(m.author)) + "</b>" +
+        '<span class="drawer-card-meta">' + esc(it.meta) + "</span></span>" +
+        '<span class="drawer-card-time" title="' + esc(m.ts ? fmtFull(m.ts) : "") + '">' + esc(m.ts ? fmtDay(m.ts) + " " + fmtTime(m.ts) : "") + "</span>";
+      card.appendChild(head);
+
+      var body = el("div", "drawer-card-body");
+      if (dec.error) {
+        body.classList.add("muted");
+        body.textContent = dec.error === "nokey" ? "🔒 Key not on this device yet" : "⚠ Can't be decrypted";
+      } else {
+        var preview = window.NotifyRules ? NotifyRules.preview(dec.text, 280) : String(dec.text || "").slice(0, 280);
+        body.textContent = preview || (dec.att && dec.att.length ? "📎 " + dec.att.length + " attachment(s)" : "(empty message)");
+      }
+      card.appendChild(body);
+
+      var foot = el("div", "drawer-card-foot");
+      var jump = el("button", "btn btn-sm btn-ghost", "Jump →");
+      jump.type = "button";
+      jump.dataset.act = "jump-ref";
+      jump.dataset.channel = String(m.channel);
+      jump.dataset.parent = String(m.parent || 0);
+      jump.dataset.id = String(m.id);
+      foot.appendChild(jump);
+      if (it.action) {
+        var actBtn = el("button", "btn btn-sm btn-ghost", it.action.label);
+        actBtn.type = "button";
+        actBtn.dataset.act = it.action.act;
+        actBtn.dataset.id = String(it.action.id);
+        foot.appendChild(actBtn);
+      }
+      card.appendChild(foot);
+      box.appendChild(card);
+    });
+    paintAvatars(box);
+  });
+}
+
+// ── Activity / Unreads Inbox (Phase 1.3) ────────────────────────────────────
+
+function openActivityDrawer() {
+  closeRightPanels("activity");
+  $("activity-panel").hidden = false;
+  $("activity-list").innerHTML = '<p class="drawer-empty">Loading activity…</p>';
+  wsSend("listActivity", {});
+}
+
+function onActivityList(ev) {
+  S.activityThreads = ev.threads || [];
+  if (S.activeDrawer === "activity") renderActivityDrawer();
+}
+
+function renderActivityDrawer() {
+  var box = $("activity-list");
+  var unreadDMs = sortedChannels(function (c) {
+    return isDM(c) && ((c.unread || 0) > 0 || (c.threadUnread || 0) > 0);
+  });
+  var threads = S.activityThreads || [];
+  var mentions = [];
+  if (S.index) {
+    S.index.docs.forEach(function (d) {
+      if (!S.channels.has(d.c) || isOwn(d.a)) return;
+      if (mentionsMe(d.t, false, d.a) || !!keywordMe(d.t)) mentions.push(d);
+    });
+    mentions.sort(function (a, b) { return (b.ts - a.ts) || (b.id - a.id); });
+    mentions = mentions.slice(0, 25);
+  }
+  if (!unreadDMs.length && !threads.length && !mentions.length) {
+    box.innerHTML = '<p class="drawer-empty">All caught up — no unread DMs, threads, or recent mentions.</p>';
+    return;
+  }
+
+  Promise.all(threads.map(function (m) {
+    var ch = S.channels.get(m.channel);
+    if (!ch) return Promise.resolve(null);
+    return openMessage(m, ch).then(function (dec) { return { m: m, ch: ch, dec: dec }; });
+  })).then(function (decThreads) {
+    box.innerHTML = "";
+    if (unreadDMs.length) {
+      var dmSec = el("section", "activity-section");
+      dmSec.appendChild(el("h3", "activity-heading", "Unread Direct Messages"));
+      unreadDMs.forEach(function (ch) {
+        var count = (ch.unread || 0) + (ch.threadUnread || 0);
+        var row = el("div", "activity-row");
+        var btn = el("button", "activity-row-main");
+        btn.type = "button";
+        btn.dataset.act = "activity-open-channel";
+        btn.dataset.channel = String(ch.id);
+        var peer = dmPeer(ch);
+        btn.innerHTML = (peer ? avatarHTML(peer, "avatar-xs") : '<span class="side-icon side-count">' + (ch.members || []).length + "</span>") +
+          '<span class="activity-row-label">' + esc(channelName(ch)) + "</span>" +
+          '<span class="badge">' + Math.min(count, 99) + "</span>";
+        row.appendChild(btn);
+        var mr = el("button", "btn btn-sm btn-ghost", "Mark read");
+        mr.type = "button";
+        mr.dataset.act = "activity-mark-read";
+        mr.dataset.channel = String(ch.id);
+        row.appendChild(mr);
+        dmSec.appendChild(row);
+      });
+      box.appendChild(dmSec);
+    }
+
+    var validThreads = decThreads.filter(Boolean);
+    if (validThreads.length) {
+      var thSec = el("section", "activity-section");
+      thSec.appendChild(el("h3", "activity-heading", "Unread Threads"));
+      validThreads.forEach(function (item) {
+        var m = item.m, ch = item.ch, dec = item.dec;
+        var snip = dec.error ? "🔒 Encrypted thread" : (window.NotifyRules ? NotifyRules.preview(dec.text, 140) : String(dec.text || "").slice(0, 140));
+        var card = el("button", "search-hit activity-hit");
+        card.type = "button";
+        card.dataset.act = "activity-open-thread";
+        card.dataset.channel = String(ch.id);
+        card.dataset.root = String(m.id);
+        card.innerHTML = avatarHTML(m.author, "avatar-xs") +
+          '<span class="search-hit-main"><span class="search-hit-head"><b>' + esc(displayName(m.author)) + "</b>" +
+          '<span class="search-hit-tag">' + esc(channelLabel(ch)) + "</span>" +
+          '<span class="badge badge-thread">' + (m.unreadReplies || 1) + " new</span></span>" +
+          '<span class="search-hit-text">' + esc(snip || "(attachment)") + "</span></span>";
+        thSec.appendChild(card);
+      });
+      box.appendChild(thSec);
+    }
+
+    if (mentions.length) {
+      var mSec = el("section", "activity-section");
+      mSec.appendChild(el("h3", "activity-heading", "Recent Mentions & Keywords"));
+      mentions.forEach(function (d) {
+        var ch = S.channels.get(d.c);
+        if (!ch) return;
+        var snip = window.NotifyRules ? NotifyRules.preview(d.t, 160) : String(d.t || "").slice(0, 160);
+        var card = el("button", "search-hit activity-hit");
+        card.type = "button";
+        card.dataset.act = "jump-ref";
+        card.dataset.channel = String(d.c);
+        card.dataset.parent = String(d.p || 0);
+        card.dataset.id = String(d.id);
+        card.innerHTML = avatarHTML(d.a, "avatar-xs") +
+          '<span class="search-hit-main"><span class="search-hit-head"><b>' + esc(displayName(d.a)) + "</b>" +
+          '<span class="search-hit-tag">' + esc(channelLabel(ch)) + (d.p ? " · thread" : "") + "</span>" +
+          '<span class="search-hit-time">' + esc(d.ts ? fmtDay(d.ts) + " " + fmtTime(d.ts) : "") + "</span></span>" +
+          '<span class="search-hit-text">' + esc(snip) + "</span></span>";
+        mSec.appendChild(card);
+      });
+      box.appendChild(mSec);
+    }
+    paintAvatars(box);
+  });
+}
+
+// ── Quick Switcher (Ctrl/Cmd+K, Phase 1.4) ──────────────────────────────────
+
+var SW = { items: [], index: 0 };
+
+function buildSwitcherItems() {
+  var items = [];
+  items.push({ id: "view:activity", kind: "view", label: "Activity", sub: "Unread DMs, threads & mentions", keywords: "unreads inbox notifications" });
+  items.push({ id: "view:saved", kind: "view", label: "Saved", sub: "Your bookmarked messages", keywords: "bookmarks starred" });
+  var dmPeers = new Set();
+  S.channels.forEach(function (ch) {
+    var peer = dmPeer(ch);
+    if (peer) dmPeers.add(peer);
+    var unread = (ch.unread || 0) + (ch.threadUnread || 0);
+    items.push({
+      id: "ch:" + ch.id,
+      kind: isDM(ch) ? "dm" : "channel",
+      ch: ch,
+      user: peer || "",
+      label: isDM(ch) ? channelName(ch) : "#" + ch.name,
+      sub: isDM(ch) ? (peer ? "@" + peer : "Group DM") : (ch.topic || (ch.kind === "private" ? "Private channel" : "Channel")),
+      keywords: (ch.members || []).join(" "),
+      unread: unread,
+      mentions: ch.mentions || 0,
+      active: ch.id === S.current,
+    });
+  });
+  S.users.forEach(function (st, u) {
+    if (u === S.me || dmPeers.has(u)) return;
+    items.push({
+      id: "user:" + u,
+      kind: "person",
+      user: u,
+      label: displayName(u),
+      sub: "@" + u + " · start DM",
+      keywords: u,
+      unread: 0,
+      mentions: 0,
+    });
+  });
+  return items;
+}
+
+function openSwitcher() {
+  if (!S.helloSeen) return;
+  closeMenus();
+  var modal = $("switcher-modal");
+  var input = $("switcher-input");
+  modal.hidden = false;
+  input.value = "";
+  SW.index = 0;
+  renderSwitcher();
+  input.focus();
+}
+
+function closeSwitcher() {
+  $("switcher-modal").hidden = true;
+}
+
+function renderSwitcher() {
+  var q = $("switcher-input").value;
+  var list = $("switcher-list");
+  if (!window.QuickSwitcher) return;
+  if (q.trim().charAt(0) === "?") {
+    SW.items = [{ id: "search", kind: "search", query: q.trim().slice(1).trim(), label: 'Search messages for "' + q.trim().slice(1).trim() + '"' }];
+  } else {
+    SW.items = QuickSwitcher.rank(buildSwitcherItems(), q, 10);
+    if (q.trim()) {
+      SW.items.push({ id: "search", kind: "search", query: q.trim(), label: 'Search messages for "' + q.trim() + '"', sub: "Press Tab" });
+    }
+  }
+  if (SW.index >= SW.items.length) SW.index = 0;
+  if (!SW.items.length) {
+    list.innerHTML = '<p class="drawer-empty">No matching conversations.</p>';
+    return;
+  }
+  list.innerHTML = SW.items.map(function (it, i) {
+    var icon;
+    if (it.kind === "channel") icon = '<span class="switcher-item-icon">' + (it.ch.kind === "private" ? LOCK_SVG : "#") + "</span>";
+    else if (it.kind === "dm" && it.user) icon = '<span class="side-avatar">' + avatarHTML(it.user, "avatar-xs") + presenceDot(it.user) + "</span>";
+    else if (it.kind === "dm") icon = '<span class="side-icon side-count">' + ((it.ch.members || []).length) + "</span>";
+    else if (it.kind === "person") icon = '<span class="side-avatar">' + avatarHTML(it.user, "avatar-xs") + presenceDot(it.user) + "</span>";
+    else if (it.kind === "search") icon = '<span class="switcher-item-icon">🔎</span>';
+    else icon = '<span class="switcher-item-icon">' + (it.id === "view:saved" ? BOOKMARK_SVG : "●") + "</span>";
+    var badge = it.mentions > 0
+      ? '<span class="badge">' + Math.min(it.mentions, 99) + "</span>"
+      : it.unread > 0 ? '<span class="badge badge-thread">' + Math.min(it.unread, 99) + "</span>" : "";
+    return '<button type="button" role="option" class="switcher-item' + (i === SW.index ? " active" : "") + '" data-sw-idx="' + i + '">' +
+      icon + '<span class="switcher-item-text"><b>' + esc(it.label) + "</b>" +
+      (it.sub ? "<small>" + esc(it.sub) + "</small>" : "") + "</span>" + badge + "</button>";
+  }).join("");
+  paintAvatars(list);
+}
+
+function acceptSwitcher(idx) {
+  var it = SW.items[idx == null ? SW.index : idx];
+  if (!it) return;
+  closeSwitcher();
+  if (it.kind === "channel" || it.kind === "dm") {
+    go(it.ch);
+  } else if (it.kind === "person") {
+    dmUser(it.user);
+  } else if (it.id === "view:activity") {
+    openActivityDrawer();
+  } else if (it.id === "view:saved") {
+    openSavedDrawer();
+  } else if (it.kind === "search") {
+    var sInput = $("search-input");
+    sInput.value = it.query || "";
+    sInput.focus();
+    if (sInput.value.trim()) runSearch();
+  }
+}
+
+function initSwitcher() {
+  var input = $("switcher-input");
+  var list = $("switcher-list");
+  if (!input || !list) return;
+  input.addEventListener("input", function () { SW.index = 0; renderSwitcher(); });
+  input.addEventListener("keydown", function (e) {
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      if (SW.items.length) { SW.index = (SW.index + 1) % SW.items.length; renderSwitcher(); }
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      if (SW.items.length) { SW.index = (SW.index - 1 + SW.items.length) % SW.items.length; renderSwitcher(); }
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      acceptSwitcher(SW.index);
+    } else if (e.key === "Tab") {
+      e.preventDefault();
+      var q = input.value.trim().replace(/^\?/, "").trim();
+      closeSwitcher();
+      var sInput = $("search-input");
+      if (q) sInput.value = q;
+      sInput.focus();
+      sInput.select();
+      if (q) runSearch();
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      closeSwitcher();
+    }
+  });
+  list.addEventListener("mousedown", function (e) {
+    var btn = e.target.closest("[data-sw-idx]");
+    if (!btn) return;
+    e.preventDefault();
+    acceptSwitcher(Number(btn.dataset.swIdx));
+  });
+}
+
+// ── Local Encrypted Drafts (Phase 1.4) ──────────────────────────────────────
+
+function startDrafts() {
+  if (!S.ident || !window.DraftStore) return;
+  if (S.drafts && S.drafts.keyId !== S.ident.keyId) { S.drafts.close(); S.drafts = null; }
+  if (!S.drafts) {
+    S.drafts = new DraftStore.Drafts(S.me);
+    S.drafts.onChange = function () {
+      var cur = currentChannel();
+      if (cur && COMPOSERS.main && COMPOSERS.main.editingId === null && !COMPOSERS.main.input.value) {
+        restoreComposerDraft(COMPOSERS.main, cur.id, 0);
+      }
+      if (S.thread && COMPOSERS.thread && COMPOSERS.thread.editingId === null && !COMPOSERS.thread.input.value) {
+        restoreComposerDraft(COMPOSERS.thread, S.thread.channel, S.thread.root);
+      }
+      renderSidebar();
+    };
+    S.drafts.open(S.ident, myPublicDH());
+  }
+}
+
+function draftKeyFor(chId, parentId) {
+  if (!window.DraftStore || !chId) return "";
+  return parentId ? DraftStore.threadKey(chId, parentId) : DraftStore.channelKey(chId);
+}
+
+function saveComposerDraft(comp, chId, parentId) {
+  if (!S.drafts || !comp || comp.editingId !== null) return;
+  var k = draftKeyFor(chId, parentId);
+  if (!k) return;
+  if (S.drafts.set(k, comp.input.value)) renderSidebar();
+}
+
+function restoreComposerDraft(comp, chId, parentId) {
+  if (!comp || comp.editingId !== null) return;
+  var k = draftKeyFor(chId, parentId);
+  var val = S.drafts && k ? S.drafts.get(k) : "";
+  if (comp.input.value !== val) {
+    comp.input.value = val;
+    autosize(comp.input);
+    resetPreviews(comp);
+    if (val) schedulePreviews(comp);
+  }
+}
+
+function clearComposerDraft(chId, parentId) {
+  if (!S.drafts) return;
+  var k = draftKeyFor(chId, parentId);
+  if (k && S.drafts.del(k)) renderSidebar();
+}
+
+function onComposerDraftInput(comp) {
+  if (!S.drafts || comp.editingId !== null) return;
+  var t = composerTarget(comp);
+  if (!t) return;
+  if (S.drafts.set(draftKeyFor(t.ch.id, t.parent), comp.input.value)) renderSidebar();
+}
+
+// ── Offline Encrypted Channel Cache & Outgoing Queue (Phase 4.3) ────────────
+
+function startOutbox(hello) {
+  if (!S.ident || !window.OutboxStore) return Promise.resolve(null);
+  if (S.outbox && S.outbox.keyId !== S.ident.keyId) {
+    S.outbox.close();
+    S.outbox = null;
+  }
+  var needOpen = false;
+  if (!S.outbox) {
+    S.outbox = new OutboxStore.Outbox(S.me);
+    S.outbox.onQueueChange = function () { updateOfflineBanner(false); };
+    needOpen = true;
+  } else if (!S.outbox.key && myPublicDH()) {
+    needOpen = true;
+  }
+  var p = needOpen ? S.outbox.open(S.ident, myPublicDH()) : Promise.resolve(S.outbox);
+  return p.then(function (ob) {
+    if (!ob || S.outbox !== ob) return ob;
+    if (hello) {
+      ob.setMeta({
+        channels: (hello.channels || []).map(function (c) {
+          return {
+            id: c.id, name: c.name, kind: c.kind, topic: c.topic || "",
+            members: c.members || [], bots: c.bots || [], epoch: c.epoch || 0, pinCount: c.pinCount || 0,
+            retentionSeconds: c.retentionSeconds || 0,
+          };
+        }),
+        users: (hello.users || []).map(function (u) {
+          return {
+            name: u.name, fullName: u.fullName || "", nickname: u.nickname || "",
+            avatar: u.avatar || "", statusEmoji: u.statusEmoji || "",
+            statusText: u.statusText || "", statusExpiresAt: u.statusExpiresAt || 0,
+            admin: !!u.admin, bot: !!u.bot, deleted: !!u.deleted,
+          };
+        }),
+        customEmoji: hello.customEmoji || [],
+      });
+      // Re-attach any queued items into currently open channel/thread views.
+      var cur = currentChannel();
+      if (cur && cur.pane && cur.loaded) {
+        var list = cur.pane.querySelector(".msgs");
+        appendOutboxCards(list, cur, 0);
+        regroup(list);
+      }
+      flushOutbox();
+      return ob;
+    }
+    if (!S.helloSeen) hydrateFromOutboxCache();
+    return ob;
+  });
+}
+
+function hydrateFromOutboxCache() {
+  if (S.helloSeen || !S.outbox) return;
+  var meta = S.outbox.getMeta();
+  if (!meta || !Array.isArray(meta.channels) || !meta.channels.length) return;
+  S.channels = new Map();
+  meta.channels.forEach(function (c) {
+    S.channels.set(c.id, fresh(Object.assign({}, c)));
+  });
+  S.users = new Map();
+  S.profiles = new Map();
+  S.admins = new Set();
+  S.bots = new Set();
+  S.deleted = new Set();
+  (meta.users || []).forEach(function (u) {
+    noteFlags(u);
+    if (!u.deleted) S.users.set(u.name, "offline");
+    storeProfile(u);
+  });
+  if (Array.isArray(meta.customEmoji) && meta.customEmoji.length) {
+    setCustomEmojiList(meta.customEmoji);
+  }
+  S.hydratedCache = true;
+  updateTopbarMe();
+  renderSidebar();
+  route(S.current);
+}
+
+function renderCachedChannel(ch) {
+  if (!ch || !S.outbox) return;
+  var cached = S.outbox.getChannelMessages(ch.id);
+  var queued = S.outbox.listQueue(ch.id, 0);
+  if (!cached.length && !queued.length) return;
+
+  var pane = paneFor(ch);
+  var list = pane.querySelector(".msgs");
+  list.innerHTML = "";
+  ch.cacheRendered = true;
+
+  var banner = pane.querySelector(".pane-cached-banner");
+  if (!banner) {
+    banner = document.createElement("div");
+    banner.className = "pane-cached-banner";
+    pane.insertBefore(banner, list);
+  }
+  banner.textContent = "Offline snapshot · showing cached messages stored encrypted on this device";
+  banner.hidden = wsOnline() && S.helloSeen;
+
+  var cards = cached.map(function (entry) {
+    var msg = {
+      id: entry.id,
+      channel: ch.id,
+      parent: 0,
+      author: entry.author,
+      ts: entry.ts,
+      edited: !!entry.edited,
+      pinned: !!entry.pinned,
+      replies: entry.replies || 0,
+      lastReply: entry.lastReply || 0,
+      followers: entry.followers || [],
+      _cached: {
+        text: entry.text || "",
+        att: entry.att || [],
+        prev: entry.prev || [],
+        imgs: {},
+        poll: entry.poll || null,
+        verified: entry.verified !== false,
+      },
+    };
+    return buildMessage(msg, ch, "channel");
+  });
+  cards.forEach(function (c) { list.appendChild(c); });
+  appendOutboxCards(list, ch, 0);
+  regroup(list);
+  var settle = function () { pane.scrollTop = pane.scrollHeight; };
+  settle();
+  Promise.all(cards.map(function (c) { return c._rendered; })).then(settle);
+}
+
+function clearCachedBanner(pane) {
+  if (!pane) return;
+  var banner = pane.querySelector(".pane-cached-banner");
+  if (banner) banner.remove();
+}
+
+function insertLiveMessageCard(list, card) {
+  var firstPending = list.querySelector(":scope > .msg-pending");
+  if (firstPending) list.insertBefore(card, firstPending);
+  else list.appendChild(card);
+}
+
+function cacheEntryFromCard(card, chId) {
+  if (!card || card.classList.contains("msg-pending")) return null;
+  var msg = card._msg;
+  var body = card.querySelector(".msg-body");
+  if (!msg || !msg.id || !body || typeof body.dataset.plain !== "string") return null;
+  return {
+    id: msg.id,
+    channel: chId,
+    parent: 0,
+    author: msg.author,
+    ts: msg.ts || 0,
+    edited: !!msg.edited,
+    pinned: !!msg.pinned,
+    replies: msg.replies || 0,
+    lastReply: msg.lastReply || 0,
+    followers: msg.followers || [],
+    text: body.dataset.plain,
+    att: body._att || [],
+    prev: body._prev || [],
+    poll: body._poll || null,
+    verified: !(card.querySelector(".msg-warn") && !card.querySelector(".msg-warn").hidden),
+  };
+}
+
+function saveChannelHistoryToOutbox(chId, cards) {
+  if (!S.outbox || !Array.isArray(cards)) return;
+  var entries = [];
+  cards.forEach(function (card) {
+    var e = cacheEntryFromCard(card, chId);
+    if (e) entries.push(e);
+  });
+  if (entries.length) S.outbox.setChannelMessages(chId, entries);
+}
+
+function upsertCardToOutbox(chId, card) {
+  if (!S.outbox) return;
+  var e = cacheEntryFromCard(card, chId);
+  if (!e) return;
+  if (S.outbox.hasChannel(chId)) S.outbox.upsertChannelMessage(chId, e);
+  else S.outbox.setChannelMessages(chId, [e]);
+}
+
+function outboxStatusHTML(item) {
+  if (item.status === "sending") {
+    return '<span class="msg-outbox-state">Sending…</span>';
+  }
+  if (item.status === "failed") {
+    return '<span class="msg-outbox-state" title="' + esc(item.error || "Failed to send") + '">⚠ ' +
+      esc(item.error || "Failed to send") + "</span>" +
+      '<span class="msg-outbox-actions">' +
+      '<button type="button" class="btn btn-sm btn-ghost msg-outbox-btn" data-act="outbox-retry" data-qid="' + esc(item.qid) + '">Retry</button>' +
+      '<button type="button" class="btn btn-sm btn-ghost btn-danger-ghost msg-outbox-btn" data-act="outbox-cancel" data-qid="' + esc(item.qid) + '">Cancel</button>' +
+      "</span>";
+  }
+  return '<span class="msg-outbox-state">Pending…</span>' +
+    '<span class="msg-outbox-actions">' +
+    '<button type="button" class="btn btn-sm btn-ghost msg-outbox-btn" data-act="outbox-retry" data-qid="' + esc(item.qid) + '">Retry</button>' +
+    '<button type="button" class="btn btn-sm btn-ghost btn-danger-ghost msg-outbox-btn" data-act="outbox-cancel" data-qid="' + esc(item.qid) + '">Cancel</button>' +
+    "</span>";
+}
+
+function buildOutboxCard(item, ch) {
+  var card = document.createElement("div");
+  card.className = "msg own msg-pending" + (item.status === "failed" ? " msg-failed" : "");
+  card.dataset.qid = item.qid;
+  card.dataset.channel = ch.id;
+  card.dataset.ctx = item.parent ? "reply" : "channel";
+  card.dataset.author = S.me;
+  card.dataset.ts = item.createdAt || Date.now();
+
+  var time = fmtTime(item.createdAt || Date.now());
+  var full = fmtFull(item.createdAt || Date.now());
+  var shownAuthor = displayName(S.me);
+  card.innerHTML =
+    '<div class="msg-gutter"><button type="button" class="user-link" data-act="user-card" data-user="' + esc(S.me) + '" title="@' + esc(S.me) + '">' + avatarHTML(S.me) + "</button>" +
+    '<span class="msg-hover-time" title="' + esc(full) + '">' + time + "</span></div>" +
+    '<div class="msg-main">' +
+    '<div class="msg-head"><button type="button" class="msg-author user-link" data-act="user-card" data-user="' + esc(S.me) + '" title="@' + esc(S.me) + '">' + esc(shownAuthor) + "</button>" +
+    '<span class="msg-ts" title="' + esc(full) + '">' + time + "</span></div>" +
+    '<div class="msg-body"></div>' +
+    '<div class="msg-outbox-bar">' + outboxStatusHTML(item) + "</div>" +
+    "</div>";
+
+  paintAvatars(card);
+  var body = card.querySelector(".msg-body");
+  var p = item.payload || {};
+  var raw = typeof p.t === "string" ? p.t : "";
+  body.dataset.plain = raw;
+  renderMarkdown(body, raw, p.i || {});
+  renderFiles(body, Array.isArray(p.a) ? p.a : []);
+  renderPreviews(body, Array.isArray(p.p) ? p.p : []);
+  return card;
+}
+
+function refreshOutboxCard(item) {
+  if (!item) return;
+  document.querySelectorAll('.msg-pending[data-qid="' + CSS.escape(item.qid) + '"]').forEach(function (card) {
+    card.classList.toggle("msg-failed", item.status === "failed");
+    var bar = card.querySelector(".msg-outbox-bar");
+    if (bar) bar.innerHTML = outboxStatusHTML(item);
+  });
+}
+
+function removeOutboxCard(qid) {
+  if (!qid) return;
+  document.querySelectorAll('.msg-pending[data-qid="' + CSS.escape(qid) + '"]').forEach(function (card) {
+    var list = card.parentElement;
+    card.remove();
+    if (list) regroup(list);
+  });
+}
+
+function appendOutboxCards(list, ch, parentId) {
+  if (!list || !ch || !S.outbox) return;
+  var items = S.outbox.listQueue(ch.id, parentId || 0);
+  items.forEach(function (item) {
+    if (list.querySelector('.msg-pending[data-qid="' + CSS.escape(item.qid) + '"]')) {
+      refreshOutboxCard(item);
+      return;
+    }
+    list.appendChild(buildOutboxCard(item, ch));
+  });
+}
+
+function enqueueOfflineMessage(ch, parentId, payload) {
+  if (!S.outbox && window.OutboxStore) {
+    S.outbox = new OutboxStore.Outbox(S.me);
+    S.outbox.onQueueChange = function () { updateOfflineBanner(false); };
+  }
+  if (!S.outbox) return;
+  var item = S.outbox.enqueue({
+    channel: ch.id,
+    parent: parentId || 0,
+    payload: payload,
+    createdAt: Date.now(),
+  });
+  if (!item) return;
+
+  if (parentId && S.thread && S.thread.channel === ch.id && S.thread.root === parentId) {
+    var tbody = $("thread-body");
+    var tlist = tbody && tbody.querySelector(".thread-replies");
+    if (tlist) {
+      tlist.appendChild(buildOutboxCard(item, ch));
+      regroup(tlist);
+      tbody.scrollTop = tbody.scrollHeight;
+    }
+  } else {
+    var pane = paneFor(ch);
+    var list = pane.querySelector(".msgs");
+    list.appendChild(buildOutboxCard(item, ch));
+    regroup(list);
+    pane.scrollTop = pane.scrollHeight;
+  }
+  updateOfflineBanner(true);
+  if (wsOnline() && S.helloSeen) flushOutbox();
+}
+
+function retryOutboxItem(qid) {
+  if (!S.outbox || !qid) return;
+  var item = S.outbox.setStatus(qid, "pending", "");
+  if (!item) return;
+  refreshOutboxCard(item);
+  if (wsOnline() && S.helloSeen) {
+    flushOutbox();
+  } else {
+    connectWS();
+    toast("Queued — will send as soon as connected", "warn");
+  }
+}
+
+function cancelOutboxItem(qid) {
+  if (!S.outbox || !qid) return;
+  if (S.outboxInFlight === qid) {
+    clearTimeout(S.outboxTimer);
+    S.outboxInFlight = null;
+  }
+  var removed = S.outbox.remove(qid);
+  removeOutboxCard(qid);
+  updateOfflineBanner(false);
+  if (removed && wsOnline() && S.helloSeen) flushOutbox();
+}
+
+function resetInFlightOutbox() {
+  clearTimeout(S.outboxTimer);
+  S.outboxTimer = null;
+  if (S.outboxInFlight && S.outbox) {
+    var item = S.outbox.setStatus(S.outboxInFlight, "pending", "");
+    if (item) refreshOutboxCard(item);
+  }
+  S.outboxInFlight = null;
+}
+
+function ackIncomingEnvelope(msg) {
+  if (!S.outbox || !msg || !msg.content) return;
+  var env = E2E.parseEnvelope(msg.content);
+  if (!env || !env.u) return;
+  var acked = S.outbox.ackByUUID(env.u);
+  if (!acked) return;
+  if (S.outboxInFlight === acked.qid) {
+    clearTimeout(S.outboxTimer);
+    S.outboxInFlight = null;
+  }
+  removeOutboxCard(acked.qid);
+  updateOfflineBanner(false);
+  flushOutbox();
+}
+
+function ackHistoryMessages(msgs) {
+  if (!S.outbox || !Array.isArray(msgs) || !msgs.length) return;
+  var uuids = [];
+  msgs.forEach(function (m) {
+    var env = m && m.content && E2E.parseEnvelope(m.content);
+    if (env && env.u) uuids.push(env.u);
+  });
+  if (!uuids.length) return;
+  var acked = S.outbox.ackUUIDs(uuids);
+  acked.forEach(function (it) {
+    if (S.outboxInFlight === it.qid) {
+      clearTimeout(S.outboxTimer);
+      S.outboxInFlight = null;
+    }
+    removeOutboxCard(it.qid);
+  });
+}
+
+function flushOutbox() {
+  if (!S.outbox || !wsOnline() || !S.helloSeen) return;
+  if (S.outboxInFlight) return;
+
+  var pending = S.outbox.listQueue().filter(function (it) { return it.status === "pending"; });
+  if (!pending.length) return;
+
+  var item = pending[0];
+  var ch = S.channels.get(item.channel);
+  if (!ch) {
+    var unavail = S.outbox.setStatus(item.qid, "failed", "Conversation unavailable");
+    if (unavail) refreshOutboxCard(unavail);
+    flushOutbox();
+    return;
+  }
+  // Wait for onChannelKeys if the conversation's current epoch key hasn't arrived yet.
+  if (ch.epoch > 0 && !ch.rotatePending && !hasWrapped(ch.id, ch.epoch)) {
+    return;
+  }
+
+  S.outboxInFlight = item.qid;
+  S.outbox.setStatus(item.qid, "sending", "");
+  refreshOutboxCard(item);
+
+  clearTimeout(S.outboxTimer);
+  S.outboxTimer = setTimeout(function () {
+    if (S.outboxInFlight !== item.qid) return;
+    S.outboxInFlight = null;
+    var cur = S.outbox && S.outbox.getItem(item.qid);
+    if (cur) {
+      var st = wsOnline() ? "failed" : "pending";
+      var errMsg = wsOnline() ? "Send timed out" : "";
+      S.outbox.setStatus(item.qid, st, errMsg);
+      refreshOutboxCard(cur);
+    }
+    if (wsOnline()) flushOutbox();
+  }, 12000);
+
+  // Encrypt fresh with the conversation's current key epoch (transparently
+  // adapting if the channel key rotated while offline) and keep item.uuid.
+  sealFor(ch, item.parent, item.payload, { uuid: item.uuid, seq: 0 })
+    .then(function (content) {
+      if (S.outboxInFlight !== item.qid) return;
+      if (!wsOnline()) {
+        clearTimeout(S.outboxTimer);
+        S.outboxInFlight = null;
+        S.outbox.setStatus(item.qid, "pending", "");
+        refreshOutboxCard(item);
+        return;
+      }
+      ws.send(JSON.stringify({
+        type: "newMessage",
+        content: { channel: ch.id, parent: item.parent, content: content },
+      }));
+    })
+    .catch(function (err) {
+      if (S.outboxInFlight === item.qid) {
+        clearTimeout(S.outboxTimer);
+        S.outboxInFlight = null;
+      }
+      var failed = S.outbox.setStatus(item.qid, "failed", (err && err.message) || "Encryption failed");
+      if (failed) refreshOutboxCard(failed);
+      flushOutbox();
+    });
+}
+
+function clearCachedAppShell() {
+  try {
+    if ("serviceWorker" in navigator && navigator.serviceWorker.controller) {
+      navigator.serviceWorker.controller.postMessage({ type: "logout" });
+    }
+    if (window.caches) {
+      caches.keys().then(function (keys) {
+        keys.forEach(function (k) {
+          if (k.indexOf("hytte-shell-") === 0) {
+            caches.open(k).then(function (c) { c.delete("/__app_shell__"); }).catch(function () {});
+          }
+        });
+      }).catch(function () {});
+    }
+  } catch (_) { /* ignore */ }
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// PHASE 2: ENCRYPTED POLLS, CUSTOM STATUSES, DND/QUIET HOURS, CUSTOM EMOJI
+// ══════════════════════════════════════════════════════════════════════════════
+
+// ── Encrypted Polls (Phase 2.1) ─────────────────────────────────────────────
+
+function fmtLocalDateInput(ms) {
+  var d = new Date(ms);
+  var pad = function (n) { return String(n).padStart(2, "0"); };
+  return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate());
+}
+
+function fmtLocalTimeInput(ms) {
+  var d = new Date(ms);
+  var pad = function (n) { return String(n).padStart(2, "0"); };
+  return pad(d.getHours()) + ":" + pad(d.getMinutes());
+}
+
+function parseLocalDateTime(dateStr, timeStr) {
+  if (!dateStr || !timeStr) return 0;
+  var dm = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr);
+  var tm = /^(\d{2}):(\d{2})$/.exec(timeStr);
+  if (!dm || !tm) return 0;
+  var d = new Date(Number(dm[1]), Number(dm[2]) - 1, Number(dm[3]), Number(tm[1]), Number(tm[2]), 0, 0);
+  var ms = d.getTime();
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function customExpiryHTML(boxId, dateName, timeName, summaryId, defaultMs, hidden) {
+  var minDate = fmtLocalDateInput(Date.now());
+  var defDate = fmtLocalDateInput(defaultMs);
+  var defTime = fmtLocalTimeInput(defaultMs);
+  return '<div class="custom-expiry-box" id="' + boxId + '"' + (hidden ? " hidden" : "") + ">" +
+    '<div class="custom-expiry-grid">' +
+      '<label class="auth-field"><span>Date</span>' +
+      '<input class="auth-input" type="date" name="' + dateName + '" min="' + minDate + '" value="' + defDate + '"></label>' +
+      '<label class="auth-field"><span>Time</span>' +
+      '<input class="auth-input" type="time" name="' + timeName + '" value="' + defTime + '"></label>' +
+    "</div>" +
+    '<div class="custom-expiry-summary" id="' + summaryId + '"></div>' +
+    "</div>";
+}
+
+function bindCustomExpiry(selectEl, boxId, dateEl, timeEl, summaryId, verb) {
+  var box = $(boxId);
+  var sum = $(summaryId);
+  if (!selectEl || !box) return;
+  var refresh = function () {
+    var custom = selectEl.value === "custom";
+    box.hidden = !custom;
+    if (dateEl) dateEl.required = custom;
+    if (timeEl) timeEl.required = custom;
+    if (!custom || !sum) return;
+    var ms = parseLocalDateTime(dateEl && dateEl.value, timeEl && timeEl.value);
+    if (!ms) {
+      sum.textContent = "Pick a date and time.";
+      sum.classList.add("warn");
+    } else if (ms <= Date.now()) {
+      sum.textContent = "Please choose a time in the future.";
+      sum.classList.add("warn");
+    } else {
+      sum.textContent = verb + " " + fmtFull(ms);
+      sum.classList.remove("warn");
+    }
+  };
+  selectEl.addEventListener("change", refresh);
+  if (dateEl) dateEl.addEventListener("input", refresh);
+  if (timeEl) timeEl.addEventListener("input", refresh);
+  refresh();
+}
+
+function resolveExpiryValue(selectVal, dateVal, timeVal) {
+  if (selectVal === "custom") {
+    var ms = parseLocalDateTime(dateVal, timeVal);
+    if (!ms || ms <= Date.now()) return { ok: false, error: "Choose a future date and time" };
+    return { ok: true, ms: ms };
+  }
+  var sec = Number(selectVal) || 0;
+  return { ok: true, ms: sec > 0 ? Date.now() + sec * 1000 : 0 };
+}
+
+function openPollModal(comp, prefill) {
+  var target = composerTarget(comp || COMPOSERS.main);
+  if (!target) return;
+  prefill = prefill || {};
+  var opts = (prefill.options && prefill.options.length >= 2) ? prefill.options.slice(0, 10) : ["", ""];
+  var optRow = function (val, idx) {
+    return '<div class="poll-opt-row">' +
+      '<input class="auth-input" type="text" name="opt" maxlength="100" placeholder="Option ' + (idx + 1) + '" value="' + esc(val) + '" autocomplete="off">' +
+      '<button type="button" class="btn btn-sm btn-ghost poll-opt-rm" data-act="poll-rm-opt" title="Remove option">&times;</button></div>';
+  };
+  var defaultCloseMs = Date.now() + 24 * 3600 * 1000;
+  var html =
+    '<div class="poll-form">' +
+    '<label class="auth-field"><span>Question</span>' +
+    '<input class="auth-input" type="text" name="question" maxlength="200" placeholder="What should we decide?" value="' + esc(prefill.question || "") + '" required autocomplete="off"></label>' +
+    '<div class="auth-field"><span>Options</span><div class="poll-opt-list" id="poll-opt-list">' +
+    opts.map(optRow).join("") +
+    '</div><button type="button" class="btn btn-sm btn-ghost" data-act="poll-add-opt">+ Add option</button></div>' +
+    '<label class="modal-check"><input type="checkbox" name="multi"><span>Allow multiple choices</span></label>' +
+    '<label class="modal-check"><input type="checkbox" name="anonymous"><span>Anonymous votes (server &amp; voters never see who picked what)</span></label>' +
+    '<label class="auth-field"><span>Auto-close</span>' +
+    '<select class="auth-input" name="duration">' +
+    '<option value="0">Never (close manually)</option>' +
+    '<option value="3600">In 1 hour</option>' +
+    '<option value="86400">In 24 hours</option>' +
+    '<option value="604800">In 7 days</option>' +
+    '<option value="custom">Custom date &amp; time…</option>' +
+    '</select></label>' +
+    customExpiryHTML("poll-custom-expiry", "closeDate", "closeTime", "poll-expiry-summary", defaultCloseMs, true) +
+    '<p class="modal-note">Questions and option labels are end-to-end encrypted; votes use keyed HMAC tags so the server only counts tallies.</p>' +
+    "</div>";
+
+  var dlg = dialog("New encrypted poll", html, "Create poll", "Cancel", true);
+  var f0 = $("dialog-form");
+  if (f0) bindCustomExpiry(f0.duration, "poll-custom-expiry", f0.closeDate, f0.closeTime, "poll-expiry-summary", "Closes");
+  dlg.then(function (f) {
+    if (!f) return;
+    var optInputs = Array.from(f.querySelectorAll('input[name="opt"]'));
+    var rawOpts = optInputs.map(function (el) { return el.value; });
+    var exp = resolveExpiryValue(f.duration.value, f.closeDate && f.closeDate.value, f.closeTime && f.closeTime.value);
+    if (!exp.ok) {
+      toast(exp.error, "error");
+      return;
+    }
+    var res = HyttePolls.validatePoll({
+      question: f.question.value,
+      options: rawOpts,
+      multi: !!f.multi.checked,
+      anonymous: !!f.anonymous.checked,
+      closesAt: exp.ms,
+    });
+    if (!res.ok) {
+      toast(res.error, "error");
+      return;
+    }
+    var pollDef = res.poll;
+    var payload = { t: HyttePolls.summarizePoll(pollDef), a: [], poll: pollDef };
+    return sealFor(target.ch, target.parent, payload).then(function (content) {
+      wsSend("createPoll", {
+        channel: target.ch.id,
+        parent: target.parent,
+        content: content,
+        multi: pollDef.multi,
+        anonymous: pollDef.anonymous,
+        closesAt: pollDef.closesAt,
+      });
+    });
+  }).catch(function (err) { if (err && err.message) toast(err.message, "error"); });
+}
+
+function renderPoll(card, ch, pollDef) {
+  var box = card.querySelector(".msg-poll");
+  if (!box || !pollDef || !window.HyttePolls) return;
+  var msg = card._msg || {};
+  var env = E2E.parseEnvelope(msg.content);
+  if (!env) return;
+  var seq = (box._seq || 0) + 1;
+  box._seq = seq;
+
+  keyFor(ch.id, env.e).then(function (key) {
+    if (!key || box._seq !== seq) return;
+    return Promise.all((pollDef.options || []).map(function (o) {
+      return E2E.pollTag(key, msg.id, o.id);
+    })).then(function (tags) {
+      if (box._seq !== seq) return;
+      var st = Object.assign({}, msg.poll || {});
+      if (S.pollMyTags.has(msg.id)) st.myTags = S.pollMyTags.get(msg.id);
+      else if (Array.isArray(st.myTags)) S.pollMyTags.set(msg.id, st.myTags);
+
+      var tally = HyttePolls.computeTallies(pollDef, st, tags, S.me);
+      var closed = !!(st.closedAt > 0 || (st.closesAt > 0 && Date.now() >= st.closesAt));
+      var canClose = !closed && (isOwn(msg.author) || S.admin);
+
+      box.innerHTML = "";
+      var wrap = el("div", "poll-card" + (closed ? " poll-closed" : ""));
+      var head = el("div", "poll-head");
+      head.appendChild(el("div", "poll-question", pollDef.question));
+      var badges = [];
+      if (pollDef.anonymous) badges.push("Anonymous");
+      if (pollDef.multi) badges.push("Multiple choice");
+      if (closed) badges.push("Closed");
+      else if (st.closesAt > 0) badges.push("Closes " + fmtFull(st.closesAt));
+      if (badges.length) head.appendChild(el("div", "poll-badges", badges.join(" · ")));
+      wrap.appendChild(head);
+
+      var list = el("div", "poll-options");
+      tally.rows.forEach(function (row) {
+        var btn = el("button", "poll-opt" + (row.voted ? " voted" : ""));
+        btn.type = "button";
+        btn.disabled = closed;
+        btn.dataset.act = "vote-poll";
+        btn.dataset.id = String(msg.id);
+        btn.dataset.tag = row.tag;
+        if (!pollDef.anonymous && row.users.length) {
+          btn.title = row.users.map(displayName).join(", ");
+        }
+        var fill = el("span", "poll-opt-fill");
+        fill.style.width = row.pct + "%";
+        btn.appendChild(fill);
+        var content = el("span", "poll-opt-content");
+        content.appendChild(el("span", "poll-opt-check", row.voted ? "✓" : ""));
+        content.appendChild(el("span", "poll-opt-label", row.label));
+        var meta = el("span", "poll-opt-stat", row.count + (tally.totalVoters > 0 ? " (" + row.pct + "%)" : ""));
+        content.appendChild(meta);
+        btn.appendChild(content);
+        list.appendChild(btn);
+      });
+      wrap.appendChild(list);
+
+      var foot = el("div", "poll-foot");
+      var votersText = tally.totalVoters + (tally.totalVoters === 1 ? " voter" : " voters");
+      foot.appendChild(el("span", "poll-foot-count", votersText));
+      if (canClose) {
+        var closeBtn = el("button", "btn btn-sm btn-ghost", "Close poll");
+        closeBtn.type = "button";
+        closeBtn.dataset.act = "close-poll";
+        closeBtn.dataset.id = String(msg.id);
+        foot.appendChild(closeBtn);
+      }
+      wrap.appendChild(foot);
+      box.appendChild(wrap);
+    });
+  });
+}
+
+function onPollUpdate(ev) {
+  var ch = S.channels.get(ev.channel);
+  if (!ch) return;
+  cardsFor(ev.id).forEach(function (card) {
+    if (!card._msg) return;
+    var prevMy = S.pollMyTags.get(ev.id) || (card._msg.poll && card._msg.poll.myTags) || null;
+    card._msg.poll = Object.assign({}, ev.poll || {});
+    if (prevMy) card._msg.poll.myTags = prevMy;
+    var body = card.querySelector(".msg-body");
+    if (body && body._poll) renderPoll(card, ch, body._poll);
+  });
+}
+
+function onPollMyVotes(ev) {
+  S.pollMyTags.set(ev.id, Array.isArray(ev.myTags) ? ev.myTags : []);
+  cardsFor(ev.id).forEach(function (card) {
+    var ch = S.channels.get(Number(card.dataset.channel));
+    if (card._msg && card._msg.poll) card._msg.poll.myTags = S.pollMyTags.get(ev.id);
+    var body = card.querySelector(".msg-body");
+    if (ch && body && body._poll) renderPoll(card, ch, body._poll);
+  });
+}
+
+// ── Custom Statuses & DND Helpers (Phase 2.2) ───────────────────────────────
+
+function detectedTZ() {
+  try { return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"; } catch (_) { return "UTC"; }
+}
+
+function activeUserStatus(name) {
+  if (!name) return null;
+  var p = S.profiles.get(name);
+  if (!p) return null;
+  if (p.statusExpiresAt > 0 && Date.now() >= p.statusExpiresAt) return null;
+  if (!p.statusEmoji && !p.statusText) return null;
+  return { emoji: p.statusEmoji || "", text: p.statusText || "", expiresAt: p.statusExpiresAt || 0 };
+}
+
+function statusEmojiHTML(raw) {
+  var s = String(raw || "").trim();
+  if (!s) return "";
+  return reactionEmojiHTML(s);
+}
+
+function userStatusBadgeHTML(name) {
+  var st = activeUserStatus(name);
+  if (!st) return "";
+  var tip = ((st.emoji ? st.emoji + " " : "") + st.text).trim();
+  return '<span class="user-status-badge" title="' + esc(tip) + '">' + statusEmojiHTML(st.emoji || "💬") + "</span>";
+}
+
+function updateMyStatusUI() {
+  var st = activeUserStatus(S.me);
+  var chip = $("user-chip-status");
+  if (chip) {
+    chip.hidden = !st;
+    chip.innerHTML = st ? statusEmojiHTML(st.emoji || "💬") : "";
+    chip.title = st ? ((st.emoji ? st.emoji + " " : "") + st.text).trim() : "";
+  }
+  var lbl = $("status-label");
+  if (lbl) {
+    if (!st) {
+      lbl.textContent = "";
+    } else {
+      lbl.innerHTML = (st.emoji ? statusEmojiHTML(st.emoji) + (st.text ? " " : "") : "") + esc((st.text || "").slice(0, 16));
+    }
+  }
+}
+
+function onUserStatus(ev) {
+  var p = S.profiles.get(ev.user) || { fullName: "", nickname: "", avatar: "" };
+  p.statusEmoji = ev.statusEmoji || "";
+  p.statusText = ev.statusText || "";
+  p.statusExpiresAt = ev.statusExpiresAt || 0;
+  S.profiles.set(ev.user, p);
+  if (ev.user === S.me) updateMyStatusUI();
+  renderSidebar();
+  renderHeader();
+}
+
+function openStatusModal() {
+  var cur = activeUserStatus(S.me) || { emoji: "", text: "", expiresAt: 0 };
+  var hasExistingExpiry = cur.expiresAt > Date.now();
+  var defaultExpMs = hasExistingExpiry ? cur.expiresAt : Date.now() + 2 * 3600 * 1000;
+  var presets = [
+    ["📅", "In a meeting", 3600],
+    ["🎯", "Focusing", 7200],
+    ["🍽️", "Out for lunch", 3600],
+    ["🌴", "Out of office", 86400],
+  ];
+  var html =
+    '<div class="status-form">' +
+    '<div class="status-presets">' +
+    presets.map(function (p) {
+      return '<button type="button" class="btn btn-sm" data-act="status-preset" data-emoji="' + esc(p[0]) +
+        '" data-text="' + esc(p[1]) + '" data-sec="' + p[2] + '">' + esc(p[0] + " " + p[1]) + "</button>";
+    }).join("") +
+    "</div>" +
+    '<div class="status-inputs">' +
+    '<div class="auth-field status-emoji-field"><span>Emoji</span>' +
+    '<div class="status-emoji-wrap">' +
+    '<button type="button" class="btn status-emoji-btn" id="status-emoji-btn" data-act="status-emoji-pick" title="Choose emoji (including custom server emoji)">' + (cur.emoji ? statusEmojiHTML(cur.emoji) : "😊") + "</button>" +
+    '<input type="hidden" name="emoji" value="' + esc(cur.emoji) + '">' +
+    "</div></div>" +
+    '<label class="auth-field status-text-field"><span>Status</span>' +
+    '<input class="auth-input" type="text" name="text" maxlength="100" placeholder="What\'s your status?" value="' + esc(cur.text) + '" autocomplete="off"></label>' +
+    "</div>" +
+    '<label class="auth-field"><span>Clear after</span>' +
+    '<select class="auth-input" name="clearAfter">' +
+    '<option value="0"' + (hasExistingExpiry ? "" : " selected") + ">Don't clear</option>" +
+    '<option value="1800">30 minutes</option>' +
+    '<option value="3600">1 hour</option>' +
+    '<option value="7200">2 hours</option>' +
+    '<option value="14400">4 hours</option>' +
+    '<option value="86400">24 hours</option>' +
+    '<option value="custom"' + (hasExistingExpiry ? " selected" : "") + ">Custom date &amp; time…</option>" +
+    "</select></label>" +
+    customExpiryHTML("status-custom-expiry", "expDate", "expTime", "status-expiry-summary", defaultExpMs, !hasExistingExpiry) +
+    (cur.emoji || cur.text ? '<button type="button" class="btn btn-sm btn-ghost" data-act="status-clear">Clear current status</button>' : "") +
+    "</div>";
+  var dlg = dialog("Set your status", html, "Save status", "Cancel");
+  var f0 = $("dialog-form");
+  if (f0) bindCustomExpiry(f0.clearAfter, "status-custom-expiry", f0.expDate, f0.expTime, "status-expiry-summary", "Clears");
+  dlg.then(function (f) {
+    if (!f) return;
+    var emoji = f.emoji.value.trim();
+    var text = f.text.value.trim();
+    var expMs = 0;
+    if (emoji || text) {
+      var exp = resolveExpiryValue(f.clearAfter.value, f.expDate && f.expDate.value, f.expTime && f.expTime.value);
+      if (!exp.ok) {
+        toast(exp.error, "error");
+        return;
+      }
+      expMs = exp.ms;
+    }
+    wsSend("setStatus", { emoji: emoji, text: text, expiresAt: expMs });
+  });
+}
+
+// ── Custom Server Emoji (Phase 2.3) ─────────────────────────────────────────
+
+function setCustomEmojiList(list) {
+  S.customEmoji = new Map();
+  (list || []).forEach(function (ce) {
+    if (ce && ce.name) S.customEmoji.set(ce.name.toLowerCase(), ce);
+  });
+  _emojiCatalog = null;
+}
+
+function onCustomEmojiEvent(ev) {
+  setCustomEmojiList(ev.emoji || []);
+  updateMyStatusUI();
+  renderSidebar();
+  renderHeader();
+  S.channels.forEach(function (ch) { if (ch.loaded) rerenderChannel(ch); });
+  if ($("custom-emoji-grid")) renderCustomEmojiModalList();
+}
+
+function customEmojiFromReaction(emoji) {
+  var m = /^:([a-z0-9][a-z0-9_-]{1,31}):$/.exec(String(emoji || ""));
+  return m && S.customEmoji ? (S.customEmoji.get(m[1]) || null) : null;
+}
+
+function reactionEmojiHTML(emoji) {
+  var ce = customEmojiFromReaction(emoji);
+  if (ce) return '<img class="custom-emoji" src="' + esc(ce.url) + '" alt="' + esc(emoji) + '">';
+  return esc(emoji);
+}
+
+var CUSTOM_EMOJI_RE = /:([a-z0-9][a-z0-9_-]{1,31}):/g;
+
+// decorateCustomEmoji replaces :custom_name: in plain text nodes (outside code
+// and links) with trusted <img> elements after DOMPurify runs.
+function decorateCustomEmoji(root) {
+  if (!S.customEmoji || !S.customEmoji.size) return;
+  var walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+    acceptNode: function (n) {
+      return n.parentElement.closest("code, pre, a") ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
+    },
+  });
+  var nodes = [];
+  while (walker.nextNode()) if (walker.currentNode.nodeValue.indexOf(":") >= 0) nodes.push(walker.currentNode);
+  nodes.forEach(function (node) {
+    var text = node.nodeValue;
+    var re = new RegExp(CUSTOM_EMOJI_RE.source, "g");
+    var frag = document.createDocumentFragment();
+    var last = 0, m, any = false;
+    while ((m = re.exec(text))) {
+      var ce = S.customEmoji.get(m[1]);
+      if (!ce) continue;
+      any = true;
+      if (m.index > last) frag.appendChild(document.createTextNode(text.slice(last, m.index)));
+      var img = document.createElement("img");
+      img.className = "custom-emoji";
+      img.src = ce.url;
+      img.alt = ":" + ce.name + ":";
+      img.title = ":" + ce.name + ":";
+      frag.appendChild(img);
+      last = m.index + m[0].length;
+    }
+    if (!any) return;
+    if (last < text.length) frag.appendChild(document.createTextNode(text.slice(last)));
+    node.parentNode.replaceChild(frag, node);
+  });
+}
+
+function canUploadEmoji() {
+  return S.admin || S.policy.customEmoji === "everyone";
+}
+
+function renderCustomEmojiModalList() {
+  var grid = $("custom-emoji-grid");
+  if (!grid) return;
+  var list = Array.from(S.customEmoji.values()).sort(function (a, b) { return a.name.localeCompare(b.name); });
+  if (!list.length) {
+    grid.innerHTML = '<p class="modal-note">No custom emoji uploaded on this server yet.</p>';
+    return;
+  }
+  grid.innerHTML = list.map(function (ce) {
+    var canDel = S.admin || (ce.createdBy && ce.createdBy === S.me);
+    return '<div class="ce-row">' +
+      '<img class="custom-emoji custom-emoji-lg" src="' + esc(ce.url) + '" alt=":' + esc(ce.name) + ':">' +
+      '<div class="ce-meta"><span class="auth-mono">:' + esc(ce.name) + ":</span>" +
+      (ce.createdBy ? '<small>by ' + esc(displayName(ce.createdBy)) + "</small>" : "") + "</div>" +
+      (canDel ? '<button type="button" class="btn btn-sm btn-ghost btn-danger-ghost" data-act="emoji-delete" data-name="' + esc(ce.name) + '">Delete</button>' : "") +
+      "</div>";
+  }).join("");
+}
+
+function openCustomEmojiModal() {
+  var uploadBox = canUploadEmoji()
+    ? '<div class="ce-upload">' +
+      '<div class="ce-picker-row">' +
+        '<div class="ce-preview" id="ce-preview"><span class="ce-preview-empty">✨</span></div>' +
+        '<div class="ce-picker-controls">' +
+          '<div class="ce-picker-btns">' +
+            '<button type="button" class="btn btn-sm" data-act="emoji-pick">Choose image</button>' +
+            '<span class="ce-file-label" id="ce-file-label">No image selected</span>' +
+          '</div>' +
+          '<small class="auth-hint">PNG, WebP or GIF · max 256 KiB (static images resized to 128 px).</small>' +
+        '</div>' +
+        '<input type="file" id="ce-file" accept="image/png,image/webp,image/gif" hidden>' +
+      '</div>' +
+      '<div class="ce-name-row">' +
+        '<label class="auth-field"><span>Shortcode name</span>' +
+        '<input class="auth-input auth-mono" type="text" id="ce-name" maxlength="32" placeholder="e.g. party_parrot" pattern="[a-z0-9][a-z0-9_-]{1,31}" autocomplete="off"></label>' +
+        '<button type="button" class="btn btn-accent ce-submit" data-act="emoji-upload">Upload</button>' +
+      '</div>' +
+      "</div>"
+    : '<p class="modal-note">Only server admins can upload new custom emoji. You can use any emoji below with <code>:name:</code> or in reactions.</p>';
+  var html = uploadBox + '<div class="ce-grid" id="custom-emoji-grid"></div>';
+  dialog("Custom server emoji", html, null, "Close", true);
+  renderCustomEmojiModalList();
+  var fileEl = $("ce-file");
+  if (fileEl) {
+    fileEl.addEventListener("change", function () {
+      var file = fileEl.files && fileEl.files[0];
+      var lbl = $("ce-file-label");
+      var prev = $("ce-preview");
+      if (!file) {
+        if (lbl) lbl.textContent = "No image selected";
+        if (prev) prev.innerHTML = '<span class="ce-preview-empty">✨</span>';
+        return;
+      }
+      if (lbl) lbl.textContent = file.name + " · " + fmtSize(file.size);
+      if (prev) {
+        var url = URL.createObjectURL(file);
+        prev.innerHTML = "";
+        var img = document.createElement("img");
+        img.src = url;
+        img.alt = file.name;
+        img.onload = function () { URL.revokeObjectURL(url); };
+        prev.appendChild(img);
+      }
+      var nameEl = $("ce-name");
+      if (nameEl && !nameEl.value.trim()) {
+        var suggested = file.name.replace(/\.[^.]+$/, "").toLowerCase().replace(/[^a-z0-9_-]+/g, "_").replace(/^[^a-z0-9]+/, "").slice(0, 32);
+        if (suggested.length >= 2) nameEl.value = suggested;
+      }
+    });
+  }
+}
+
+function uploadCustomEmoji() {
+  var nameEl = $("ce-name"), fileEl = $("ce-file");
+  if (!nameEl || !fileEl) return;
+  var name = nameEl.value.trim().toLowerCase();
+  var file = fileEl.files && fileEl.files[0];
+  if (!/^[a-z0-9][a-z0-9_-]{1,31}$/.test(name)) {
+    toast("Emoji name must be 2–32 characters: a-z, 0-9, '-' or '_'", "error");
+    return;
+  }
+  if (!file) {
+    toast("Choose a PNG, WebP, or GIF image", "error");
+    return;
+  }
+  var fd = new FormData();
+  fd.append("name", name);
+  fd.append("file", file);
+  fetch("/emoji", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "X-CSRF-Token": csrf() },
+    body: fd,
+  }).then(function (r) {
+    return r.json().catch(function () { return {}; }).then(function (d) {
+      if (!r.ok) throw new Error(d.error || "HTTP " + r.status);
+      return d;
+    });
+  }).then(function (ce) {
+    nameEl.value = "";
+    fileEl.value = "";
+    var lbl = $("ce-file-label");
+    if (lbl) lbl.textContent = "No image selected";
+    var prev = $("ce-preview");
+    if (prev) prev.innerHTML = '<span class="ce-preview-empty">✨</span>';
+    toast("Added :" + ce.name + ":", "success");
+  }).catch(function (err) { toast(err.message || "Upload failed", "error"); });
+}
+
+function deleteCustomEmoji(name) {
+  fetch("/emoji/" + encodeURIComponent(name), {
+    method: "DELETE",
+    credentials: "same-origin",
+    headers: { "X-CSRF-Token": csrf() },
+  }).then(function (r) {
+    if (!r.ok) return r.json().catch(function () { return {}; }).then(function (d) { throw new Error(d.error || "HTTP " + r.status); });
+  }).then(function () {
+    toast("Deleted :" + name + ":", "success");
+  }).catch(function (err) { toast(err.message || "Delete failed", "error"); });
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// PHASE 3: ACTIVE SESSIONS, OIDC/SSO, RETENTION, BRANDING, INVITES, STORAGE
+// ══════════════════════════════════════════════════════════════════════════════
+
+// ── 3.1 Active Sessions & Device Management ─────────────────────────────────
+
+function openSessionsModal() {
+  fetch("/auth/sessions", { credentials: "same-origin", cache: "no-store" })
+    .then(function (r) { return r.json().then(function (d) { if (!r.ok) throw new Error(d.error || "HTTP " + r.status); return d; }); })
+    .then(function (data) {
+      var list = data.sessions || [];
+      var others = list.filter(function (s) { return !s.current; }).length;
+      var rows = list.map(function (s) {
+        var dev = window.HytteSessions ? HytteSessions.parseUA(s.userAgent) : (s.userAgent || "Browser");
+        var badges = (s.current ? '<span class="admin-tag">this device</span>' : "") +
+          (s.hasPush ? '<span class="admin-tag">push enabled</span>' : "");
+        var sub = "Signed in " + fmtDate(s.createdAt) +
+          (s.lastSeenAt ? " · active " + relTime(s.lastSeenAt * 1000) : "");
+        return '<div class="admin-row"><div><b>' + esc(dev) + "</b> " + badges +
+          '<div class="admin-sub">' + esc(sub) + "</div></div>" +
+          '<div class="admin-acts">' +
+          (!s.current ? '<button type="button" class="btn btn-sm btn-danger-ghost" data-act="session-revoke" data-id="' + esc(s.id) + '">Sign out</button>' : "") +
+          "</div></div>";
+      }).join("");
+      var html =
+        '<div class="admin-bar"><span class="admin-sub">' + list.length + (list.length === 1 ? " active session" : " active sessions") + "</span>" +
+        (others > 0 ? '<button type="button" class="btn btn-sm btn-danger-ghost" data-act="session-revoke-others">Sign out all other devices</button>' : "") +
+        "</div>" + (rows || '<p class="modal-note">No active sessions found.</p>');
+      dialog("Active sessions", html, null, "Close", true);
+    }).catch(function (err) { toast(err.message || "Could not load sessions", "error"); });
+}
+
+// ── 3.2 OIDC / SSO User Management & First-Time E2E Setup ───────────────────
+
+function openSSOManageModal() {
+  fetch("/auth/oidc/status", { credentials: "same-origin", cache: "no-store" })
+    .then(function (r) { return r.json().then(function (d) { if (!r.ok) throw new Error(d.error || "HTTP " + r.status); return d; }); })
+    .then(function (st) {
+      var ids = st.identities || [];
+      var rows = ids.map(function (oi) {
+        return '<div class="admin-row"><div><b>' + esc(oi.email || oi.subject) + "</b>" +
+          '<div class="admin-sub">' + esc(oi.issuer) + " · linked " + esc(fmtDate(oi.linkedAt)) + "</div></div>" +
+          '<div class="admin-acts"><button type="button" class="btn btn-sm btn-danger-ghost" data-act="sso-unlink" data-issuer="' + esc(oi.issuer) + '" data-subject="' + esc(oi.subject) + '">Unlink</button></div></div>';
+      }).join("");
+      var html =
+        '<p class="modal-note">Link your account to this server\'s single sign-on provider (Keycloak, Authentik, Authelia, Pocket ID, etc.) while keeping your existing end-to-end encryption keys and chat history.</p>' +
+        (rows || '<p class="modal-note">No SSO identities linked to your account yet.</p>') +
+        (st.configured ? '<div class="modal-actions" style="justify-content:flex-start;margin-top:12px"><a class="btn btn-accent" href="/auth/oidc/link">Link ' + esc(st.buttonLabel || "SSO") + "</a></div>" : '<p class="modal-note">Single sign-on is not currently enabled on this server.</p>');
+      dialog("Single sign-on (SSO)", html, null, "Close", true);
+    }).catch(function (err) { toast(err.message || "Could not load SSO status", "error"); });
+}
+
+// setupOIDCKeys runs once after just-in-time OIDC account creation so the user
+// generates their X25519/Ed25519 identity keys and local unlock passphrase.
+function setupOIDCKeys() {
+  return new Promise(function (resolve) {
+    var modal = $("e2e-setup-modal");
+    var form = $("e2e-setup-form");
+    modal.hidden = false;
+    form.password.focus();
+    form.onsubmit = function (e) {
+      e.preventDefault();
+      var pw = form.password.value;
+      if (pw.length < 10) return toast("Use a passphrase of at least 10 characters", "error");
+      if (pw !== form.password2.value) return toast("The passphrases don't match", "error");
+      var btn = form.querySelector('button[type="submit"].btn-accent');
+      btn.disabled = true;
+      btn.textContent = "Creating keys…";
+      var identity;
+      E2E.generateIdentity()
+        .then(function (id) {
+          identity = id;
+          return E2E.accountFor(S.me, pw, id);
+        })
+        .then(function (acc) {
+          return apiPost("/auth/oidc/setup-keys", acc);
+        })
+        .then(function (res) {
+          return E2E.importIdentity(identity.priv).then(function (k) {
+            return Keystore.save(S.me, res.keyId, k, !form.public.checked);
+          });
+        })
+        .then(function () {
+          modal.hidden = true;
+          form.reset();
+          resolve();
+        })
+        .catch(function (err) {
+          toast(err.message || "Could not create encryption keys", "error");
+          btn.disabled = false;
+          btn.textContent = "Create encryption keys";
+        });
+    };
+  });
+}
+
+// ── 3.3 Disappearing Messages / Channel Retention ───────────────────────────
+
+function openRetentionModal() {
+  var ch = currentChannel();
+  if (!ch) return;
+  if (ch.kind === "channel" && !S.admin) {
+    toast("Only admins can change message retention in public channels", "warn");
+    return;
+  }
+  var cur = Number(ch.retentionSeconds) || 0;
+  var opts = [
+    [0, "Off (keep messages forever)"],
+    [86400, "24 hours"],
+    [604800, "7 days"],
+    [2592000, "30 days"],
+    [7776000, "90 days"],
+  ];
+  var html =
+    '<p class="modal-note">Messages older than the selected period are automatically deleted from the server (pinned messages are kept).</p>' +
+    '<div class="radio-list">' + opts.map(function (o) {
+      return '<label class="modal-check"><input type="radio" name="seconds" value="' + o[0] + '"' + (o[0] === cur ? " checked" : "") + "><span>" + esc(o[1]) + "</span></label>";
+    }).join("") + "</div>";
+  dialog("Message retention · " + channelLabel(ch), html, "Save").then(function (f) {
+    if (!f) return;
+    wsSend("setRetention", { channel: ch.id, seconds: Number(f.seconds.value) || 0 });
+  });
+}
+
+function onChannelPruned(ev) {
+  var ch = S.channels.get(ev.channel);
+  var cutoff = Number(ev.cutoffMs) || 0;
+  if (!ch || !cutoff) return;
+  if (ch.pane) {
+    var list = ch.pane.querySelector(".msgs");
+    if (list) {
+      var removed = false;
+      list.querySelectorAll(".msg").forEach(function (card) {
+        var ts = Number(card.dataset.ts) || 0;
+        if (ts > 0 && ts < cutoff && !card.classList.contains("pinned")) {
+          card.remove();
+          removed = true;
+        }
+      });
+      if (removed) regroup(list);
+    }
+  }
+  if (S.index) {
+    var drop = [];
+    S.index.docs.forEach(function (d) {
+      if (d.c === ch.id && d.ts > 0 && d.ts < cutoff) drop.push(d.id);
+    });
+    drop.forEach(function (id) { S.index.remove(id); });
+  }
+  if (S.outbox) S.outbox.pruneChannelBefore(ch.id, cutoff);
+}
+
+// ── 3.2/3.4/3.5 Admin OIDC, Branding, Invites & Storage ─────────────────────
+
+function renderAdminOIDCBox(st) {
+  var o = Object.assign({
+    enabled: false, issuer: "", clientId: "", hasClientSecret: false,
+    scopes: "openid profile email", buttonLabel: "Sign in with SSO",
+    autoRegister: false, disableLocalLogin: false, adminClaim: "", adminValue: "", trustIdpMfa: false,
+  }, st.oidc || {}, oidcDraft || {});
+  oidcDraft = null;
+  var dis = st.isOwner ? "" : " disabled";
+  var statusTag = st.oidc && st.oidc.configured
+    ? '<span class="admin-tag">enabled</span>'
+    : o.enabled ? '<span class="admin-tag warn">incomplete</span>' : '<span class="admin-tag">off</span>';
+  var cb = location.origin + "/auth/oidc/callback";
+  return '<div class="admin-smtp" id="admin-oidc" style="margin-top:14px">' +
+    '<div class="admin-bar"><div><b>Single Sign-On (OIDC)</b> ' + statusTag +
+      '<div class="admin-sub">Works with Keycloak, Authentik, Authelia, Pocket ID, Entra ID, and Google Workspace. Callback URL: <code>' + esc(cb) + "</code></div></div>" +
+      '<label class="modal-check admin-smtp-toggle"><input type="checkbox" data-oidc="enabled"' + (o.enabled ? " checked" : "") + dis + "><span>Enabled</span></label></div>" +
+    '<div class="admin-smtp-grid">' +
+      '<label class="auth-field"><span>Issuer URL</span><input class="auth-input" data-oidc="issuer" maxlength="512" placeholder="https://keycloak.example.com/realms/myteam" value="' + esc(o.issuer) + '" autocomplete="off"' + dis + "></label>" +
+      '<label class="auth-field"><span>Client ID</span><input class="auth-input" data-oidc="clientId" maxlength="256" placeholder="hytte" value="' + esc(o.clientId) + '" autocomplete="off"' + dis + "></label>" +
+    "</div>" +
+    '<div class="admin-smtp-grid">' +
+      '<label class="auth-field"><span>Client secret <small>(optional for PKCE)</small></span><input class="auth-input" type="password" data-oidc="clientSecret" maxlength="512" placeholder="' + (o.hasClientSecret ? "•••••••• (saved — leave blank to keep)" : "Optional client secret") + '" autocomplete="new-password"' + dis + "></label>" +
+      '<label class="auth-field"><span>Button label</span><input class="auth-input" data-oidc="buttonLabel" maxlength="64" placeholder="Sign in with Keycloak" value="' + esc(o.buttonLabel) + '" autocomplete="off"' + dis + "></label>" +
+    "</div>" +
+    '<div class="admin-smtp-grid">' +
+      '<label class="auth-field"><span>Scopes</span><input class="auth-input auth-mono" data-oidc="scopes" maxlength="256" value="' + esc(o.scopes) + '" autocomplete="off"' + dis + "></label>" +
+      '<label class="auth-field"><span>Admin role claim (optional)</span><input class="auth-input auth-mono" data-oidc="adminClaim" maxlength="128" placeholder="groups or realm_access.roles" value="' + esc(o.adminClaim) + '" autocomplete="off"' + dis + "></label>" +
+    "</div>" +
+    '<div class="admin-smtp-grid">' +
+      '<label class="auth-field"><span>Admin role value</span><input class="auth-input auth-mono" data-oidc="adminValue" maxlength="128" placeholder="hytte-admins" value="' + esc(o.adminValue) + '" autocomplete="off"' + dis + "></label>" +
+      '<div class="oidc-checks">' +
+        '<label class="modal-check"><input type="checkbox" data-oidc="autoRegister"' + (o.autoRegister ? " checked" : "") + dis + '><span>Auto-create accounts on first SSO login</span></label>' +
+        '<label class="modal-check"><input type="checkbox" data-oidc="trustIdpMfa"' + (o.trustIdpMfa ? " checked" : "") + dis + '><span>Trust IdP MFA (satisfies require MFA)</span></label>' +
+        '<label class="modal-check"><input type="checkbox" data-oidc="disableLocalLogin"' + (o.disableLocalLogin ? " checked" : "") + dis + '><span>Disable local password login</span></label>' +
+      "</div>" +
+    "</div>" +
+    (o.hasClientSecret && st.isOwner ? '<label class="modal-check admin-smtp-clear"><input type="checkbox" data-oidc="clearSecret"><span>Clear saved client secret</span></label>' : "") +
+    '<div class="admin-smtp-foot">' +
+      (st.isOwner
+        ? '<span class="admin-sub">Defaults load from <code>HYTTE_OIDC_*</code>; saving here overrides them.</span>' +
+          '<div class="admin-acts"><button type="button" class="btn btn-sm" data-act="admin-oidc-test">Test discovery</button>' +
+          '<button type="button" class="btn btn-sm btn-accent" data-act="admin-oidc-save">Save SSO settings</button></div>'
+        : '<span class="admin-sub">Only an instance owner can edit or test SSO settings.</span>') +
+    "</div></div>";
+}
+
+function readOIDCForm() {
+  var box = $("admin-oidc");
+  if (!box) return null;
+  var get = function (k) { var e = box.querySelector('[data-oidc="' + k + '"]'); return e ? e.value.trim() : ""; };
+  var chk = function (k) { var e = box.querySelector('[data-oidc="' + k + '"]'); return !!(e && e.checked); };
+  var secEl = box.querySelector('[data-oidc="clientSecret"]');
+  return {
+    enabled: chk("enabled"),
+    issuer: get("issuer"),
+    clientId: get("clientId"),
+    clientSecret: secEl ? secEl.value : "",
+    clearSecret: chk("clearSecret"),
+    scopes: get("scopes") || "openid profile email",
+    buttonLabel: get("buttonLabel") || "Sign in with SSO",
+    adminClaim: get("adminClaim"),
+    adminValue: get("adminValue"),
+    autoRegister: chk("autoRegister"),
+    trustIdpMfa: chk("trustIdpMfa"),
+    disableLocalLogin: chk("disableLocalLogin"),
+  };
+}
+
+function adminOIDCSave() {
+  var form = readOIDCForm();
+  if (!form) return;
+  if (form.enabled && (!form.issuer || !form.clientId)) {
+    return toast("Enter an Issuer URL and Client ID to enable SSO", "error");
+  }
+  oidcDraft = form;
+  dialog("Save SSO settings?",
+    '<p class="modal-text">Confirm with your owner password to update the server\'s OpenID Connect settings.</p>' +
+    '<label class="auth-field"><span>Your password (required)</span><input class="auth-input" type="password" name="pw" autocomplete="current-password" required></label>',
+    "Save").then(function (f) {
+    if (!f) return openAdmin("settings");
+    return deriveStepUp(f.pw.value).then(function (auth) {
+      return apiPost("/admin/oidc", Object.assign({}, form, { auth: auth }));
+    }).then(function () {
+      oidcDraft = null;
+      toast("SSO settings saved", "success");
+      openAdmin("settings");
+    });
+  }).catch(function (err) { toast(err.message, "error"); openAdmin("settings"); });
+}
+
+function adminOIDCTest() {
+  var form = readOIDCForm();
+  var issuer = (form && form.issuer) || (lastAdminState && lastAdminState.oidc && lastAdminState.oidc.issuer) || "";
+  if (!issuer) return toast("Enter an Issuer URL first", "error");
+  apiPost("/admin/oidc/test", { issuer: issuer }).then(function (res) {
+    toast("Discovery OK (" + res.jwksKeys + " signing keys found for " + res.issuer + ")", "success");
+  }).catch(function (err) { toast(err.message || "Discovery failed", "error"); });
+}
+
+function renderAdminBrandingBox(st) {
+  var b = st.branding || { name: "hytte", welcome: "", logoUrl: "" };
+  var dis = st.isOwner ? "" : " disabled";
+  return '<div class="admin-smtp" id="admin-branding" style="margin-top:14px">' +
+    '<div class="admin-bar"><div><b>Workspace branding</b>' +
+      '<div class="admin-sub">Customize the instance name, logo, and login tagline.</div></div></div>' +
+    '<div class="ce-picker-row" style="margin-bottom:8px">' +
+      '<div class="ce-preview" id="brand-logo-preview">' +
+        (b.logoUrl ? '<img src="' + esc(b.logoUrl) + '" alt="logo">' : '<span class="ce-preview-empty">🏠</span>') +
+      "</div>" +
+      '<div class="ce-picker-controls"><div class="ce-picker-btns">' +
+        (st.isOwner ? '<button type="button" class="btn btn-sm" data-act="admin-brand-logo-pick">Upload logo</button>' : "") +
+        (st.isOwner && b.logoUrl ? '<button type="button" class="btn btn-sm btn-ghost" data-act="admin-brand-logo-del">Remove</button>' : "") +
+      '</div><small class="auth-hint">PNG, WebP or JPEG · resized to 128 px (max 1 MiB).</small></div>' +
+      '<input type="file" id="brand-logo-file" accept="image/png,image/webp,image/jpeg" hidden>' +
+    "</div>" +
+    '<div class="admin-smtp-grid">' +
+      '<label class="auth-field"><span>Workspace name</span><input class="auth-input" data-brand="name" maxlength="48" value="' + esc(b.name || "hytte") + '"' + dis + "></label>" +
+      '<label class="auth-field"><span>Login tagline / welcome</span><input class="auth-input" data-brand="welcome" maxlength="200" value="' + esc(b.welcome || "") + '"' + dis + "></label>" +
+    "</div>" +
+    '<div class="admin-smtp-foot">' +
+      (st.isOwner
+        ? '<span class="admin-sub">Reload the page after saving to see header updates.</span>' +
+          '<button type="button" class="btn btn-sm btn-accent" data-act="admin-brand-save">Save branding</button>'
+        : '<span class="admin-sub">Only an instance owner can edit workspace branding.</span>') +
+    "</div></div>";
+}
+
+function adminBrandSave() {
+  var box = $("admin-branding");
+  if (!box) return;
+  var name = (box.querySelector('[data-brand="name"]').value || "").trim();
+  var welcome = (box.querySelector('[data-brand="welcome"]').value || "").trim();
+  dialog("Save workspace branding?",
+    '<p class="modal-text">Confirm with your owner password to update branding.</p>' +
+    '<label class="auth-field"><span>Your password (required)</span><input class="auth-input" type="password" name="pw" autocomplete="current-password" required></label>',
+    "Save").then(function (f) {
+    if (!f) return openAdmin("settings");
+    return deriveStepUp(f.pw.value).then(function (auth) {
+      return apiPost("/admin/branding", { name: name, welcome: welcome, auth: auth });
+    }).then(function () {
+      toast("Branding saved", "success");
+      openAdmin("settings");
+    });
+  }).catch(function (err) { toast(err.message, "error"); openAdmin("settings"); });
+}
+
+function adminBrandLogoPick() {
+  var inp = $("brand-logo-file");
+  if (!inp) return;
+  inp.onchange = function () {
+    var file = inp.files && inp.files[0];
+    if (!file) return;
+    var fd = new FormData();
+    fd.append("file", file);
+    fetch("/admin/branding/logo", {
+      method: "POST", credentials: "same-origin", headers: { "X-CSRF-Token": csrf() }, body: fd,
+    }).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (d) { if (!r.ok) throw new Error(d.error || "HTTP " + r.status); return d; });
+    }).then(function () {
+      toast("Workspace logo updated", "success");
+      openAdmin("settings");
+    }).catch(function (err) { toast(err.message || "Logo upload failed", "error"); });
+  };
+  inp.click();
+}
+
+function adminBrandLogoDel() {
+  fetch("/admin/branding/logo", {
+    method: "DELETE", credentials: "same-origin", headers: { "X-CSRF-Token": csrf() },
+  }).then(function (r) {
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    toast("Workspace logo removed", "success");
+    openAdmin("settings");
+  }).catch(function (err) { toast(err.message || "Could not remove logo", "error"); });
+}
+
+function adminInviteCreate() {
+  var html =
+    '<label class="auth-field"><span>Label <small>(optional)</small></span>' +
+    '<input class="auth-input" name="label" maxlength="80" placeholder="e.g. Engineering onboarding" autocomplete="off"></label>' +
+    '<label class="auth-field"><span>Max uses <small>(0 = unlimited)</small></span>' +
+    '<input class="auth-input" type="number" name="maxUses" min="0" max="10000" value="10"></label>' +
+    '<label class="auth-field"><span>Expires after</span>' +
+    '<select class="auth-input" name="ttlHours">' +
+    '<option value="24">24 hours</option><option value="168" selected>7 days</option><option value="720">30 days</option><option value="0">Never</option>' +
+    "</select></label>";
+  dialog("New reusable invite link", html, "Create link").then(function (f) {
+    if (!f) return openAdmin("users");
+    return apiPost("/admin/invites", {
+      label: f.label.value.trim(),
+      maxUses: Number(f.maxUses.value) || 0,
+      ttlHours: Number(f.ttlHours.value) || 0,
+    }).then(function (res) {
+      var link = (res && res.link) || "";
+      copyText(link).catch(function () {});
+      return dialog("Invite link created",
+        '<p class="modal-note">Share this link with the people you want to invite. It is only displayed once.</p>' +
+        '<code class="recovery-key" style="font-size:12px;word-break:break-all">' + esc(link) + "</code>",
+        null, "Done").then(function () { openAdmin("users"); });
+    });
+  }).catch(function (err) { toast(err.message, "error"); openAdmin("users"); });
+}
+
+function adminInviteRevoke(id) {
+  confirmDialog("Revoke invite link?", "People with this link will no longer be able to sign up. Existing accounts are unaffected.", "Revoke")
+    .then(function (ok) {
+      if (!ok) return openAdmin("users");
+      return apiPost("/admin/invites/revoke", { id: id }).then(function () {
+        toast("Invite link revoked", "success");
+        openAdmin("users");
+      });
+    }).catch(function (err) { toast(err.message, "error"); openAdmin("users"); });
+}
+
+// ── Admin → Bots (Phase 5.2) ──
+function botChannelPicker(selected) {
+  var chans = ((lastAdminState && lastAdminState.channels) || []).filter(function (c) { return !c.archived; });
+  if (!chans.length) return '<p class="modal-note">No channels yet.</p>';
+  var sel = new Set(selected || []);
+  return '<div class="bot-channel-pick">' + chans.map(function (c) {
+    return '<label class="bot-channel-opt"><input type="checkbox" name="ch" value="' + c.id + '"' + (sel.has(c.id) ? " checked" : "") + "> " +
+      (c.kind === "private" ? "🔒 " : "#") + esc(c.name) + "</label>";
+  }).join("") + "</div>";
+}
+
+function pickedChannels(f) {
+  return checkedValues(f, "ch").map(Number);
+}
+
+function showBotToken(name, token) {
+  copyText(token).catch(function () {});
+  var host = location.origin;
+  return dialog("Token for @" + name,
+    '<p class="modal-note">Copied to the clipboard. It is only displayed once — store it in your CI secrets or bot config.</p>' +
+    '<code class="recovery-key" style="font-size:12px;word-break:break-all">' + esc(token) + "</code>" +
+    '<p class="modal-note">Initialize the bot\'s E2E identity:</p>' +
+    '<code class="recovery-key" style="font-size:12px;word-break:break-all">hytte-bot init --server ' + esc(host) + " --token " + esc(token) + "</code>",
+    null, "Done").then(function () { openAdmin("bots"); });
+}
+
+function adminBotCreate() {
+  var html =
+    '<label class="auth-field"><span>Username</span>' +
+    '<input class="auth-input" name="username" maxlength="32" placeholder="e.g. deploybot" autocomplete="off" required></label>' +
+    '<label class="auth-field"><span>Display name <small>(optional)</small></span>' +
+    '<input class="auth-input" name="fullName" maxlength="80" placeholder="e.g. Deploy Bot" autocomplete="off"></label>' +
+    '<label class="auth-field"><span>Token name <small>(optional)</small></span>' +
+    '<input class="auth-input" name="tokenName" maxlength="64" placeholder="e.g. github-actions" autocomplete="off"></label>' +
+    '<div class="auth-field"><span>Channels</span>' + botChannelPicker([]) + "</div>" +
+    '<p class="modal-note">The bot can only read and post in the channels you assign. Members re-share the channel key with it once it has run <code>hytte-bot init</code>.</p>';
+  dialog("Create bot", html, "Create bot").then(function (f) {
+    if (!f) return openAdmin("bots");
+    return apiPost("/admin/bots", {
+      username: f.username.value.trim(),
+      fullName: f.fullName.value.trim(),
+      tokenName: f.tokenName.value.trim(),
+      channels: pickedChannels(f),
+    }).then(function (res) { return showBotToken(res.username, res.token); });
+  }).catch(function (err) { toast(err.message, "error"); openAdmin("bots"); });
+}
+
+function adminBotChannels(el) {
+  var id = Number(el.dataset.id), name = el.dataset.name;
+  var bot = ((lastAdminState && lastAdminState.bots) || []).find(function (b) { return b.id === id; });
+  var cur = ((bot && bot.channels) || []).map(function (c) { return c.id; });
+  dialog("Channels for @" + name, botChannelPicker(cur) +
+    '<p class="modal-note">Removing a channel rotates its key so the bot can\'t read future messages.</p>', "Save")
+    .then(function (f) {
+      if (!f) return openAdmin("bots");
+      return apiPost("/admin/bots/channels", { userId: id, channels: pickedChannels(f) }).then(function () {
+        toast("Bot channels updated", "success");
+        openAdmin("bots");
+      });
+    }).catch(function (err) { toast(err.message, "error"); openAdmin("bots"); });
+}
+
+function adminBotTokenNew(el) {
+  var id = Number(el.dataset.id), name = el.dataset.name;
+  dialog("New token for @" + name,
+    '<label class="auth-field"><span>Token name</span><input class="auth-input" name="name" maxlength="64" placeholder="e.g. grafana-bridge" autocomplete="off"></label>',
+    "Create token").then(function (f) {
+      if (!f) return openAdmin("bots");
+      return apiPost("/admin/bots/tokens", { userId: id, name: f.name.value.trim() })
+        .then(function (res) { return showBotToken(name, res.token); });
+    }).catch(function (err) { toast(err.message, "error"); openAdmin("bots"); });
+}
+
+function adminBotTokenRevoke(el) {
+  confirmDialog("Revoke bot token?", "Clients using this token are disconnected immediately and can no longer sign in.", "Revoke")
+    .then(function (ok) {
+      if (!ok) return openAdmin("bots");
+      return apiPost("/admin/bots/tokens/revoke", { id: Number(el.dataset.id) }).then(function () {
+        toast("Token revoked", "success");
+        openAdmin("bots");
+      });
+    }).catch(function (err) { toast(err.message, "error"); openAdmin("bots"); });
+}
+
+function loadAdminStorage() {
+  fetch("/admin/storage", { credentials: "same-origin", cache: "no-store" })
+    .then(function (r) { return r.json().then(function (d) { if (!r.ok) throw new Error(d.error || "HTTP " + r.status); return d; }); })
+    .then(function (st) {
+      var box = $("admin-storage-box");
+      if (!box) return;
+      var up = st.uploads || { totalFiles: 0, totalBytes: 0, byUser: [], byChannel: [] };
+      var dbTotal = (st.dbBytes || 0) + (st.walBytes || 0) + (st.shmBytes || 0);
+      var userRows = (up.byUser || []).map(function (u) {
+        return '<div class="admin-row"><div><b>' + esc(displayName(u.username)) + '</b> <small class="people-handle">@' + esc(u.username) + "</small></div>" +
+          '<div class="admin-sub">' + u.files + " files · <b>" + esc(fmtSize(u.bytes)) + "</b></div></div>";
+      }).join("") || '<p class="modal-note">No uploads yet.</p>';
+      var chRows = (up.byChannel || []).map(function (c) {
+        var label = c.kind === "unassigned" ? "(unassigned)" : (c.name ? "#" + c.name : c.kind + " #" + c.channelId);
+        return '<div class="admin-row"><div><b>' + esc(label) + "</b></div>" +
+          '<div class="admin-sub">' + c.files + " files · <b>" + esc(fmtSize(c.bytes)) + "</b></div></div>";
+      }).join("") || '<p class="modal-note">No channel uploads yet.</p>';
+      box.innerHTML =
+        '<div class="storage-cards">' +
+          '<div class="storage-card"><span class="admin-sub">SQLite DB (+WAL)</span><b>' + esc(fmtSize(dbTotal)) + "</b></div>" +
+          '<div class="storage-card"><span class="admin-sub">Encrypted uploads (' + up.totalFiles + ')</span><b>' + esc(fmtSize(up.totalBytes)) + "</b></div>" +
+          '<div class="storage-card"><span class="admin-sub">Orphaned files (' + (st.orphanCount || 0) + ')</span><b>' + esc(fmtSize(st.orphanBytes || 0)) + "</b></div>" +
+        "</div>" +
+        '<div class="admin-bar" style="margin:12px 0"><span class="admin-sub">Maintenance</span><div class="admin-acts">' +
+          (st.orphanCount > 0 ? '<button type="button" class="btn btn-sm" data-act="admin-storage-clean" data-mode="orphans">Clean up orphans</button>' : "") +
+          '<button type="button" class="btn btn-sm btn-danger-ghost" data-act="admin-storage-clean" data-mode="old">Prune old uploads…</button>' +
+        "</div></div>" +
+        '<h4 class="storage-subhead">By user</h4>' + userRows +
+        '<h4 class="storage-subhead">By conversation</h4>' + chRows;
+    }).catch(function (err) {
+      var box = $("admin-storage-box");
+      if (box) box.innerHTML = '<p class="modal-note">' + esc(err.message || "Could not load storage stats") + "</p>";
+    });
+}
+
+function adminStorageClean(mode) {
+  var isOrphans = mode === "orphans";
+  var extra = isOrphans
+    ? '<p class="modal-text">Delete unreferenced upload files on disk? Active message attachments are not affected.</p>'
+    : '<p class="modal-text">Delete encrypted upload files older than the specified number of days. Messages referencing them will show an unavailable attachment.</p>' +
+      '<label class="auth-field"><span>Delete uploads older than (days)</span><input class="auth-input" type="number" name="days" min="1" max="3650" value="90" required></label>';
+  dialog(isOrphans ? "Clean up orphaned files?" : "Prune old uploads?",
+    extra + '<label class="auth-field"><span>Your password (required)</span><input class="auth-input" type="password" name="pw" autocomplete="current-password" required></label>',
+    isOrphans ? "Clean up" : "Prune").then(function (f) {
+    if (!f) return openAdmin("storage");
+    var payload = { orphans: isOrphans, olderThanDays: isOrphans ? 0 : (Number(f.days.value) || 0) };
+    return deriveStepUp(f.pw.value).then(function (auth) {
+      return apiPost("/admin/storage/cleanup", Object.assign(payload, { auth: auth }));
+    }).then(function (res) {
+      toast("Removed " + res.removedFiles + " files (" + fmtSize(res.freedBytes) + " freed)", "success");
+      openAdmin("storage");
+    });
+  }).catch(function (err) { toast(err.message, "error"); openAdmin("storage"); });
 }
 
 // ── Menus ───────────────────────────────────────────────────────────────────
@@ -5615,7 +8405,126 @@ var ACTIONS = {
   "close-drawers": function () {
     document.body.classList.remove("nav-open");
     if (searchOpen()) closeSearchPanel();
+    if (S.activeDrawer) closeRightPanels(null);
     if (S.thread && window.innerWidth < 1100) { var ch = currentChannel(); if (ch) go(ch); }
+  },
+  "open-switcher": openSwitcher,
+  "new-poll": function (el) { openPollModal(composerOf(el)); },
+  "poll-add-opt": function () {
+    var list = $("poll-opt-list");
+    if (!list) return;
+    var n = list.querySelectorAll(".poll-opt-row").length;
+    if (n >= 10) return toast("At most 10 options", "warn");
+    var row = el("div", "poll-opt-row");
+    row.innerHTML = '<input class="auth-input" type="text" name="opt" maxlength="100" placeholder="Option ' + (n + 1) + '" autocomplete="off">' +
+      '<button type="button" class="btn btn-sm btn-ghost poll-opt-rm" data-act="poll-rm-opt" title="Remove option">&times;</button>';
+    list.appendChild(row);
+    row.querySelector("input").focus();
+  },
+  "poll-rm-opt": function (el) {
+    var list = $("poll-opt-list");
+    if (!list || list.querySelectorAll(".poll-opt-row").length <= 2) return;
+    var row = el.closest(".poll-opt-row");
+    if (row) row.remove();
+  },
+  "vote-poll": function (el) {
+    wsSend("votePoll", { id: Number(el.dataset.id), tag: el.dataset.tag });
+  },
+  "close-poll": function (el) {
+    var id = Number(el.dataset.id);
+    confirmDialog("Close this poll?", "No more votes will be accepted.", "Close poll").then(function (ok) {
+      if (ok) wsSend("closePoll", { id: id });
+    });
+  },
+  "set-status": openStatusModal,
+  "status-emoji-pick": function (el) {
+    toggleEmojiPicker(el, function (chosen) {
+      var f = $("dialog-form");
+      if (f && f.emoji) f.emoji.value = chosen;
+      var btn = $("status-emoji-btn");
+      if (btn) btn.innerHTML = chosen ? statusEmojiHTML(chosen) : "😊";
+    });
+  },
+  "status-preset": function (el) {
+    var f = $("dialog-form");
+    if (!f) return;
+    if (f.emoji) f.emoji.value = el.dataset.emoji || "";
+    var btn = $("status-emoji-btn");
+    if (btn) btn.innerHTML = el.dataset.emoji ? statusEmojiHTML(el.dataset.emoji) : "😊";
+    if (f.text) f.text.value = el.dataset.text || "";
+    if (f.clearAfter && el.dataset.sec) {
+      f.clearAfter.value = el.dataset.sec;
+      f.clearAfter.dispatchEvent(new Event("change"));
+    }
+  },
+  "status-clear": function () {
+    wsSend("setStatus", { emoji: "", text: "", expiresAt: 0 });
+    closeModals();
+  },
+  "dnd-preset": function (el) {
+    var f = $("dialog-form");
+    if (!f || !f.dndUntil) return;
+    var v = el.dataset.mins;
+    var until = 0;
+    if (v === "tomorrow") {
+      var d = new Date();
+      d.setDate(d.getDate() + 1);
+      d.setHours(9, 0, 0, 0);
+      until = d.getTime();
+    } else if (Number(v) > 0) {
+      until = Date.now() + Number(v) * 60 * 1000;
+    }
+    f.dndUntil.value = String(until);
+    var lbl = $("dnd-status-text");
+    if (lbl) lbl.textContent = until > 0 ? "Will pause until " + fmtFull(until) + " (click Save)" : "Not paused (click Save)";
+  },
+  "custom-emoji": openCustomEmojiModal,
+  "emoji-pick": function () { var f = $("ce-file"); if (f) f.click(); },
+  "emoji-upload": uploadCustomEmoji,
+  "emoji-delete": function (el) {
+    var name = el.dataset.name;
+    if (!name) return;
+    deleteCustomEmoji(name);
+  },
+  "open-pins": function () {
+    if (S.activeDrawer === "pins") closeRightPanels(null);
+    else openPinsDrawer();
+  },
+  "open-saved": function () {
+    if (S.activeDrawer === "saved") closeRightPanels(null);
+    else openSavedDrawer();
+  },
+  "open-activity": function () {
+    if (S.activeDrawer === "activity") closeRightPanels(null);
+    else openActivityDrawer();
+  },
+  "refresh-activity": function () { wsSend("listActivity", {}); },
+  "close-drawer": function () { closeRightPanels(null); },
+  "jump-ref": function (el) {
+    jumpToMessage(Number(el.dataset.id), Number(el.dataset.channel), Number(el.dataset.parent));
+  },
+  "unpin-item": function (el) { wsSend("unpinMessage", { id: Number(el.dataset.id) }); },
+  "remove-bookmark-item": function (el) { wsSend("removeBookmark", { id: Number(el.dataset.id) }); },
+  "activity-open-channel": function (el) {
+    var ch = S.channels.get(Number(el.dataset.channel));
+    if (!ch) return;
+    if (window.innerWidth < 1100) closeRightPanels(null);
+    go(ch);
+  },
+  "activity-open-thread": function (el) {
+    var ch = S.channels.get(Number(el.dataset.channel));
+    if (!ch) return;
+    closeRightPanels("thread");
+    go(ch, Number(el.dataset.root));
+  },
+  "activity-mark-read": function (el) {
+    var ch = S.channels.get(Number(el.dataset.channel));
+    if (!ch) return;
+    ch.unread = 0;
+    ch.mentions = 0;
+    if (ch.lastId) wsSend("markRead", { channel: ch.id, id: ch.lastId });
+    renderSidebar();
+    if (S.activeDrawer === "activity") renderActivityDrawer();
   },
   "user-menu": function () { toggleMenu("user-menu"); },
   "conv-menu": openConvMenu,
@@ -5641,6 +8550,47 @@ var ACTIONS = {
   "admin-create-user": adminCreateUser,
   "admin-smtp-save": adminSmtpSave,
   "admin-smtp-test": adminSmtpTest,
+  "admin-oidc-save": adminOIDCSave,
+  "admin-oidc-test": adminOIDCTest,
+  "admin-brand-save": adminBrandSave,
+  "admin-brand-logo-pick": adminBrandLogoPick,
+  "admin-brand-logo-del": adminBrandLogoDel,
+  "admin-invite-create": adminInviteCreate,
+  "admin-invite-revoke": function (el) { adminInviteRevoke(Number(el.dataset.id)); },
+  "admin-bot-create": adminBotCreate,
+  "admin-bot-channels": adminBotChannels,
+  "admin-bot-token-new": adminBotTokenNew,
+  "admin-bot-token-revoke": adminBotTokenRevoke,
+  "admin-storage-clean": function (el) { adminStorageClean(el.dataset.mode); },
+  sessions: openSessionsModal,
+  "session-revoke": function (el) {
+    apiPost("/auth/sessions/revoke", { id: el.dataset.id }).then(function () {
+      toast("Device signed out", "success");
+      openSessionsModal();
+    }).catch(function (err) { toast(err.message, "error"); });
+  },
+  "session-revoke-others": function () {
+    confirmDialog("Sign out all other devices?", "Every other browser and phone signed into this account will be logged out.", "Sign out others")
+      .then(function (ok) {
+        if (!ok) return;
+        return apiPost("/auth/sessions/revoke-others", {}).then(function () {
+          toast("Other devices signed out", "success");
+          openSessionsModal();
+        });
+      }).catch(function (err) { toast(err.message, "error"); });
+  },
+  "sso-manage": openSSOManageModal,
+  "sso-unlink": function (el) {
+    confirmDialog("Unlink SSO account?", "You can still sign in with your password or link SSO again later.", "Unlink")
+      .then(function (ok) {
+        if (!ok) return;
+        return apiPost("/auth/oidc/unlink", { issuer: el.dataset.issuer, subject: el.dataset.subject }).then(function () {
+          toast("SSO account unlinked", "success");
+          openSSOManageModal();
+        });
+      }).catch(function (err) { toast(err.message, "error"); });
+  },
+  "set-retention": openRetentionModal,
   "admin-channel": adminChannel,
   "admin-report": adminReport,
   report: function (el, card) { reportMessage(card); },
@@ -5707,7 +8657,14 @@ var ACTIONS = {
   export: function () { var ch = currentChannel(); if (ch) exportChannel(ch); },
   "jump-bottom": function () {
     var ch = currentChannel();
-    if (ch && ch.pane) ch.pane.scrollTop = ch.pane.scrollHeight;
+    if (!ch) return;
+    if (ch.moreAfter) {
+      ch.moreAfter = false;
+      ch.loaded = false;
+      loadHistory(ch, false);
+    } else if (ch.pane) {
+      ch.pane.scrollTop = ch.pane.scrollHeight;
+    }
     $("new-below").hidden = true;
   },
   "jump-thread": function () {
@@ -5738,6 +8695,25 @@ var ACTIONS = {
     if (text === null) return toast("This message can't be read on this device yet", "error");
     copyText(text).then(function () { toast("Copied!", "success"); }, function () { toast("Copy failed", "error"); });
   },
+  "copy-link": function (el, card) {
+    if (!window.HytteRefs) return;
+    var chId = Number(card.dataset.channel);
+    var msgId = Number(card.dataset.id);
+    var parentId = (card._msg && card._msg.parent) || 0;
+    var url = HytteRefs.buildPermalink(location.origin, chId, msgId, parentId);
+    if (!url) return;
+    copyText(url).then(function () { toast("Message link copied!", "success"); }, function () { toast("Copy failed", "error"); });
+  },
+  pin: function (el, card) {
+    var id = Number(card.dataset.id);
+    var isPinned = !!(card._msg && card._msg.pinned);
+    wsSend(isPinned ? "unpinMessage" : "pinMessage", { id: id });
+  },
+  bookmark: function (el, card) {
+    var id = Number(card.dataset.id);
+    var saved = S.bookmarks && S.bookmarks.has(id);
+    wsSend(saved ? "removeBookmark" : "addBookmark", { id: id });
+  },
   edit: function (el, card) {
     var comp = card.dataset.ctx === "reply" ? COMPOSERS.thread : COMPOSERS.main;
     if (card.dataset.ctx === "root") comp = COMPOSERS.main;
@@ -5750,6 +8726,14 @@ var ACTIONS = {
       ? confirmDialog("Delete the whole thread?", "This deletes the message and its " + replies + (replies === 1 ? " reply" : " replies") + " for everyone.", "Delete")
       : Promise.resolve(true);
     ask.then(function (ok) { if (ok) wsSend("delMessage", id); });
+  },
+  "outbox-retry": function (el, card) {
+    var qid = (card && card.dataset.qid) || el.dataset.qid;
+    retryOutboxItem(qid);
+  },
+  "outbox-cancel": function (el, card) {
+    var qid = (card && card.dataset.qid) || el.dataset.qid;
+    cancelOutboxItem(qid);
   },
 };
 
@@ -5770,6 +8754,8 @@ document.addEventListener("keydown", function (e) {
   if (e.key !== "Escape") return;
   var lb = $("hytte-lightbox");
   if (lb && lb.classList.contains("open")) return closeLightbox();
+  var ep = $("chat-emoji-picker");
+  if (ep && !ep.hidden) return closeReactionPicker();
   if (document.querySelector(".modal-backdrop:not([hidden])")) return closeModals();
   closeMenus();
 });
@@ -5797,9 +8783,14 @@ document.addEventListener("DOMContentLoaded", function () {
     var form = e.target;
     var done = function () { form.submit(); };
     if (S.index) S.index.close();
+    if (S.drafts) S.drafts.close();
+    if (S.outbox) S.outbox.close();
+    clearCachedAppShell();
     stopPush().catch(function () {})
       .then(function () { return Keystore.forget(S.me); })
       .then(function () { return SearchStore.wipe(S.me); })
+      .then(function () { return window.DraftStore ? DraftStore.wipe(S.me) : null; })
+      .then(function () { return window.OutboxStore ? OutboxStore.wipe(S.me) : null; })
       .then(done, done);
   });
   if (!E2E.supported || !window.isSecureContext) {
@@ -5807,11 +8798,22 @@ document.addEventListener("DOMContentLoaded", function () {
     return;
   }
   if (S.mfaRequired) return mfaGate();
+  // Show one-shot OIDC feedback notices if redirected back from SSO linking.
+  (function () {
+    var sp = new URLSearchParams(location.search);
+    if (sp.get("oidc") === "linked") toast("Single sign-on account linked!", "success");
+    else if (sp.get("oidc_error")) toast(sp.get("oidc_error"), "error");
+    if (sp.has("oidc") || sp.has("oidc_error")) history.replaceState(null, "", location.pathname + location.hash);
+  })();
   renderSetupNotice();
   loadEmojiData().then(function () {
     S.channels.forEach(function (ch) { if (ch.loaded) rerenderChannel(ch); });
   });
-  unlockIdentity().then(connectWS);
+  var readyP = metaFlag("needs-e2e-setup") ? setupOIDCKeys() : Promise.resolve();
+  readyP.then(unlockIdentity).then(function () {
+    startOutbox(null);
+    connectWS();
+  });
   // Phones suspend background tabs and drop sockets without a close event:
   // reconnect as soon as the app is back or the network returns.
   window.addEventListener("online", function () { if (S.ident) connectWS(); });
@@ -5819,6 +8821,12 @@ document.addEventListener("DOMContentLoaded", function () {
   initTouch();
   initInstall();
   initSearch();
+  initSwitcher();
+  // Refresh DND/quiet-hours indicator and clear expired custom statuses every minute.
+  setInterval(function () {
+    updateMenuLabels();
+    if (S.helloSeen) { renderSidebar(); renderHeader(); }
+  }, 60000);
   if ("serviceWorker" in navigator) {
     navigator.serviceWorker.register("/sw.js").catch(function (err) { console.warn("service worker:", err); });
     navigator.serviceWorker.addEventListener("message", function (e) {

@@ -49,6 +49,7 @@ type Client struct {
 	lastTyping   time.Time // only touched by readPump
 	lastPresence time.Time // only touched by readPump (HYT-08b)
 	sessionExp   time.Time // natural session expiry (HYT-16)
+	sessionHash  string    // hashed session token for per-device revocation (Phase 3.1)
 }
 
 // close terminates the socket. readPump's Read then returns an error, which
@@ -103,7 +104,9 @@ func (c *Client) fail(what string, err error) {
 		errors.Is(err, db.ErrInvalidChannelName), errors.Is(err, db.ErrChannelExists),
 		errors.Is(err, db.ErrGroupSize), errors.Is(err, db.ErrBadKeys),
 		errors.Is(err, chat.ErrAdminsOnly), errors.Is(err, db.ErrBadReport),
-		errors.Is(err, chat.ErrTooLarge):
+		errors.Is(err, chat.ErrTooLarge), errors.Is(err, db.ErrPollClosed),
+		errors.Is(err, db.ErrNotPoll), errors.Is(err, db.ErrBadProfile),
+		errors.Is(err, db.ErrBadRetention):
 		msg = err.Error()
 	case errors.Is(err, db.ErrNotFound):
 		msg = what + ": not found"
@@ -215,6 +218,17 @@ func (c *Client) dispatchReadPump(packet Packet) {
 		c.hub.send(deleteEvent(m), audience(cha))
 		if root != nil {
 			c.hub.send(event("chatThread", *root), audience(cha))
+		}
+		if m.Pinned {
+			if count, err := ch.PinCount(cha.ID); err == nil {
+				c.hub.send(struct {
+					Type      string `json:"type"`
+					Channel   int64  `json:"channel"`
+					MessageID int    `json:"messageId"`
+					Pinned    bool   `json:"pinned"`
+					PinCount  int    `json:"pinCount"`
+				}{"channelPin", cha.ID, m.ID, false, count}, audience(cha))
+			}
 		}
 
 	case "history":
@@ -427,6 +441,21 @@ func (c *Client) dispatchReadPump(packet Packet) {
 		}
 		c.hub.send(channelEvent(cha), audience(cha))
 
+	case "setRetention":
+		var in struct {
+			Channel int64 `json:"channel"`
+			Seconds int64 `json:"seconds"`
+		}
+		if !decode(&in) {
+			return
+		}
+		cha, err := ch.SetRetention(c.UserID, in.Channel, in.Seconds)
+		if err != nil {
+			c.fail("Changing message retention", err)
+			return
+		}
+		c.hub.send(channelEvent(cha), audience(cha))
+
 	case "rotateKey":
 		// A new key epoch: the first key of a channel, or a new one after a
 		// member left. Only the first rotation from an epoch wins.
@@ -547,19 +576,356 @@ func (c *Client) dispatchReadPump(packet Packet) {
 		}{"reported", in.ID})
 		c.hub.ReportsChanged()
 
+	case "getMessage":
+		// Fetches a single encrypted message for inline jump-mark reference
+		// previews (Phase 1.1). Uniform "unavailable" hides whether a missing
+		// or private message exists.
+		if !c.hub.limiter.allow(c.UserID, "getMsg", 120, 40) {
+			c.sendDirect(struct {
+				Type        string `json:"type"`
+				ID          int    `json:"id"`
+				Unavailable bool   `json:"unavailable"`
+			}{"message", 0, true})
+			return
+		}
+		var in struct {
+			ID int `json:"id"`
+		}
+		if !decode(&in) || in.ID <= 0 {
+			return
+		}
+		m, _, err := ch.GetMessage(c.UserID, in.ID)
+		if err != nil {
+			c.sendDirect(struct {
+				Type        string `json:"type"`
+				ID          int    `json:"id"`
+				Unavailable bool   `json:"unavailable"`
+			}{"message", in.ID, true})
+			return
+		}
+		c.sendDirect(struct {
+			Type    string       `json:"type"`
+			ID      int          `json:"id"`
+			Message chat.Message `json:"message"`
+		}{"message", in.ID, m})
+
+	case "messageContext":
+		// Fetches a window of messages around a permalink target (Phase 1.1).
+		if !c.hub.limiter.allow(c.UserID, "ctx", 30, 10) {
+			c.sendError("jumping too quickly — slow down")
+			return
+		}
+		var in struct {
+			ID   int `json:"id"`
+			Half int `json:"half"`
+		}
+		if !decode(&in) || in.ID <= 0 {
+			return
+		}
+		msgs, moreBefore, moreAfter, target, root, cha, err := ch.MessageContext(c.UserID, in.ID, in.Half)
+		if err != nil {
+			c.sendDirect(struct {
+				Type        string `json:"type"`
+				Target      int    `json:"target"`
+				Unavailable bool   `json:"unavailable"`
+			}{"messageContext", in.ID, true})
+			return
+		}
+		if msgs == nil {
+			msgs = []chat.Message{}
+		}
+		c.sendDirect(struct {
+			Type       string         `json:"type"`
+			Channel    int64          `json:"channel"`
+			Parent     int            `json:"parent,omitempty"`
+			Target     int            `json:"target"`
+			Messages   []chat.Message `json:"messages"`
+			MoreBefore bool           `json:"moreBefore"`
+			MoreAfter  bool           `json:"moreAfter"`
+			Root       *chat.Message  `json:"root,omitempty"`
+		}{"messageContext", cha.ID, target.Parent, target.ID, msgs, moreBefore, moreAfter, root})
+
+	case "historyAfter":
+		var in struct {
+			Channel int64 `json:"channel"`
+			Parent  int   `json:"parent"`
+			After   int   `json:"after"`
+			Limit   int   `json:"limit"`
+		}
+		if !decode(&in) || in.After <= 0 {
+			return
+		}
+		msgs, more, err := ch.HistoryAfter(c.UserID, in.Channel, in.Parent, in.After, in.Limit)
+		if err != nil {
+			c.fail("Loading history", err)
+			return
+		}
+		if msgs == nil {
+			msgs = []chat.Message{}
+		}
+		c.sendDirect(struct {
+			Type     string         `json:"type"`
+			Channel  int64          `json:"channel"`
+			Parent   int            `json:"parent,omitempty"`
+			After    int            `json:"after"`
+			Messages []chat.Message `json:"messages"`
+			More     bool           `json:"more"`
+		}{"historyAfter", in.Channel, in.Parent, in.After, msgs, more})
+
+	case "pinMessage":
+		if !c.hub.limiter.allow(c.UserID, "pin", 30, 10) {
+			c.sendError("pinning too quickly — slow down")
+			return
+		}
+		var in struct {
+			ID int `json:"id"`
+		}
+		if !decode(&in) || in.ID <= 0 {
+			return
+		}
+		pin, count, cha, err := ch.PinMessage(c.UserID, in.ID)
+		if err != nil {
+			c.fail("Pinning", err)
+			return
+		}
+		c.hub.send(struct {
+			Type      string `json:"type"`
+			Channel   int64  `json:"channel"`
+			MessageID int    `json:"messageId"`
+			Pinned    bool   `json:"pinned"`
+			PinCount  int    `json:"pinCount"`
+			PinnedBy  string `json:"pinnedBy,omitempty"`
+			PinnedAt  int64  `json:"pinnedAt,omitempty"`
+		}{"channelPin", cha.ID, pin.Message.ID, true, count, pin.PinnedBy, pin.PinnedAt}, audience(cha))
+
+	case "unpinMessage":
+		if !c.hub.limiter.allow(c.UserID, "pin", 30, 10) {
+			c.sendError("unpinning too quickly — slow down")
+			return
+		}
+		var in struct {
+			ID int `json:"id"`
+		}
+		if !decode(&in) || in.ID <= 0 {
+			return
+		}
+		count, cha, err := ch.UnpinMessage(c.UserID, in.ID)
+		if err != nil {
+			c.fail("Unpinning", err)
+			return
+		}
+		c.hub.send(struct {
+			Type      string `json:"type"`
+			Channel   int64  `json:"channel"`
+			MessageID int    `json:"messageId"`
+			Pinned    bool   `json:"pinned"`
+			PinCount  int    `json:"pinCount"`
+		}{"channelPin", cha.ID, in.ID, false, count}, audience(cha))
+
+	case "listPins":
+		var in struct {
+			Channel int64 `json:"channel"`
+		}
+		if !decode(&in) || in.Channel <= 0 {
+			return
+		}
+		pins, err := ch.ListPins(c.UserID, in.Channel)
+		if err != nil {
+			c.fail("Loading pins", err)
+			return
+		}
+		if pins == nil {
+			pins = []db.Pin{}
+		}
+		c.sendDirect(struct {
+			Type    string   `json:"type"`
+			Channel int64    `json:"channel"`
+			Pins    []db.Pin `json:"pins"`
+		}{"pins", in.Channel, pins})
+
+	case "addBookmark":
+		if !c.hub.limiter.allow(c.UserID, "bookmark", 60, 20) {
+			c.sendError("saving messages too quickly — slow down")
+			return
+		}
+		var in struct {
+			ID int `json:"id"`
+		}
+		if !decode(&in) || in.ID <= 0 {
+			return
+		}
+		if _, err := ch.AddBookmark(c.UserID, in.ID); err != nil {
+			c.fail("Saving", err)
+			return
+		}
+		c.hub.SendUser(c.UserID, struct {
+			Type  string `json:"type"`
+			ID    int    `json:"id"`
+			Saved bool   `json:"saved"`
+		}{"bookmark", in.ID, true})
+
+	case "removeBookmark":
+		var in struct {
+			ID int `json:"id"`
+		}
+		if !decode(&in) || in.ID <= 0 {
+			return
+		}
+		if err := ch.RemoveBookmark(c.UserID, in.ID); err != nil {
+			c.fail("Removing bookmark", err)
+			return
+		}
+		c.hub.SendUser(c.UserID, struct {
+			Type  string `json:"type"`
+			ID    int    `json:"id"`
+			Saved bool   `json:"saved"`
+		}{"bookmark", in.ID, false})
+
+	case "listBookmarks":
+		bms, err := ch.ListBookmarks(c.UserID)
+		if err != nil {
+			c.fail("Loading saved messages", err)
+			return
+		}
+		if bms == nil {
+			bms = []db.Bookmark{}
+		}
+		c.sendDirect(struct {
+			Type      string        `json:"type"`
+			Bookmarks []db.Bookmark `json:"bookmarks"`
+		}{"bookmarks", bms})
+
+	case "listActivity":
+		threads, err := ch.UnreadThreads(c.UserID, 50)
+		if err != nil {
+			c.fail("Loading activity", err)
+			return
+		}
+		if threads == nil {
+			threads = []chat.Message{}
+		}
+		c.sendDirect(struct {
+			Type    string         `json:"type"`
+			Threads []chat.Message `json:"threads"`
+		}{"activity", threads})
+
+	case "createPoll":
+		if !c.hub.limiter.allow(c.UserID, "msg", 60, 20) {
+			c.sendError("sending messages too quickly — slow down")
+			return
+		}
+		var in struct {
+			Channel   int64  `json:"channel"`
+			Parent    int    `json:"parent"`
+			Content   string `json:"content"`
+			Multi     bool   `json:"multi"`
+			Anonymous bool   `json:"anonymous"`
+			ClosesAt  int64  `json:"closesAt"`
+		}
+		if !decode(&in) || in.Content == "" {
+			return
+		}
+		m, root, cha, err := ch.CreatePoll(c.UserID, in.Channel, in.Parent, in.Content, in.Multi, in.Anonymous, in.ClosesAt)
+		if err != nil {
+			c.failKeyed("Creating poll", in.Channel, err)
+			return
+		}
+		c.hub.send(event("chatMessage", m), audience(cha))
+		if root != nil {
+			c.hub.send(event("chatThread", *root), audience(cha))
+		}
+		if c.hub.OnPost != nil {
+			c.hub.OnPost(c.UserID, m, cha)
+		}
+
+	case "votePoll":
+		if !c.hub.limiter.allow(c.UserID, "react", 120, 30) {
+			c.sendError("voting too quickly — slow down")
+			return
+		}
+		var in struct {
+			ID  int    `json:"id"`
+			Tag string `json:"tag"`
+		}
+		if !decode(&in) || in.ID <= 0 {
+			return
+		}
+		pubState, userState, cha, err := ch.VotePoll(c.UserID, in.ID, in.Tag)
+		if err != nil {
+			c.fail("Voting", err)
+			return
+		}
+		c.hub.send(struct {
+			Type    string        `json:"type"`
+			Channel int64         `json:"channel"`
+			ID      int           `json:"id"`
+			Poll    *db.PollState `json:"poll"`
+		}{"pollUpdate", cha.ID, in.ID, pubState}, audience(cha))
+		c.hub.SendUser(c.UserID, struct {
+			Type   string   `json:"type"`
+			ID     int      `json:"id"`
+			MyTags []string `json:"myTags"`
+		}{"pollMyVotes", in.ID, userState.MyTags})
+
+	case "closePoll":
+		var in struct {
+			ID int `json:"id"`
+		}
+		if !decode(&in) || in.ID <= 0 {
+			return
+		}
+		pubState, cha, err := ch.ClosePoll(c.UserID, in.ID)
+		if err != nil {
+			c.fail("Closing poll", err)
+			return
+		}
+		c.hub.send(struct {
+			Type    string        `json:"type"`
+			Channel int64         `json:"channel"`
+			ID      int           `json:"id"`
+			Poll    *db.PollState `json:"poll"`
+		}{"pollUpdate", cha.ID, in.ID, pubState}, audience(cha))
+
+	case "setStatus":
+		if !c.hub.limiter.allow(c.UserID, "status", 30, 10) {
+			c.sendError("updating status too quickly — slow down")
+			return
+		}
+		var in struct {
+			Emoji     string `json:"emoji"`
+			Text      string `json:"text"`
+			ExpiresAt int64  `json:"expiresAt"`
+		}
+		if !decode(&in) {
+			return
+		}
+		st, err := ch.SetStatus(c.UserID, in.Emoji, in.Text, in.ExpiresAt)
+		if err != nil {
+			c.fail("Updating status", err)
+			return
+		}
+		c.hub.send(struct {
+			Type            string `json:"type"`
+			User            string `json:"user"`
+			StatusEmoji     string `json:"statusEmoji,omitempty"`
+			StatusText      string `json:"statusText,omitempty"`
+			StatusExpiresAt int64  `json:"statusExpiresAt,omitempty"`
+		}{"userStatus", c.Username, st.Emoji, st.Text, st.ExpiresAt}, nil)
+
 	default:
 		log.Printf("Unknown websocket event type: %s", packet.Type)
 	}
 }
 
-// audience is who receives a channel's events: everyone for a public
-// channel, otherwise its members.
+// audience is who receives a channel's events: its authorized members
+// (for public channels loaded from DB, all human users plus invited bots).
 func audience(ch chat.Channel) map[int64]bool {
-	if ch.Public() {
+	ids := ch.MemberIDs()
+	if ch.Public() && len(ids) == 0 {
 		return nil
 	}
-	to := make(map[int64]bool, len(ch.MemberIDs()))
-	for _, id := range ch.MemberIDs() {
+	to := make(map[int64]bool, len(ids))
+	for _, id := range ids {
 		to[id] = true
 	}
 	return to
@@ -674,27 +1040,37 @@ func (c *Client) hello() ([]byte, error) {
 			return nil, err
 		}
 	}
+	bookmarks, err := ch.BookmarkedIDs(c.UserID)
+	if err != nil {
+		return nil, err
+	}
+	customEmoji, err := ch.ListCustomEmoji()
+	if err != nil {
+		return nil, err
+	}
 	return json.Marshal(struct {
-		Type         string          `json:"type"`
-		Me           string          `json:"me"`
-		MeKey        int64           `json:"meKey"`
-		Recovery     bool            `json:"hasRecovery"`
-		LinkPreviews bool            `json:"linkPreviews"`
-		PageSize     int             `json:"pageSize"`
-		MaxGroup     int             `json:"maxGroup"`
-		Channels     []chat.Channel  `json:"channels"`
-		Users        []userState     `json:"users"`
-		Keys         []db.WrappedKey `json:"keys"`
-		Requests     []db.KeyRequest `json:"requests"`
-		Admin        bool            `json:"admin"`
-		Settings     policy          `json:"settings"`
-		Reports      int             `json:"reports,omitempty"`
+		Type         string           `json:"type"`
+		Me           string           `json:"me"`
+		MeKey        int64            `json:"meKey"`
+		Recovery     bool             `json:"hasRecovery"`
+		LinkPreviews bool             `json:"linkPreviews"`
+		PageSize     int              `json:"pageSize"`
+		MaxGroup     int              `json:"maxGroup"`
+		Channels     []chat.Channel   `json:"channels"`
+		Users        []userState      `json:"users"`
+		Keys         []db.WrappedKey  `json:"keys"`
+		Requests     []db.KeyRequest  `json:"requests"`
+		Admin        bool             `json:"admin"`
+		Settings     policy           `json:"settings"`
+		Reports      int              `json:"reports,omitempty"`
+		Bookmarks    []int            `json:"bookmarks,omitempty"`
+		CustomEmoji  []db.CustomEmoji `json:"customEmoji,omitempty"`
 	}{"hello", c.Username, account.KeyID, account.HasRecovery, account.LinkPreviews, 50, db.MaxGroup, channels, users, keys,
-		requests, flags.Admin, policyOf(settings), reports})
+		requests, flags.Admin, policyOf(settings), reports, bookmarks, customEmoji})
 }
 
 // ServeWS will handle the socket connections for an authenticated user.
-func ServeWS(hub *Hub, w http.ResponseWriter, r *http.Request, userID int64, username string, sessionExp time.Time) bool {
+func ServeWS(hub *Hub, w http.ResponseWriter, r *http.Request, userID int64, username string, sessionExp time.Time, sessionHash string) bool {
 	// Default AcceptOptions enforce a same-origin check. Since the connection
 	// is authenticated by cookie, allowing any origin would let other sites
 	// open a socket as the logged-in user.
@@ -706,13 +1082,14 @@ func ServeWS(hub *Hub, w http.ResponseWriter, r *http.Request, userID int64, use
 	conn.SetReadLimit(wsReadLimit)
 
 	client := &Client{
-		hub:        hub,
-		conn:       conn,
-		send:       make(chan []byte, 1024),
-		UserID:     userID,
-		Username:   username,
-		active:     true,
-		sessionExp: sessionExp,
+		hub:         hub,
+		conn:        conn,
+		send:        make(chan []byte, 1024),
+		UserID:      userID,
+		Username:    username,
+		active:      true,
+		sessionExp:  sessionExp,
+		sessionHash: sessionHash,
 	}
 	// hello goes into the buffer before the client is registered, so it is
 	// always the first event the browser sees.
@@ -736,10 +1113,12 @@ func ServeWS(hub *Hub, w http.ResponseWriter, r *http.Request, userID int64, use
 type policy struct {
 	ChannelCreation string `json:"channelCreation"`
 	Broadcast       string `json:"broadcast"`
+	Pinning         string `json:"pinning"`
+	CustomEmoji     string `json:"customEmoji"`
 }
 
 func policyOf(s db.ServerSettings) policy {
-	return policy{ChannelCreation: s.ChannelCreation, Broadcast: s.Broadcast}
+	return policy{ChannelCreation: s.ChannelCreation, Broadcast: s.Broadcast, Pinning: s.Pinning, CustomEmoji: s.CustomEmoji}
 }
 
 // PolicyEvent is the "settings" event sent when the policy changes.

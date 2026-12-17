@@ -7,9 +7,10 @@
 //   loud  — sender, conversation and text, with sound;
 //   quiet — one silent summary per conversation ("5 new messages"),
 //           replaced in place (browsers require a notification per push, D8.2).
-// App shell (D9.1): the static files are cached on install, so the app opens
-// instantly; when the network is gone a page load shows the offline page.
-// No messages are cached: they stay on the server, encrypted.
+// App shell (D9.1, upgraded in Phase 4.3): static files and the authenticated
+// "/" app shell are cached so opening the PWA offline renders recent locally
+// encrypted conversation history and lets the user queue outgoing messages;
+// unauthenticated visits fall back to offline.html.
 //
 // Served at /sw.js; __V__ is the static version and __SHELL__ the list of
 // static files, so every front-end change updates the worker and its cache.
@@ -25,6 +26,7 @@ var ICON = "/static/images/icon-192.png";
 var SHELL_CACHE = "hytte-shell-__V__";
 var SHELL = __SHELL__;
 var OFFLINE = "/static/offline.html?v=__V__";
+var APP_SHELL = "/__app_shell__";
 // Static files are gzipped with "Vary: Accept-Encoding"; the URLs are
 // versioned, so the cached copy is right whatever the request headers.
 var MATCH = { ignoreVary: true };
@@ -37,6 +39,14 @@ function down(r) {
 
 function offlinePage() {
   return caches.match(OFFLINE, MATCH).then(function (r) { return r || Response.error(); });
+}
+
+function cachedAppOrOffline() {
+  return caches.open(SHELL_CACHE).then(function (c) {
+    return c.match(APP_SHELL);
+  }).then(function (hit) {
+    return hit || offlinePage();
+  }, offlinePage);
 }
 
 self.addEventListener("install", function (e) {
@@ -59,8 +69,23 @@ self.addEventListener("fetch", function (e) {
   var url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
   if (req.mode === "navigate") {
-    // Pages always come from the server (they carry the session and CSRF
-    // token); only when it can't be reached, the offline page.
+    if (url.pathname === "/") {
+      // Online: always fetch a fresh page (with current session/CSRF token)
+      // and refresh the cached shell if authenticated. Offline: boot the
+      // cached shell so local encrypted history & outbox work on flaky links.
+      e.respondWith(fetch(req).then(function (r) {
+        if (down(r)) return cachedAppOrOffline();
+        var finalPath = new URL(r.url || req.url, self.location.origin).pathname;
+        if (r.status === 200 && finalPath === "/") {
+          var copy = r.clone();
+          caches.open(SHELL_CACHE).then(function (c) { c.put(APP_SHELL, copy); }).catch(function () {});
+        } else if (finalPath.indexOf("/auth/") === 0 || r.status === 401 || r.status === 403) {
+          caches.open(SHELL_CACHE).then(function (c) { c.delete(APP_SHELL); }).catch(function () {});
+        }
+        return r;
+      }, cachedAppOrOffline));
+      return;
+    }
     e.respondWith(fetch(req).then(function (r) {
       return down(r) ? offlinePage() : r;
     }, offlinePage));
@@ -158,6 +183,7 @@ function handle(wake) {
     var ch = d.channel, msg = d.message;
     var url = "/" + hashFor(ch, msg.parent || 0);
     return open(d).then(function (r) {
+      if (NotifyRules.isMutedNow && NotifyRules.isMutedNow(d.settings)) return quiet(ch, d.me, url);
       var level = NotifyRules.effectiveLevel(d.settings.push, d.level);
       var text = r && r.payload && typeof r.payload.t === "string" ? r.payload.t : null;
       var kw = text !== null ? NotifyRules.keywordHit(text, r.keywords || []) : "";
@@ -192,6 +218,12 @@ self.addEventListener("push", function (e) {
     return;
   }
   e.waitUntil(wake && wake.c && wake.m ? handle(wake) : generic());
+});
+
+self.addEventListener("message", function (e) {
+  if (e.data && e.data.type === "logout") {
+    e.waitUntil(caches.open(SHELL_CACHE).then(function (c) { return c.delete(APP_SHELL); }).catch(function () {}));
+  }
 });
 
 self.addEventListener("notificationclick", function (e) {

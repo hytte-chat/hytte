@@ -29,8 +29,10 @@ type Message struct {
 	LastReply int64 `json:"lastReply,omitempty"` // unix ms
 	// Followers of the thread (roots that have replies, and replies). Lets
 	// each client decide locally whether a reply concerns it.
-	Followers     []string `json:"followers,omitempty"`
-	UnreadReplies int      `json:"unreadReplies,omitempty"`
+	Followers     []string   `json:"followers,omitempty"`
+	UnreadReplies int        `json:"unreadReplies,omitempty"`
+	Pinned        bool       `json:"pinned,omitempty"`
+	Poll          *PollState `json:"poll,omitempty"`
 
 	authorID int64
 }
@@ -49,13 +51,14 @@ const messageSelect = `
 	SELECT m.id, m.channel_id, COALESCE(m.parent_id, 0), m.user_id, u.username,
 	       m.content, m.created_at, m.edited,
 	       (SELECT COUNT(*) FROM messages r WHERE r.parent_id = m.id),
-	       COALESCE((SELECT MAX(r.created_at) FROM messages r WHERE r.parent_id = m.id), 0)
+	       COALESCE((SELECT MAX(r.created_at) FROM messages r WHERE r.parent_id = m.id), 0),
+	       EXISTS(SELECT 1 FROM channel_pins cp WHERE cp.message_id = m.id)
 	FROM messages m JOIN users u ON u.id = m.user_id`
 
 func scanMessage(sc interface{ Scan(...any) error }) (Message, error) {
 	var m Message
 	err := sc.Scan(&m.ID, &m.Channel, &m.Parent, &m.authorID, &m.Author,
-		&m.Content, &m.TS, &m.Edited, &m.Replies, &m.LastReply)
+		&m.Content, &m.TS, &m.Edited, &m.Replies, &m.LastReply, &m.Pinned)
 	return m, err
 }
 
@@ -232,6 +235,82 @@ func (d *DB) History(channelID int64, parent, before, limit int) (msgs []Message
 		return nil, false, err
 	}
 	return msgs, more, nil
+}
+
+// HistoryAfter returns up to limit messages of a channel (parent 0) or a
+// thread (parent > 0) strictly newer than after, oldest first. more reports
+// whether even newer messages exist.
+func (d *DB) HistoryAfter(channelID int64, parent, after, limit int) (msgs []Message, more bool, err error) {
+	if limit <= 0 || limit > MaxPage {
+		limit = MaxPage
+	}
+	where := ` WHERE m.channel_id = ? AND m.parent_id IS NULL AND m.id > ?`
+	args := []any{channelID, after}
+	if parent > 0 {
+		where = ` WHERE m.channel_id = ? AND m.parent_id = ? AND m.id > ?`
+		args = []any{channelID, parent, after}
+	}
+	args = append(args, limit+1)
+	rows, err := d.sql.Query(messageSelect+where+` ORDER BY m.id ASC LIMIT ?`, args...)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		m, err := scanMessage(rows)
+		if err != nil {
+			return nil, false, err
+		}
+		msgs = append(msgs, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	rows.Close()
+	if len(msgs) > limit {
+		msgs, more = msgs[:limit], true
+	}
+	if err := d.attach(msgs); err != nil {
+		return nil, false, err
+	}
+	return msgs, more, nil
+}
+
+// MessageContext returns a window of messages around targetID (up to half
+// before, targetID itself, and up to half after) within channelID and parent,
+// oldest first, along with whether older/newer messages exist outside the window.
+func (d *DB) MessageContext(channelID int64, parent, targetID, half int) (msgs []Message, moreBefore, moreAfter bool, err error) {
+	if half <= 0 {
+		half = 25
+	}
+	if half > MaxPage/2 {
+		half = MaxPage / 2
+	}
+	before, mb, err := d.History(channelID, parent, targetID, half)
+	if err != nil {
+		return nil, false, false, err
+	}
+	target, err := d.GetMessage(targetID)
+	if err != nil {
+		return nil, false, false, err
+	}
+	if target.Channel != channelID || target.Parent != parent {
+		return nil, false, false, ErrNotFound
+	}
+	if target.Replies > 0 {
+		if target.Followers, err = d.FollowerNames(target.ID); err != nil {
+			return nil, false, false, err
+		}
+	}
+	after, ma, err := d.HistoryAfter(channelID, parent, targetID, half)
+	if err != nil {
+		return nil, false, false, err
+	}
+	out := make([]Message, 0, len(before)+1+len(after))
+	out = append(out, before...)
+	out = append(out, target)
+	out = append(out, after...)
+	return out, mb, ma, nil
 }
 
 // attach fills in reactions and, for roots with replies, thread followers.

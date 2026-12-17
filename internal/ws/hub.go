@@ -20,14 +20,15 @@ const (
 // Hub maintains the set of active clients and routes events to them. All
 // client and presence state is changed only inside Run.
 type Hub struct {
-	clients        map[*Client]bool
-	broadcast      chan outbound
-	register       chan *Client
-	unregister     chan *Client
-	direct         chan directMsg
-	disconnectUser chan int64
-	setActive      chan activeChange
-	mu             sync.RWMutex
+	clients           map[*Client]bool
+	broadcast         chan outbound
+	register          chan *Client
+	unregister        chan *Client
+	direct            chan directMsg
+	disconnectUser    chan int64
+	disconnectSession chan string
+	setActive         chan activeChange
+	mu                sync.RWMutex
 	// presence is each connected user's last announced status.
 	presence map[int64]userPresence
 	chat     *chat.Chat
@@ -69,17 +70,18 @@ type activeChange struct {
 // NewHub will create a new hub
 func NewHub(ch *chat.Chat, giphyKey string) *Hub {
 	return &Hub{
-		broadcast:      make(chan outbound),
-		direct:         make(chan directMsg),
-		giphyKey:       giphyKey,
-		register:       make(chan *Client),
-		unregister:     make(chan *Client),
-		disconnectUser: make(chan int64),
-		setActive:      make(chan activeChange),
-		clients:        make(map[*Client]bool),
-		presence:       make(map[int64]userPresence),
-		chat:           ch,
-		limiter:        newWSLimiter(),
+		broadcast:         make(chan outbound),
+		direct:            make(chan directMsg),
+		giphyKey:          giphyKey,
+		register:          make(chan *Client),
+		unregister:        make(chan *Client),
+		disconnectUser:    make(chan int64),
+		disconnectSession: make(chan string),
+		setActive:         make(chan activeChange),
+		clients:           make(map[*Client]bool),
+		presence:          make(map[int64]userPresence),
+		chat:              ch,
+		limiter:           newWSLimiter(),
 	}
 }
 
@@ -90,6 +92,15 @@ func NewHub(ch *chat.Chat, giphyKey string) *Hub {
 // from any goroutine; it blocks only until the hub loop picks it up.
 func (h *Hub) DisconnectUser(userID int64) {
 	h.disconnectUser <- userID
+}
+
+// DisconnectSession closes only open sockets belonging to a single revoked
+// session (identified by db.TokenHash(token)), leaving other devices connected.
+func (h *Hub) DisconnectSession(sessionHash string) {
+	if sessionHash == "" {
+		return
+	}
+	h.disconnectSession <- sessionHash
 }
 
 // Presence returns every connected user's status by username.
@@ -103,6 +114,18 @@ func (h *Hub) Presence() map[string]string {
 	return out
 }
 
+// Stats returns the current count of open WebSocket connections and distinct
+// connected users (Phase 4.2 /metrics).
+func (h *Hub) Stats() (connections int, activeUsers int) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	seen := make(map[int64]struct{}, len(h.clients))
+	for c := range h.clients {
+		seen[c.UserID] = struct{}{}
+	}
+	return len(h.clients), len(seen)
+}
+
 // UserActive reports whether userID has a tab open that is in use (D8.3:
 // push waits while the desktop is active).
 func (h *Hub) UserActive(userID int64) bool {
@@ -114,6 +137,29 @@ func (h *Hub) UserActive(userID int64) bool {
 // SendUser sends an event to every open tab of userID.
 func (h *Hub) SendUser(userID int64, v any) {
 	h.send(v, map[int64]bool{userID: true})
+}
+
+// BroadcastCustomEmoji announces the updated custom server emoji list to all
+// connected clients (Phase 2.3).
+func (h *Hub) BroadcastCustomEmoji(list []db.CustomEmoji) {
+	if list == nil {
+		list = []db.CustomEmoji{}
+	}
+	h.send(struct {
+		Type  string           `json:"type"`
+		Emoji []db.CustomEmoji `json:"emoji"`
+	}{"customEmoji", list}, nil)
+}
+
+// ChannelPruned tells channel members that messages older than cutoffMs were
+// removed by the retention sweeper so open clients can drop stale entries from
+// their DOM and local IndexedDB search index (Phase 3.3).
+func (h *Hub) ChannelPruned(ch chat.Channel, cutoffMs int64) {
+	h.send(struct {
+		Type     string `json:"type"`
+		Channel  int64  `json:"channel"`
+		CutoffMs int64  `json:"cutoffMs"`
+	}{"channelPruned", ch.ID, cutoffMs}, audience(ch))
 }
 
 // send queues an event for the given users (nil: everyone).
@@ -171,6 +217,19 @@ func (h *Hub) Run() {
 			var targets []*Client
 			for client := range h.clients {
 				if client.UserID == uid {
+					targets = append(targets, client)
+				}
+			}
+			h.mu.RUnlock()
+			for _, client := range targets {
+				client.close()
+			}
+
+		case sh := <-h.disconnectSession:
+			h.mu.RLock()
+			var targets []*Client
+			for client := range h.clients {
+				if client.sessionHash == sh {
 					targets = append(targets, client)
 				}
 			}
@@ -268,14 +327,18 @@ func (h *Hub) updatePresence(uid int64, name string) {
 // userState is a user as the browser sees it: name, profile metadata,
 // presence and public identity keys (oldest first, the last one current).
 type userState struct {
-	Name     string           `json:"name"`
-	FullName string           `json:"fullName,omitempty"`
-	Nickname string           `json:"nickname,omitempty"`
-	Avatar   string           `json:"avatar,omitempty"`
-	Status   string           `json:"status"`
-	Keys     []db.IdentityKey `json:"keys"`
-	Admin    bool             `json:"admin,omitempty"`
-	Deleted  bool             `json:"deleted,omitempty"`
+	Name            string           `json:"name"`
+	FullName        string           `json:"fullName,omitempty"`
+	Nickname        string           `json:"nickname,omitempty"`
+	Avatar          string           `json:"avatar,omitempty"`
+	StatusEmoji     string           `json:"statusEmoji,omitempty"`
+	StatusText      string           `json:"statusText,omitempty"`
+	StatusExpiresAt int64            `json:"statusExpiresAt,omitempty"`
+	Status          string           `json:"status"`
+	Keys            []db.IdentityKey `json:"keys"`
+	Admin           bool             `json:"admin,omitempty"`
+	Bot             bool             `json:"bot,omitempty"`
+	Deleted         bool             `json:"deleted,omitempty"`
 }
 
 func toUserState(u db.UserInfo, status string) userState {
@@ -287,14 +350,18 @@ func toUserState(u db.UserInfo, status string) userState {
 		av = "/avatars/" + u.Avatar
 	}
 	return userState{
-		Name:     u.Name,
-		FullName: u.FullName,
-		Nickname: u.Nickname,
-		Avatar:   av,
-		Status:   status,
-		Keys:     u.Keys,
-		Admin:    u.Admin,
-		Deleted:  u.Deleted,
+		Name:            u.Name,
+		FullName:        u.FullName,
+		Nickname:        u.Nickname,
+		Avatar:          av,
+		StatusEmoji:     u.StatusEmoji,
+		StatusText:      u.StatusText,
+		StatusExpiresAt: u.StatusExpiresAt,
+		Status:          status,
+		Keys:            u.Keys,
+		Admin:           u.Admin,
+		Bot:             u.Bot,
+		Deleted:         u.Deleted,
 	}
 }
 

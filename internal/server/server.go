@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/tls"
 	"embed"
 	"encoding/json"
@@ -21,10 +22,12 @@ import (
 	"sync/atomic"
 	"time"
 
+	"hyttechat.com/hytte/internal/backup"
 	"hyttechat.com/hytte/internal/certs"
 	"hyttechat.com/hytte/internal/chat"
 	"hyttechat.com/hytte/internal/db"
 	"hyttechat.com/hytte/internal/mail"
+	"hyttechat.com/hytte/internal/oidc"
 	"hyttechat.com/hytte/internal/push"
 	"hyttechat.com/hytte/internal/tunnel"
 	"hyttechat.com/hytte/internal/unfurl"
@@ -46,8 +49,10 @@ type PageData struct {
 	// MFARequired: the server requires MFA and this user has none yet; the
 	// app shows only the setup (D10.3 "require MFA").
 	MFARequired   bool
+	NeedsE2ESetup bool
 	SetupNoticeAt int64
 	SetupNoticeBy string
+	Brand         BrandView
 }
 
 // uploadNameRE matches stored upload names (db.RandomToken).
@@ -115,6 +120,16 @@ type Config struct {
 
 	SMTP           mail.Config
 	SMTPEnabledSet bool
+
+	OIDC            oidc.Config
+	OIDCEnabledSet  bool
+	AllowLocalLogin bool
+
+	// Phase 4: operations, automatic backups & observability.
+	MetricsBind    string
+	BackupDir      string
+	BackupInterval time.Duration
+	BackupKeep     int
 }
 
 func (c *Config) dbPath() string {
@@ -195,6 +210,16 @@ func Run(cfg Config) error {
 		return fmt.Errorf("creating avatar directory: %w", err)
 	}
 	_ = os.Chmod(avatarDir, 0o700)
+	emojiDir := filepath.Join(cfg.DataDir, "emoji")
+	if err := os.MkdirAll(emojiDir, 0o700); err != nil {
+		return fmt.Errorf("creating emoji directory: %w", err)
+	}
+	_ = os.Chmod(emojiDir, 0o700)
+	brandDir := filepath.Join(cfg.DataDir, "brand")
+	if err := os.MkdirAll(brandDir, 0o700); err != nil {
+		return fmt.Errorf("creating brand directory: %w", err)
+	}
+	_ = os.Chmod(brandDir, 0o700)
 
 	database, err := openDB(cfg)
 	if err != nil {
@@ -218,6 +243,8 @@ func Run(cfg Config) error {
 		return fmt.Errorf("push keys: %w", err)
 	}
 	notify := newNotifier(database, &push.Sender{Keys: vapid, Subject: vapidSubject(cfg.Domain)}, hub.UserActive)
+	metrics := newMetricsCollector(cfg.Version, database, cfg.dbPath(), hub)
+	notify.onSent = metrics.recordPush
 	hub.OnPost = notify.posted
 	go hub.Run()
 
@@ -232,17 +259,18 @@ func Run(cfg Config) error {
 
 	indexTmpl := mustTemplate("index", "static/templates/index.html")
 	auth := &authHandlers{
-		staticVersion:  static.version,
-		db:             database,
-		tmpl:           mustTemplate("login", "static/templates/login.html"),
-		settings:       settings,
-		secureCookies:  cfg.TLS || cfg.Tunnel || (cfg.Domain != "" && cfg.Domain != "localhost"),
-		domain:         cfg.Domain,
-		quickTunnel:    cfg.Tunnel && cfg.TunnelToken == "" && cfg.Domain == "",
-		mfa:            newMFAStore(),
-		limiter:        newAuthLimiter(cfg.Tunnel || cfg.TrustProxy),
-		disconnectUser: hub.DisconnectUser,
-		userChanged:    hub.UserChanged,
+		staticVersion:     static.version,
+		db:                database,
+		tmpl:              mustTemplate("login", "static/templates/login.html"),
+		settings:          settings,
+		secureCookies:     cfg.TLS || cfg.Tunnel || (cfg.Domain != "" && cfg.Domain != "localhost"),
+		domain:            cfg.Domain,
+		quickTunnel:       cfg.Tunnel && cfg.TunnelToken == "" && cfg.Domain == "",
+		mfa:               newMFAStore(),
+		limiter:           newAuthLimiter(cfg.Tunnel || cfg.TrustProxy),
+		disconnectUser:    hub.DisconnectUser,
+		disconnectSession: hub.DisconnectSession,
+		userChanged:       hub.UserChanged,
 	}
 
 	// Current public tunnel hostname (free tunnel domains rotate).
@@ -257,6 +285,7 @@ func Run(cfg Config) error {
 	}
 
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", healthzHandler(database))
 
 	mediaKey, err := database.Secret("media-proxy")
 	if err != nil {
@@ -266,6 +295,16 @@ func Run(cfg Config) error {
 	hub.SignMedia = func(userID int64, rawURL string) string {
 		return unfurlSvc.ProxyURLFor(userID, rawURL, 5*time.Minute)
 	}
+	oidcSecret, err := database.Secret("oidc-state")
+	if err != nil {
+		return fmt.Errorf("oidc state key: %w", err)
+	}
+	oidcCfgStore := newOIDCStore(database, cfg.OIDC, cfg.AllowLocalLogin)
+	brand := newBrandStore(database, brandDir)
+	auth.oidc = oidcCfgStore
+	auth.oidcSecret = oidcSecret
+	auth.brand = brand
+
 	mailer := newMailStore(database, cfg.SMTP, cfg.Domain)
 	publicURL := func(r *http.Request, tail string) string {
 		scheme := "http"
@@ -278,24 +317,80 @@ func Run(cfg Config) error {
 		}
 		return scheme + "://" + host + tail
 	}
+	auth.publicURL = publicURL
 	mediaRoutes(mux, auth, unfurlSvc)
 	profileRoutes(mux, auth, database, mailer, avatarDir, hub.ProfileChanged, func(r *http.Request, token string) string {
 		return publicURL(r, "/auth/verify-email#"+token)
 	})
+	emojiRoutes(mux, auth, database, emojiDir, hub.BroadcastCustomEmoji)
+	botRoutes(mux, auth, database, hub.UserChanged)
 	notifyRoutes(mux, &notifyHandlers{auth: auth, db: database, chat: ch, vapid: vapid, changed: hub.SendUser})
-	if err := pwaRoutes(mux, static.version); err != nil {
+	if err := pwaRoutes(mux, static.version, brand); err != nil {
 		return err
 	}
+	mux.HandleFunc("GET /brand/logo", brand.serveLogo)
 	adminRoutes(mux, &adminHandlers{
-		auth: auth, db: database, chat: ch, hub: hub, notify: notify, settings: settings, mail: mailer, avatarDir: avatarDir, uploadDir: uploadDir,
+		auth: auth, db: database, chat: ch, hub: hub, notify: notify, settings: settings, mail: mailer,
+		oidc: oidcCfgStore, brand: brand, avatarDir: avatarDir, uploadDir: uploadDir, dbPath: cfg.dbPath(),
 		setupURL: func(r *http.Request, token string) string {
 			return publicURL(r, "/auth/setup#"+token)
 		},
+		inviteURL: func(r *http.Request, token string) string {
+			return publicURL(r, "/auth/invite#"+token)
+		},
 	})
+
+	// Background disappearing-message retention sweeper (Phase 3.3).
+	go func() {
+		sweep := func() {
+			pruned, err := database.PruneExpiredMessages(time.Now())
+			if err != nil {
+				log.Printf("Retention sweep failed: %v", err)
+				return
+			}
+			for _, pr := range pruned {
+				for _, fn := range pr.DeletedUploads {
+					if uploadNameRE.MatchString(fn) {
+						_ = os.Remove(filepath.Join(uploadDir, fn))
+					}
+				}
+				if cha, err := database.GetChannel(pr.ChannelID); err == nil {
+					hub.ChannelPruned(cha, pr.CutoffMs)
+				}
+			}
+		}
+		sweep()
+		t := time.NewTicker(15 * time.Minute)
+		defer t.Stop()
+		for range t.C {
+			sweep()
+		}
+	}()
+
+	// Background automatic scheduled hot backups (Phase 4.1).
+	if strings.TrimSpace(cfg.BackupDir) != "" && cfg.BackupInterval > 0 {
+		go backup.StartScheduler(context.Background(), backup.ScheduleOptions{
+			DataDir:      cfg.DataDir,
+			DB:           database,
+			BackupDir:    cfg.BackupDir,
+			Interval:     cfg.BackupInterval,
+			Keep:         cfg.BackupKeep,
+			HytteVersion: cfg.Version,
+		})
+	}
 
 	// Auth (JSON; the browser derives keys from the password, see e2e.js)
 	mux.HandleFunc("GET /auth/login", auth.loginPage)
 	mux.HandleFunc("GET /auth/setup", auth.setupPage)
+	mux.HandleFunc("GET /auth/invite", auth.invitePage)
+	mux.HandleFunc("POST /auth/invite/info", auth.inviteInfo)
+	mux.HandleFunc("POST /auth/invite/register", auth.inviteRegister)
+	mux.HandleFunc("GET /auth/oidc/login", auth.oidcLogin)
+	mux.HandleFunc("GET /auth/oidc/link", auth.oidcLink)
+	mux.HandleFunc("GET /auth/oidc/callback", auth.oidcCallback)
+	mux.HandleFunc("GET /auth/oidc/status", auth.requireAuth(auth.oidcStatus, false))
+	mux.HandleFunc("POST /auth/oidc/unlink", auth.oidcUnlink)
+	mux.HandleFunc("POST /auth/oidc/setup-keys", auth.oidcSetupKeys)
 	mux.HandleFunc("GET /auth/verify-email", auth.verifyEmailPage)
 	mux.HandleFunc("POST /auth/verify-email", auth.verifyEmail)
 	mux.HandleFunc("POST /auth/prelogin", auth.prelogin)
@@ -322,11 +417,28 @@ func Run(cfg Config) error {
 	mux.HandleFunc("POST /auth/mfa/webauthn/finish", auth.webAuthnRegFinish)
 	mux.HandleFunc("POST /auth/mfa/webauthn/prf", auth.webAuthnSetPRF)
 	mux.HandleFunc("POST /auth/mfa/webauthn/delete", auth.webAuthnDelete)
+	mux.HandleFunc("GET /auth/sessions", auth.requireAuth(auth.requireMFASetUp(auth.listSessions), false))
+	mux.HandleFunc("POST /auth/sessions/revoke", auth.revokeSession)
+	mux.HandleFunc("POST /auth/sessions/revoke-others", auth.revokeOtherSessions)
 
 	// WebSocket
 	mux.HandleFunc("GET /ws", auth.requireAuth(auth.requireMFASetUp(func(w http.ResponseWriter, r *http.Request) {
-		s, _ := sessionFrom(r)
-		ws.ServeWS(hub, w, r, s.ID, s.Username, time.Unix(s.ExpiresAt, 0))
+		s, tok, ok := auth.currentSession(r)
+		if !ok {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if s.IsBot {
+			if kid, err := database.CurrentKeyID(s.ID); err != nil || kid <= 0 {
+				http.Error(w, "bot E2E identity keys not initialized (run hytte-bot init)", http.StatusForbidden)
+				return
+			}
+		}
+		var exp time.Time
+		if s.ExpiresAt > 0 {
+			exp = time.Unix(s.ExpiresAt, 0)
+		}
+		ws.ServeWS(hub, w, r, s.ID, s.Username, exp, db.TokenHash(tok))
 	}), false))
 
 	// Chat download: one channel, access-checked, as stored (ciphertext).
@@ -360,7 +472,7 @@ func Run(cfg Config) error {
 	)
 	mux.HandleFunc("POST /chat/upload", auth.requireAuth(auth.requireMFASetUp(func(w http.ResponseWriter, r *http.Request) {
 		s, _ := sessionFrom(r)
-		if r.Header.Get("X-CSRF-Token") == "" || !checkCSRF(r, s) {
+		if !s.IsBot && (r.Header.Get("X-CSRF-Token") == "" || !checkCSRF(r, s)) {
 			http.Error(w, "invalid CSRF token", http.StatusForbidden)
 			return
 		}
@@ -477,6 +589,7 @@ func Run(cfg Config) error {
 	mux.HandleFunc("GET /{$}", auth.requireAuth(func(w http.ResponseWriter, r *http.Request) {
 		s, _ := sessionFrom(r)
 		noticeAt, noticeBy, _ := database.SetupNotice(s.ID)
+		needsKeys, _ := database.UserNeedsKeys(s.ID)
 		data := PageData{
 			CSRFToken:         s.CSRFToken,
 			Username:          s.Username,
@@ -487,8 +600,10 @@ func Run(cfg Config) error {
 			AppVersion:        cfg.Version,
 			MaxUpload:         cfg.MaxUpload,
 			MFARequired:       auth.mfaMissing(s.ID),
+			NeedsE2ESetup:     needsKeys,
 			SetupNoticeAt:     noticeAt,
 			SetupNoticeBy:     noticeBy,
+			Brand:             brand.get(),
 		}
 
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -502,11 +617,28 @@ func Run(cfg Config) error {
 	hsts := cfg.TLS || cfg.Tunnel || (cfg.Domain != "" && cfg.Domain != "localhost")
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           securityHeaders(hsts, mux),
+		Handler:           metrics.wrapHTTP(securityHeaders(hsts, mux)),
 		ReadHeaderTimeout: 10 * time.Second,
 		// Browsers reject a self-signed certificate until the user trusts
 		// it, and each rejected handshake would otherwise be logged.
 		ErrorLog: log.New(dropLines{log.Writer(), "remote error: tls: unknown certificate"}, "", log.LstdFlags),
+	}
+
+	if strings.TrimSpace(cfg.MetricsBind) != "" {
+		metricsLn, err := net.Listen("tcp", cfg.MetricsBind)
+		if err != nil {
+			return fmt.Errorf("metrics listener (%s): %w", cfg.MetricsBind, err)
+		}
+		metricsSrv := &http.Server{
+			Handler:           metrics.mux(),
+			ReadHeaderTimeout: 5 * time.Second,
+		}
+		log.Printf("Prometheus metrics listening on http://%s/metrics", metricsLn.Addr().String())
+		go func() {
+			if err := metricsSrv.Serve(metricsLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Printf("Metrics server stopped: %v", err)
+			}
+		}()
 	}
 
 	scheme := "http"
