@@ -337,6 +337,10 @@ A fast, keyboard-driven terminal chat client built with Bubble Tea + Lip Gloss +
 
 ---
 
+## Phase 7 - Backup and Restore from Admin UI
+
+Implement a Backup and Restore from admin UI like it works from the CLI
+
 ## Deferred / Future Milestones
 
 Intentionally out of scope for now — will be revisited after the phases above:
