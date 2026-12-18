@@ -195,6 +195,44 @@ func (d *DB) DeleteOtherSessions(userID int64, keepToken string) error {
 	return err
 }
 
+// DeleteOtherSessionsReturningHashes ends every session of userID except
+// keepToken and returns their token hashes so the hub can close only those
+// revoked devices' WebSocket connections.
+func (d *DB) DeleteOtherSessionsReturningHashes(userID int64, keepToken string) ([]string, error) {
+	keepHash := hashToken(keepToken)
+	rows, err := d.sql.Query(
+		`SELECT token_hash FROM sessions WHERE user_id = ? AND token_hash != ?`,
+		userID, keepHash,
+	)
+	if err != nil {
+		return nil, err
+	}
+	var hashes []string
+	for rows.Next() {
+		var h string
+		if err := rows.Scan(&h); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		hashes = append(hashes, h)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	if len(hashes) == 0 {
+		return nil, nil
+	}
+	if _, err := d.sql.Exec(
+		`DELETE FROM sessions WHERE user_id = ? AND token_hash != ?`,
+		userID, keepHash,
+	); err != nil {
+		return nil, err
+	}
+	return hashes, nil
+}
+
 // RandomToken returns 128 random bits in hex, e.g. for unguessable file names.
 func RandomToken() (string, error) {
 	return randomHex(16)

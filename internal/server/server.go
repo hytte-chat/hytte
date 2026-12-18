@@ -19,6 +19,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -30,6 +31,7 @@ import (
 	"hyttechat.com/hytte/internal/oidc"
 	"hyttechat.com/hytte/internal/push"
 	"hyttechat.com/hytte/internal/tunnel"
+	"hyttechat.com/hytte/internal/turn"
 	"hyttechat.com/hytte/internal/unfurl"
 	"hyttechat.com/hytte/internal/ws"
 )
@@ -130,6 +132,9 @@ type Config struct {
 	BackupDir      string
 	BackupInterval time.Duration
 	BackupKeep     int
+
+	// Phase 6: WebRTC audio/video huddles (STUN/TURN & optional embedded relay).
+	Huddle HuddleConfig
 }
 
 func (c *Config) dbPath() string {
@@ -194,41 +199,82 @@ func openDB(cfg Config) (*db.DB, error) {
 	return database, nil
 }
 
-// Run serves hytte until the server fails.
+type restoreRequest struct {
+	archivePath string
+	removeAfter bool
+}
+
+// Run serves hytte until the server fails. When an owner initiates a verified
+// backup restore from the Admin UI, Run cleanly shuts down listeners and closes
+// SQLite, atomically restores the archive, and reloads in-process.
 func Run(cfg Config) error {
+	// Current public tunnel hostname (free tunnel domains rotate). Kept outside
+	// the reload loop so a live backup restore preserves any active tunnel.
+	var tunnelHost atomic.Value
+	tunnelHost.Store("")
+	if cfg.Tunnel && cfg.Domain != "" {
+		tunnelHost.Store(cfg.Domain)
+	}
+	tunnelStarted := false
+
+	for {
+		req, err := runServerOnce(cfg, &tunnelHost, &tunnelStarted)
+		if req == nil {
+			return err
+		}
+		log.Printf("Applying backup restore from %s...", req.archivePath)
+		manifest, rErr := backup.Restore(context.Background(), backup.RestoreOptions{
+			ArchivePath: req.archivePath,
+			DataDir:     cfg.DataDir,
+			DBPath:      cfg.dbPath(),
+			Force:       true,
+		})
+		if req.removeAfter {
+			_ = os.Remove(req.archivePath)
+		}
+		if rErr != nil {
+			log.Printf("Backup restore failed (original data preserved): %v", rErr)
+		} else {
+			log.Printf("Backup restored successfully (schema v%d, %d files); reloading server...",
+				manifest.SchemaVersion, len(manifest.Files))
+		}
+	}
+}
+
+func runServerOnce(cfg Config, tunnelHost *atomic.Value, tunnelStarted *bool) (*restoreRequest, error) {
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
-		return fmt.Errorf("creating data directory: %w", err)
+		return nil, fmt.Errorf("creating data directory: %w", err)
 	}
 	_ = os.Chmod(cfg.DataDir, 0o700)
 	uploadDir := filepath.Join(cfg.DataDir, "uploads")
 	if err := os.MkdirAll(uploadDir, 0o700); err != nil {
-		return fmt.Errorf("creating upload directory: %w", err)
+		return nil, fmt.Errorf("creating upload directory: %w", err)
 	}
 	_ = os.Chmod(uploadDir, 0o700)
 	avatarDir := filepath.Join(cfg.DataDir, "avatars")
 	if err := os.MkdirAll(avatarDir, 0o700); err != nil {
-		return fmt.Errorf("creating avatar directory: %w", err)
+		return nil, fmt.Errorf("creating avatar directory: %w", err)
 	}
 	_ = os.Chmod(avatarDir, 0o700)
 	emojiDir := filepath.Join(cfg.DataDir, "emoji")
 	if err := os.MkdirAll(emojiDir, 0o700); err != nil {
-		return fmt.Errorf("creating emoji directory: %w", err)
+		return nil, fmt.Errorf("creating emoji directory: %w", err)
 	}
 	_ = os.Chmod(emojiDir, 0o700)
 	brandDir := filepath.Join(cfg.DataDir, "brand")
 	if err := os.MkdirAll(brandDir, 0o700); err != nil {
-		return fmt.Errorf("creating brand directory: %w", err)
+		return nil, fmt.Errorf("creating brand directory: %w", err)
 	}
 	_ = os.Chmod(brandDir, 0o700)
 
 	database, err := openDB(cfg)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer database.Close()
 	settings, err := newSettingsStore(database, lockedSettings(cfg))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if !settings.get().Registration {
 		if users, err := database.Users(); err == nil && len(users) == 0 {
@@ -240,21 +286,29 @@ func Run(cfg Config) error {
 	hub := ws.NewHub(ch, cfg.GiphyKey)
 	vapid, err := vapidKeys(database)
 	if err != nil {
-		return fmt.Errorf("push keys: %w", err)
+		return nil, fmt.Errorf("push keys: %w", err)
 	}
 	notify := newNotifier(database, &push.Sender{Keys: vapid, Subject: vapidSubject(cfg.Domain)}, hub.UserActive)
 	metrics := newMetricsCollector(cfg.Version, database, cfg.dbPath(), hub)
 	notify.onSent = metrics.recordPush
 	hub.OnPost = notify.posted
 	go hub.Run()
+	defer hub.Close()
+
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	var bgWG sync.WaitGroup
+	defer func() {
+		cancelRun()
+		bgWG.Wait()
+	}()
 
 	staticSub, err := fs.Sub(staticFS, "static")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	static, err := newStaticHandler(staticSub)
 	if err != nil {
-		return fmt.Errorf("preparing static files: %w", err)
+		return nil, fmt.Errorf("preparing static files: %w", err)
 	}
 
 	indexTmpl := mustTemplate("index", "static/templates/index.html")
@@ -273,12 +327,6 @@ func Run(cfg Config) error {
 		userChanged:       hub.UserChanged,
 	}
 
-	// Current public tunnel hostname (free tunnel domains rotate).
-	var tunnelHost atomic.Value
-	tunnelHost.Store("")
-	if cfg.Tunnel && cfg.Domain != "" {
-		tunnelHost.Store(cfg.Domain)
-	}
 	auth.httpsHost = func(host string) bool {
 		h, _ := tunnelHost.Load().(string)
 		return h != "" && strings.EqualFold(hostOnly(host), h)
@@ -289,7 +337,7 @@ func Run(cfg Config) error {
 
 	mediaKey, err := database.Secret("media-proxy")
 	if err != nil {
-		return fmt.Errorf("media proxy key: %w", err)
+		return nil, fmt.Errorf("media proxy key: %w", err)
 	}
 	unfurlSvc := unfurl.New(database, mediaKey)
 	hub.SignMedia = func(userID int64, rawURL string) string {
@@ -297,7 +345,7 @@ func Run(cfg Config) error {
 	}
 	oidcSecret, err := database.Secret("oidc-state")
 	if err != nil {
-		return fmt.Errorf("oidc state key: %w", err)
+		return nil, fmt.Errorf("oidc state key: %w", err)
 	}
 	oidcCfgStore := newOIDCStore(database, cfg.OIDC, cfg.AllowLocalLogin)
 	brand := newBrandStore(database, brandDir)
@@ -325,13 +373,84 @@ func Run(cfg Config) error {
 	emojiRoutes(mux, auth, database, emojiDir, hub.BroadcastCustomEmoji)
 	botRoutes(mux, auth, database, hub.UserChanged)
 	notifyRoutes(mux, &notifyHandlers{auth: auth, db: database, chat: ch, vapid: vapid, changed: hub.SendUser})
+
+	var embeddedTURN *turn.Server
+	if cfg.Huddle.TURNEnable {
+		realm := strings.TrimSpace(cfg.Huddle.TURNRealm)
+		if realm == "" {
+			realm = cfg.Domain
+		}
+		var err error
+		embeddedTURN, err = turn.Start(turn.Config{
+			Bind:     cfg.Bind,
+			Port:     cfg.Huddle.TURNPort,
+			PublicIP: cfg.Huddle.TURNPublicIP,
+			Domain:   cfg.Domain,
+			Realm:    realm,
+			Secret:   cfg.Huddle.TURNSecret,
+			MinPort:  uint16(max(0, cfg.Huddle.TURNMinPort)),
+			MaxPort:  uint16(max(0, cfg.Huddle.TURNMaxPort)),
+		})
+		if err != nil {
+			return nil, fmt.Errorf("embedded TURN: %w", err)
+		}
+		defer embeddedTURN.Close()
+		log.Printf("Embedded STUN/TURN relay listening on %s:%d (UDP+TCP, public IP %s, realm %s)",
+			cfg.Bind, embeddedTURN.Port(), embeddedTURN.PublicIP().String(), embeddedTURN.Realm())
+	}
+	huddleRoutes(mux, &huddleHandlers{
+		auth:         auth,
+		cfg:          cfg.Huddle,
+		domain:       cfg.Domain,
+		embeddedTURN: embeddedTURN,
+	})
+	rooms := newRoomHub()
+	defer rooms.Close()
+	roomRoutes(mux, &roomHandlers{
+		auth:          auth,
+		settings:      settings,
+		brand:         brand,
+		rooms:         rooms,
+		tmpl:          mustTemplate("room", "static/templates/room.html"),
+		staticVersion: static.version,
+	})
 	if err := pwaRoutes(mux, static.version, brand); err != nil {
-		return err
+		return nil, err
 	}
 	mux.HandleFunc("GET /brand/logo", brand.serveLogo)
+
+	addr := fmt.Sprintf("%s:%d", cfg.Bind, cfg.Port)
+	hsts := cfg.TLS || cfg.Tunnel || (cfg.Domain != "" && cfg.Domain != "localhost")
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           metrics.wrapHTTP(securityHeaders(hsts, mux)),
+		ReadHeaderTimeout: 10 * time.Second,
+		// Browsers reject a self-signed certificate until the user trusts
+		// it, and each rejected handshake would otherwise be logged.
+		ErrorLog: log.New(dropLines{log.Writer(), "remote error: tls: unknown certificate"}, "", log.LstdFlags),
+	}
+
+	var restoreActive atomic.Bool
+	restoreCh := make(chan restoreRequest, 1)
+	triggerRestore := func(archivePath string, removeAfter bool) error {
+		if !restoreActive.CompareAndSwap(false, true) {
+			return errRestoreInProgress
+		}
+		restoreCh <- restoreRequest{archivePath: archivePath, removeAfter: removeAfter}
+		go func() {
+			time.Sleep(50 * time.Millisecond)
+			shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = srv.Shutdown(shutCtx)
+		}()
+		return nil
+	}
+
 	adminRoutes(mux, &adminHandlers{
 		auth: auth, db: database, chat: ch, hub: hub, notify: notify, settings: settings, mail: mailer,
-		oidc: oidcCfgStore, brand: brand, avatarDir: avatarDir, uploadDir: uploadDir, dbPath: cfg.dbPath(),
+		oidc: oidcCfgStore, brand: brand, dataDir: cfg.DataDir, avatarDir: avatarDir, uploadDir: uploadDir,
+		dbPath: cfg.dbPath(), version: cfg.Version, backupDir: cfg.BackupDir, backupInterval: cfg.BackupInterval,
+		backupKeep: cfg.BackupKeep, triggerRestore: triggerRestore,
 		setupURL: func(r *http.Request, token string) string {
 			return publicURL(r, "/auth/setup#"+token)
 		},
@@ -341,7 +460,9 @@ func Run(cfg Config) error {
 	})
 
 	// Background disappearing-message retention sweeper (Phase 3.3).
+	bgWG.Add(1)
 	go func() {
+		defer bgWG.Done()
 		sweep := func() {
 			pruned, err := database.PruneExpiredMessages(time.Now())
 			if err != nil {
@@ -362,21 +483,30 @@ func Run(cfg Config) error {
 		sweep()
 		t := time.NewTicker(15 * time.Minute)
 		defer t.Stop()
-		for range t.C {
-			sweep()
+		for {
+			select {
+			case <-runCtx.Done():
+				return
+			case <-t.C:
+				sweep()
+			}
 		}
 	}()
 
 	// Background automatic scheduled hot backups (Phase 4.1).
 	if strings.TrimSpace(cfg.BackupDir) != "" && cfg.BackupInterval > 0 {
-		go backup.StartScheduler(context.Background(), backup.ScheduleOptions{
-			DataDir:      cfg.DataDir,
-			DB:           database,
-			BackupDir:    cfg.BackupDir,
-			Interval:     cfg.BackupInterval,
-			Keep:         cfg.BackupKeep,
-			HytteVersion: cfg.Version,
-		})
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			backup.StartScheduler(runCtx, backup.ScheduleOptions{
+				DataDir:      cfg.DataDir,
+				DB:           database,
+				BackupDir:    cfg.BackupDir,
+				Interval:     cfg.BackupInterval,
+				Keep:         cfg.BackupKeep,
+				HytteVersion: cfg.Version,
+			})
+		}()
 	}
 
 	// Auth (JSON; the browser derives keys from the password, see e2e.js)
@@ -613,26 +743,16 @@ func Run(cfg Config) error {
 		}
 	}, true))
 
-	addr := fmt.Sprintf("%s:%d", cfg.Bind, cfg.Port)
-	hsts := cfg.TLS || cfg.Tunnel || (cfg.Domain != "" && cfg.Domain != "localhost")
-	srv := &http.Server{
-		Addr:              addr,
-		Handler:           metrics.wrapHTTP(securityHeaders(hsts, mux)),
-		ReadHeaderTimeout: 10 * time.Second,
-		// Browsers reject a self-signed certificate until the user trusts
-		// it, and each rejected handshake would otherwise be logged.
-		ErrorLog: log.New(dropLines{log.Writer(), "remote error: tls: unknown certificate"}, "", log.LstdFlags),
-	}
-
 	if strings.TrimSpace(cfg.MetricsBind) != "" {
 		metricsLn, err := net.Listen("tcp", cfg.MetricsBind)
 		if err != nil {
-			return fmt.Errorf("metrics listener (%s): %w", cfg.MetricsBind, err)
+			return nil, fmt.Errorf("metrics listener (%s): %w", cfg.MetricsBind, err)
 		}
 		metricsSrv := &http.Server{
 			Handler:           metrics.mux(),
 			ReadHeaderTimeout: 5 * time.Second,
 		}
+		defer metricsSrv.Close()
 		log.Printf("Prometheus metrics listening on http://%s/metrics", metricsLn.Addr().String())
 		go func() {
 			if err := metricsSrv.Serve(metricsLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -654,17 +774,18 @@ func Run(cfg Config) error {
 			ServerPort: cfg.Port,
 		}, filepath.Join(cfg.DataDir, "tls"), cfg.Bind)
 		if err != nil {
-			return fmt.Errorf("TLS: %w", err)
+			return nil, fmt.Errorf("TLS: %w", err)
 		}
 		srv.TLSConfig = tlsConf
 	}
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	log.Printf("hytte listening on %s://%s", scheme, displayAddr(cfg.Bind, cfg.Port))
 
-	if cfg.Tunnel {
+	if cfg.Tunnel && !*tunnelStarted {
+		*tunnelStarted = true
 		knownHosts := filepath.Join(cfg.DataDir, "known_hosts")
 		go func() {
 			var err error
@@ -683,10 +804,18 @@ func Run(cfg Config) error {
 		}()
 	}
 
+	var serveErr error
 	if cfg.TLS {
-		return srv.ServeTLS(ln, "", "")
+		serveErr = srv.ServeTLS(ln, "", "")
+	} else {
+		serveErr = srv.Serve(ln)
 	}
-	return srv.Serve(ln)
+	select {
+	case req := <-restoreCh:
+		return &req, nil
+	default:
+		return nil, serveErr
+	}
 }
 
 // displayAddr turns a wildcard bind address into one a browser can open.

@@ -579,12 +579,13 @@ func (a *authHandlers) passkeyFinish(w http.ResponseWriter, r *http.Request) {
 	if c, err := r.Cookie(sessionCookie); err == nil && c.Value != "" {
 		_ = a.db.DeleteSession(c.Value)
 	}
-	token, err := a.db.CreateSession(resolved.ID)
+	token, err := a.db.CreateSessionWithMeta(resolved.ID, r.UserAgent())
 	if err != nil {
 		log.Printf("Creating session for %s: %v", resolved.Username, err)
 		jsonError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
+	a.enforceSingleSession(resolved.ID, token)
 	keys, err := a.db.Keys(resolved.ID)
 	if err != nil {
 		jsonError(w, http.StatusInternalServerError, "internal error")

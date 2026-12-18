@@ -424,5 +424,38 @@ func applyEnv(cfg *server.Config, leDomains *string, setFlags map[string]bool, e
 		return fmt.Errorf("invalid backup keep count %d (must be >= 0)", cfg.BackupKeep)
 	}
 
+	if !isSet("stun-urls") {
+		if v, ok := env.get("HYTTE_STUN_URLS"); ok {
+			cfg.Huddle.STUNURLs = splitList(v)
+		}
+	}
+	setStr(&cfg.Huddle.TURNURL, []string{"turn-url"}, "HYTTE_TURN_URL")
+	setStr(&cfg.Huddle.TURNSecret, []string{"turn-secret"}, "HYTTE_TURN_SECRET")
+	setStr(&cfg.Huddle.TURNUser, []string{"turn-user"}, "HYTTE_TURN_USER")
+	setStr(&cfg.Huddle.TURNPass, nil, "HYTTE_TURN_PASS", "HYTTE_TURN_PASSWORD")
+	if _, err := setBool(&cfg.Huddle.TURNEnable, []string{"turn-enable"}, "HYTTE_TURN_ENABLE"); err != nil {
+		return err
+	}
+	if err := setInt(&cfg.Huddle.TURNPort, []string{"turn-port"}, "HYTTE_TURN_PORT"); err != nil {
+		return err
+	}
+	setStr(&cfg.Huddle.TURNPublicIP, []string{"turn-public-ip"}, "HYTTE_TURN_PUBLIC_IP")
+	setStr(&cfg.Huddle.TURNRealm, []string{"turn-realm"}, "HYTTE_TURN_REALM")
+	if err := setInt(&cfg.Huddle.TURNMinPort, []string{"turn-min-port"}, "HYTTE_TURN_MIN_PORT"); err != nil {
+		return err
+	}
+	if err := setInt(&cfg.Huddle.TURNMaxPort, []string{"turn-max-port"}, "HYTTE_TURN_MAX_PORT"); err != nil {
+		return err
+	}
+	if cfg.Huddle.TURNPort < 0 || cfg.Huddle.TURNPort > 65535 {
+		return fmt.Errorf("invalid TURN port %d (expected 1..65535)", cfg.Huddle.TURNPort)
+	}
+	if cfg.Huddle.TURNMinPort < 0 || cfg.Huddle.TURNMinPort > 65535 || cfg.Huddle.TURNMaxPort < 0 || cfg.Huddle.TURNMaxPort > 65535 {
+		return fmt.Errorf("invalid TURN relay port range %d..%d (expected 1..65535)", cfg.Huddle.TURNMinPort, cfg.Huddle.TURNMaxPort)
+	}
+	if cfg.Huddle.TURNMinPort > 0 && cfg.Huddle.TURNMaxPort > 0 && cfg.Huddle.TURNMinPort > cfg.Huddle.TURNMaxPort {
+		return fmt.Errorf("invalid TURN relay port range %d..%d (min > max)", cfg.Huddle.TURNMinPort, cfg.Huddle.TURNMaxPort)
+	}
+
 	return nil
 }

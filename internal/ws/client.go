@@ -61,7 +61,10 @@ func (c *Client) close() {
 
 func (c *Client) readPump() {
 	defer func() {
-		c.hub.unregister <- c
+		select {
+		case c.hub.unregister <- c:
+		case <-c.hub.stop:
+		}
 		c.conn.Close(websocket.StatusNormalClosure, "")
 	}()
 
@@ -305,7 +308,10 @@ func (c *Client) dispatchReadPump(packet Packet) {
 		}
 		if decode(&in) && time.Since(c.lastPresence) >= presenceEvery {
 			c.lastPresence = time.Now()
-			c.hub.setActive <- activeChange{c, in.Active}
+			select {
+			case c.hub.setActive <- activeChange{c, in.Active}:
+			case <-c.hub.stop:
+			}
 		}
 
 	case "markRead":
@@ -420,6 +426,7 @@ func (c *Client) dispatchReadPump(packet Packet) {
 			return
 		}
 		c.hub.send(removedEvent(id), map[int64]bool{c.UserID: true})
+		c.hub.EvictFromHuddle(after, c.UserID)
 		if len(after.MemberIDs()) > 0 {
 			// after.Rotate is set: the next member online makes a new key.
 			c.hub.send(channelEvent(after), audience(after))
@@ -913,6 +920,9 @@ func (c *Client) dispatchReadPump(packet Packet) {
 		}{"userStatus", c.Username, st.Emoji, st.Text, st.ExpiresAt}, nil)
 
 	default:
+		if c.handleHuddlePacket(packet, decode) {
+			return
+		}
 		log.Printf("Unknown websocket event type: %s", packet.Type)
 	}
 }
@@ -985,7 +995,10 @@ func (c *Client) sendDirect(v any) {
 		log.Printf("Unable to marshal direct message: %v", err)
 		return
 	}
-	c.hub.direct <- directMsg{client: c, data: data}
+	select {
+	case c.hub.direct <- directMsg{client: c, data: data}:
+	case <-c.hub.stop:
+	}
 }
 
 func (c *Client) writePump() {
@@ -1049,24 +1062,25 @@ func (c *Client) hello() ([]byte, error) {
 		return nil, err
 	}
 	return json.Marshal(struct {
-		Type         string           `json:"type"`
-		Me           string           `json:"me"`
-		MeKey        int64            `json:"meKey"`
-		Recovery     bool             `json:"hasRecovery"`
-		LinkPreviews bool             `json:"linkPreviews"`
-		PageSize     int              `json:"pageSize"`
-		MaxGroup     int              `json:"maxGroup"`
-		Channels     []chat.Channel   `json:"channels"`
-		Users        []userState      `json:"users"`
-		Keys         []db.WrappedKey  `json:"keys"`
-		Requests     []db.KeyRequest  `json:"requests"`
-		Admin        bool             `json:"admin"`
-		Settings     policy           `json:"settings"`
-		Reports      int              `json:"reports,omitempty"`
-		Bookmarks    []int            `json:"bookmarks,omitempty"`
-		CustomEmoji  []db.CustomEmoji `json:"customEmoji,omitempty"`
+		Type         string                  `json:"type"`
+		Me           string                  `json:"me"`
+		MeKey        int64                   `json:"meKey"`
+		Recovery     bool                    `json:"hasRecovery"`
+		LinkPreviews bool                    `json:"linkPreviews"`
+		PageSize     int                     `json:"pageSize"`
+		MaxGroup     int                     `json:"maxGroup"`
+		Channels     []chat.Channel          `json:"channels"`
+		Users        []userState             `json:"users"`
+		Keys         []db.WrappedKey         `json:"keys"`
+		Requests     []db.KeyRequest         `json:"requests"`
+		Admin        bool                    `json:"admin"`
+		Settings     policy                  `json:"settings"`
+		Reports      int                     `json:"reports,omitempty"`
+		Bookmarks    []int                   `json:"bookmarks,omitempty"`
+		CustomEmoji  []db.CustomEmoji        `json:"customEmoji,omitempty"`
+		Huddles      map[string][]HuddlePeer `json:"huddles,omitempty"`
 	}{"hello", c.Username, account.KeyID, account.HasRecovery, account.LinkPreviews, 50, db.MaxGroup, channels, users, keys,
-		requests, flags.Admin, policyOf(settings), reports, bookmarks, customEmoji})
+		requests, flags.Admin, policyOf(settings), reports, bookmarks, customEmoji, c.hub.huddles.snapshotForChannels(channels)})
 }
 
 // ServeWS will handle the socket connections for an authenticated user.
@@ -1100,7 +1114,12 @@ func ServeWS(hub *Hub, w http.ResponseWriter, r *http.Request, userID int64, use
 		return false
 	}
 	client.send <- hello
-	client.hub.register <- client
+	select {
+	case client.hub.register <- client:
+	case <-client.hub.stop:
+		conn.Close(websocket.StatusGoingAway, "server restarting")
+		return false
+	}
 
 	go client.writePump()
 	go client.readPump()
@@ -1115,10 +1134,17 @@ type policy struct {
 	Broadcast       string `json:"broadcast"`
 	Pinning         string `json:"pinning"`
 	CustomEmoji     string `json:"customEmoji"`
+	DisposableRooms string `json:"disposableRooms"`
 }
 
 func policyOf(s db.ServerSettings) policy {
-	return policy{ChannelCreation: s.ChannelCreation, Broadcast: s.Broadcast, Pinning: s.Pinning, CustomEmoji: s.CustomEmoji}
+	return policy{
+		ChannelCreation: s.ChannelCreation,
+		Broadcast:       s.Broadcast,
+		Pinning:         s.Pinning,
+		CustomEmoji:     s.CustomEmoji,
+		DisposableRooms: s.DisposableRooms,
+	}
 }
 
 // PolicyEvent is the "settings" event sent when the policy changes.

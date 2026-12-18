@@ -476,6 +476,7 @@ func (a *authHandlers) oidcCallback(w http.ResponseWriter, r *http.Request) {
 		oidcRedirectError(w, r, "Internal error.")
 		return
 	}
+	a.enforceSingleSession(u.ID, sessTok)
 	a.setSessionCookie(w, r, sessTok)
 	if created && a.userChanged != nil {
 		a.userChanged(u.ID)

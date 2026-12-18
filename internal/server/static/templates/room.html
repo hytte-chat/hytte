@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="theme-color" content="#2e3440">
+    <title>{{.Brand.Name}} · disposable room</title>
+    <link rel="stylesheet" href="/static/css/style.css?v={{.V}}">
+    <link rel="icon" href="/static/images/favicon.svg?v={{.V}}" type="image/svg+xml">
+    <script src="/static/js/theme.js?v={{.V}}"></script>
+</head>
+<body class="room-body">
+    <div class="room-shell" id="room-app" data-username="{{.Username}}" data-policy="{{.Policy}}">
+        {{if .Disabled}}
+        <main class="auth-card room-card">
+            <h1 class="auth-title">Disposable rooms are disabled</h1>
+            <p class="auth-hint">An administrator has turned off ephemeral blind-relay rooms on this server.</p>
+            <a class="btn btn-accent auth-submit" href="/">Back to {{.Brand.Name}}</a>
+        </main>
+        {{else if .NeedLogin}}
+        <main class="auth-card room-card">
+            <h1 class="auth-title">Sign in required</h1>
+            <p class="auth-hint">Disposable rooms on this server are limited to signed-in members. Sign in and return to this link (your room password in the URL fragment is never sent to the server).</p>
+            <a class="btn btn-accent auth-submit" href="/auth/login">Sign in to {{.Brand.Name}}</a>
+        </main>
+        {{else}}
+        <main class="auth-card room-card" id="room-lobby">
+            <div class="auth-brand">
+                {{if .Brand.LogoURL}}
+                <img class="brand-logo brand-logo-lg" src="{{.Brand.LogoURL}}" alt="{{.Brand.Name}}">
+                {{else}}
+                <svg class="brand-mark brand-mark-lg" viewBox="0 0 24 24" aria-hidden="true"><path class="brand-outline" d="M12 3 L21 10 V17.5 A1.5 1.5 0 0 1 19.5 19 H10.5 L6.5 22 V19 H4.5 A1.5 1.5 0 0 1 3 17.5 V10 Z M16.5 6.5 V4 H19 V8.4"/><rect class="brand-window" x="9.25" y="11" width="5.5" height="4.5" rx="1"/></svg>
+                {{end}}
+                <div>
+                    <div class="auth-name">{{.Brand.Name}} · Disposable Room</div>
+                    <div class="auth-tagline">Blind-relayed, end-to-end encrypted, zero storage.</div>
+                </div>
+            </div>
+
+            <noscript><div class="auth-msg auth-error">Disposable rooms encrypt everything in your browser and require JavaScript.</div></noscript>
+            <div class="auth-msg auth-error" id="room-error" role="alert" hidden></div>
+            <div class="auth-msg auth-notice" id="room-notice" role="status" hidden></div>
+
+            <form class="auth-form" id="room-join-form">
+                <label class="auth-field">
+                    <span>Display name</span>
+                    <input class="auth-input" id="room-alias" name="alias" maxlength="32" autocomplete="off"
+                           placeholder="e.g. Cabin Guest" value="{{.Username}}">
+                </label>
+                <label class="auth-field" id="room-secret-wrap">
+                    <span>Room password <small>(leave blank to generate a random room)</small></span>
+                    <input class="auth-input auth-mono" id="room-secret" name="secret" type="password"
+                           autocomplete="off" spellcheck="false" maxlength="256"
+                           placeholder="Enter shared password or click Create random room">
+                </label>
+                <div class="room-lobby-actions">
+                    <button class="btn btn-accent" type="submit" id="room-join-btn">Join room</button>
+                    <button class="btn" type="button" id="room-create-btn">Create random room</button>
+                </div>
+            </form>
+
+            <p class="auth-hint room-privacy-note">
+                Your password stays in the URL fragment (<code>#…</code>) and never reaches the server. Messages are encrypted with Argon2id + AES-256-GCM, live only in memory while connected, and vanish automatically when the last person leaves or anyone clicks <strong>Burn</strong>.
+            </p>
+            <p class="auth-switch"><a href="/">← Back to {{.Brand.Name}}</a></p>
+        </main>
+
+        <section class="room-stage" id="room-stage" hidden>
+            <header class="room-header">
+                <div class="room-header-left">
+                    <strong class="room-title">Disposable Room</strong>
+                    <span class="room-pill room-pill-live" id="room-count">0 in room</span>
+                    <span class="room-pill room-pill-fp" id="room-fp" title="Verify this code with participants to confirm everyone derived the same room key"></span>
+                </div>
+                <div class="room-header-actions">
+                    <button type="button" class="btn btn-sm" id="room-copy-btn">Copy link</button>
+                    <button type="button" class="btn btn-sm" id="room-leave-btn">Leave</button>
+                    <button type="button" class="btn btn-sm btn-danger-ghost" id="room-burn-btn" title="Immediately wipe messages for everyone and destroy this room">Burn room</button>
+                </div>
+            </header>
+
+            <div class="room-banner">
+                <span>Zero-storage blind relay · Nothing is saved to disk · Auto-burns when the last person leaves.</span>
+            </div>
+
+            <div class="room-messages" id="room-messages" role="log" aria-live="polite"></div>
+            <div class="room-typing" id="room-typing" hidden></div>
+
+            <form class="room-composer" id="room-composer">
+                <input type="file" id="room-img-input" accept="image/png,image/jpeg,image/gif,image/webp" hidden>
+                <button type="button" class="btn btn-sm btn-ghost" id="room-img-btn" title="Send encrypted image in memory (max 5 MiB)" aria-label="Attach image">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
+                </button>
+                <textarea class="room-input" id="room-input" rows="1" maxlength="8000" placeholder="Write an ephemeral encrypted message… (Enter to send)"></textarea>
+                <button type="submit" class="btn btn-accent" id="room-send-btn">Send</button>
+            </form>
+        </section>
+        {{end}}
+    </div>
+
+    {{if and (not .Disabled) (not .NeedLogin)}}
+    <script src="/static/js/marked.min.js?v={{.V}}"></script>
+    <script src="/static/js/purify.min.js?v={{.V}}"></script>
+    <script src="/static/js/highlight.min.js?v={{.V}}"></script>
+    <script src="/static/js/argon2.min.js?v={{.V}}"></script>
+    <script src="/static/js/room.js?v={{.V}}"></script>
+    {{end}}
+</body>
+</html>

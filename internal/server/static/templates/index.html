@@ -99,6 +99,10 @@
                     <span class="side-name">Saved</span>
                     <span class="side-count-muted" id="side-saved-count" hidden></span>
                 </button>
+                <button type="button" class="side-item" id="side-room-btn" data-act="open-disposable-room" title="Open an ephemeral zero-storage blind-relay room">
+                    <span class="side-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><path d="M12 2c1 4-2 6-2 10a4 4 0 008 0c0-3-2-5-2-8 2 1 5 4 5 9a9 9 0 11-18 0c0-4 2-7 5-9 0 2-1 4 0 5 1-3 3-5 4-7z"/></svg></span>
+                    <span class="side-name">Disposable room</span>
+                </button>
             </nav>
             <section class="side-section">
                 <div class="side-head"><span>Channels</span><button class="btn btn-sm btn-ghost" data-act="new-channel" id="new-channel-btn" title="New channel" aria-label="New channel">+</button></div>
@@ -112,6 +116,23 @@
                 <div class="side-head"><span>People</span></div>
                 <nav id="side-people"></nav>
             </section>
+            <div class="huddle-bar" id="huddle-bar" hidden aria-label="Current huddle">
+                <div class="huddle-bar-top">
+                    <button type="button" class="huddle-bar-nav" data-act="huddle-focus" title="Return to huddle">
+                        <span class="huddle-live-dot" aria-hidden="true"></span>
+                        <span class="huddle-bar-where" id="huddle-bar-where"></span>
+                        <span class="huddle-bar-time" id="huddle-bar-time">00:00</span>
+                    </button>
+                    <button type="button" class="btn btn-sm btn-ghost huddle-bar-expand" id="huddle-bar-expand" data-act="huddle-expand" title="Expand huddle stage" aria-label="Expand huddle">&#x25B4;</button>
+                </div>
+                <div class="huddle-bar-actions">
+                    <button type="button" class="btn btn-sm huddle-bar-btn" id="huddle-bar-mute" data-act="huddle-mute" title="Mute / Unmute (M)"></button>
+                    <button type="button" class="btn btn-sm huddle-bar-btn" id="huddle-bar-cam" data-act="huddle-cam" title="Toggle camera"></button>
+                    <button type="button" class="btn btn-sm huddle-bar-btn" id="huddle-bar-screen" data-act="huddle-screen" title="Share screen"></button>
+                    <button type="button" class="btn btn-sm huddle-bar-btn" data-act="huddle-devices" title="Audio &amp; video devices" aria-label="Audio &amp; video devices">&#x2699;</button>
+                    <button type="button" class="btn btn-sm huddle-bar-btn huddle-ctl-leave" data-act="huddle-leave" title="Leave huddle">Leave</button>
+                </div>
+            </div>
             {{if .AppVersion}}<footer class="side-foot"><a href="https://github.com/hytte-chat/hytte/releases" target="_blank" rel="noopener noreferrer">hytte {{.AppVersion}}</a></footer>{{end}}
         </aside>
         <div class="scrim" data-act="close-drawers"></div>
@@ -125,6 +146,7 @@
                     <span class="conv-topic" id="conv-topic"></span>
                 </div>
                 <div class="conv-actions">
+                    <button class="btn btn-sm btn-ghost conv-huddle-btn" id="conv-huddle" data-act="huddle-header" title="Start or join audio/video huddle"></button>
                     <button class="btn btn-sm btn-ghost" id="conv-pins" data-act="open-pins" title="Pinned messages"></button>
                     <button class="btn btn-sm btn-ghost" id="conv-members" data-act="members" title="Members"></button>
                     <div class="menu-wrap">
@@ -136,6 +158,30 @@
                 </div>
             </div>
             <div class="security-banner" id="key-approval-banner" role="status" hidden></div>
+            <section class="huddle-stage" id="huddle-stage" hidden aria-label="Active huddle">
+                <div class="huddle-stage-head">
+                    <div class="huddle-stage-info">
+                        <span class="huddle-live-dot" aria-hidden="true"></span>
+                        <strong class="huddle-stage-title" id="huddle-stage-title">Huddle</strong>
+                        <span class="huddle-stage-meta" id="huddle-stage-meta"></span>
+                        <span class="huddle-stage-lock" title="Peer-to-peer WebRTC media encrypted with DTLS-SRTP">DTLS-SRTP</span>
+                    </div>
+                    <div class="huddle-stage-head-actions">
+                        <button type="button" class="btn btn-sm btn-ghost" id="huddle-btn-theater" data-act="huddle-theater" title="Expand huddle inside window" aria-label="Expand huddle inside window">&#x2922;</button>
+                        <button type="button" class="btn btn-sm btn-ghost" id="huddle-btn-fs" data-act="huddle-fullscreen" title="Fullscreen (F)" aria-label="Fullscreen">&#x26F6;</button>
+                        <button type="button" class="btn btn-sm btn-ghost" data-act="huddle-devices" title="Audio &amp; video devices" aria-label="Audio &amp; video devices">&#x2699;</button>
+                        <button type="button" class="btn btn-sm btn-ghost" data-act="huddle-collapse" title="Minimize huddle to sidebar" aria-label="Minimize huddle">&#x25BE;</button>
+                    </div>
+                </div>
+                <div class="huddle-grid huddle-cols-1" id="huddle-grid"></div>
+                <div class="huddle-controls" id="huddle-controls">
+                    <button type="button" class="btn btn-sm huddle-ctl" id="huddle-btn-mute" data-act="huddle-mute" title="Mute / Unmute (M)"></button>
+                    <button type="button" class="btn btn-sm huddle-ctl" id="huddle-btn-ptt" data-act="huddle-ptt" title="Toggle Push-to-Talk (hold Space to speak)">PTT</button>
+                    <button type="button" class="btn btn-sm huddle-ctl" id="huddle-btn-cam" data-act="huddle-cam" title="Toggle camera"></button>
+                    <button type="button" class="btn btn-sm huddle-ctl" id="huddle-btn-screen" data-act="huddle-screen" title="Share screen"></button>
+                    <button type="button" class="btn btn-sm huddle-ctl huddle-ctl-leave" data-act="huddle-leave" title="Leave huddle">Leave</button>
+                </div>
+            </section>
             <div class="conv-body" id="conv-body">
                 <div class="panes" id="panes"></div>
                 <div class="conv-pills">
@@ -373,6 +419,44 @@
         </form>
     </div>
 
+    <!-- Huddle pre-join & device picker -->
+    <div class="modal-backdrop" id="huddle-device-modal" hidden>
+        <form class="modal" id="huddle-device-form">
+            <h2 class="modal-title" id="huddle-device-title">Join huddle</h2>
+            <p class="modal-note" id="huddle-device-note">Audio-first: your camera stays off until you turn it on. Media is peer-to-peer and encrypted with DTLS-SRTP.</p>
+            <label class="auth-field"><span>Microphone</span>
+                <select class="auth-input" id="huddle-dev-mic" name="audioInId"></select>
+            </label>
+            <div class="huddle-meter-row">
+                <span class="auth-hint">Mic level</span>
+                <progress class="huddle-mic-meter" id="huddle-mic-meter" max="100" value="0"></progress>
+            </div>
+            <label class="auth-field" id="huddle-dev-spk-wrap"><span>Speaker</span>
+                <div class="huddle-spk-row">
+                    <select class="auth-input" id="huddle-dev-spk" name="audioOutId"></select>
+                    <button class="btn btn-sm" type="button" data-act="huddle-test-speaker" title="Play a short test sound through this speaker">Test</button>
+                </div>
+            </label>
+            <label class="auth-field"><span>Camera</span>
+                <select class="auth-input" id="huddle-dev-cam" name="videoInId"></select>
+            </label>
+            <div id="huddle-prejoin-opts">
+                <div class="huddle-multidevice" id="huddle-multidevice-opts" hidden>
+                    <p class="huddle-multidevice-title" id="huddle-multidevice-note">You are already in a huddle on another device.</p>
+                    <label class="modal-check"><input type="radio" name="multidevice" id="huddle-md-replace" value="replace" checked><span>Move huddle to this device (disconnects other device)</span></label>
+                    <label class="modal-check"><input type="radio" name="multidevice" id="huddle-md-companion" value="companion"><span>Join as companion / presenter (mic &amp; speaker muted to prevent echo)</span></label>
+                </div>
+                <label class="modal-check"><input type="checkbox" id="huddle-opt-muted" name="muted"><span>Join muted</span></label>
+                <label class="modal-check"><input type="checkbox" id="huddle-opt-ptt" name="ptt"><span>Push-to-Talk mode (hold Space to speak)</span></label>
+            </div>
+            <div class="modal-actions">
+                <button class="btn" type="button" data-act="close-modal">Cancel</button>
+                <button class="btn btn-accent" type="submit" id="huddle-device-submit">Join huddle</button>
+            </div>
+        </form>
+    </div>
+
+    <div class="huddle-audio-bin" id="huddle-audio-bin" aria-hidden="true"></div>
     <input type="file" id="file-input" hidden multiple>
 
     <script src="/static/js/marked.min.js?v={{.V}}"></script>
@@ -393,6 +477,7 @@
     <script src="/static/js/switcher.js?v={{.V}}"></script>
     <script src="/static/js/polls.js?v={{.V}}"></script>
     <script src="/static/js/sessions.js?v={{.V}}"></script>
+    <script src="/static/js/huddle.js?v={{.V}}"></script>
     <script src="/static/js/app.js?v={{.V}}"></script>
 </body>
 </html>

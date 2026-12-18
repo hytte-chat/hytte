@@ -113,6 +113,15 @@ func Print(w io.Writer, version string, cfg server.Config) {
 	if strings.TrimSpace(cfg.MetricsBind) != "" {
 		rows = append(rows, [2]string{"Metrics", fmt.Sprintf("http://%s/metrics", cfg.MetricsBind)})
 	}
+	if cfg.Huddle.TURNEnable {
+		port := cfg.Huddle.TURNPort
+		if port <= 0 {
+			port = 3478
+		}
+		rows = append(rows, [2]string{"Huddles", fmt.Sprintf("WebRTC + embedded TURN (port %d UDP/TCP)", port)})
+	} else if strings.TrimSpace(cfg.Huddle.TURNURL) != "" {
+		rows = append(rows, [2]string{"Huddles", "WebRTC + external TURN"})
+	}
 	if strings.TrimSpace(cfg.BackupDir) != "" && cfg.BackupInterval > 0 {
 		keep := "keep all"
 		if cfg.BackupKeep > 0 {

@@ -99,9 +99,10 @@ func (m *metricsCollector) serveMetrics(w http.ResponseWriter, r *http.Request) 
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 	defer cancel()
 
-	var wsConns, activeUsers int
+	var wsConns, activeUsers, huddleRooms, huddlePeers int
 	if m.hub != nil {
 		wsConns, activeUsers = m.hub.Stats()
+		huddleRooms, huddlePeers = m.hub.HuddleStats()
 	}
 
 	up := 0
@@ -136,6 +137,10 @@ func (m *metricsCollector) serveMetrics(w http.ResponseWriter, r *http.Request) 
 		fmt.Sprintf("hytte_ws_connections %d", wsConns))
 	writeMetric(&buf, "hytte_active_users", "gauge", "Current number of distinct connected users.",
 		fmt.Sprintf("hytte_active_users %d", activeUsers))
+	writeMetric(&buf, "hytte_huddles_active", "gauge", "Current number of active audio/video huddle rooms.",
+		fmt.Sprintf("hytte_huddles_active %d", huddleRooms))
+	writeMetric(&buf, "hytte_huddle_participants", "gauge", "Current total participants across active huddles.",
+		fmt.Sprintf("hytte_huddle_participants %d", huddlePeers))
 	writeMetric(&buf, "hytte_messages_total", "gauge", "Total encrypted messages currently stored in SQLite.",
 		fmt.Sprintf("hytte_messages_total %d", msgTotal))
 	writeMetric(&buf, "hytte_uploads_bytes", "gauge", "Total tracked encrypted upload bytes stored on disk.",

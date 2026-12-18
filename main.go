@@ -35,7 +35,7 @@ const (
 
 func main() {
 	var cfg server.Config
-	var leDomains, newUser, newBot, botChannels, resetMFA, makeAdmin, makeOwner, envFile string
+	var leDomains, stunURLs, newUser, newBot, botChannels, resetMFA, makeAdmin, makeOwner, envFile string
 	var backupOut, restoreArchive string
 	var showVersion, doUpdate, allowInsecureEnv, forceRestore bool
 
@@ -108,6 +108,17 @@ func main() {
 	flag.IntVar(&cfg.BackupKeep, "backup-keep", defaultBackupKeep, "")
 	flag.StringVar(&cfg.MetricsBind, "metrics-bind", "", "")
 
+	flag.StringVar(&stunURLs, "stun-urls", "", "")
+	flag.StringVar(&cfg.Huddle.TURNURL, "turn-url", "", "")
+	flag.StringVar(&cfg.Huddle.TURNSecret, "turn-secret", "", "")
+	flag.StringVar(&cfg.Huddle.TURNUser, "turn-user", "", "")
+	flag.BoolVar(&cfg.Huddle.TURNEnable, "turn-enable", false, "")
+	flag.IntVar(&cfg.Huddle.TURNPort, "turn-port", 0, "")
+	flag.StringVar(&cfg.Huddle.TURNPublicIP, "turn-public-ip", "", "")
+	flag.StringVar(&cfg.Huddle.TURNRealm, "turn-realm", "", "")
+	flag.IntVar(&cfg.Huddle.TURNMinPort, "turn-min-port", 0, "")
+	flag.IntVar(&cfg.Huddle.TURNMaxPort, "turn-max-port", 0, "")
+
 	flag.StringVar(&envFile, "env-file", "", "")
 	flag.BoolVar(&allowInsecureEnv, "allow-insecure-env", false, "")
 	flag.BoolVar(&showVersion, "v", false, "")
@@ -166,6 +177,12 @@ func main() {
 	}
 	if err := applyEnv(&cfg, &leDomains, setFlags, envSource{file: fileEnv}); err != nil {
 		log.Fatal(err)
+	}
+	if setFlags["stun-urls"] {
+		cfg.Huddle.STUNURLs = splitList(stunURLs)
+	}
+	if setFlags["turn-secret"] {
+		log.Printf("WARNING: --turn-secret exposes the secret in ps/cmdline; prefer HYTTE_TURN_SECRET or ~/.config/hytte/env instead.")
 	}
 
 	cfg.LEDomains = splitList(leDomains)
@@ -365,6 +382,19 @@ Operations, backups & observability:
       --backup-keep        Scheduled backup archives to retain       (default: 7)
       --metrics-bind ADDR  Internal Prometheus /metrics bind address (e.g. 127.0.0.1:9090;
                            env: HYTTE_METRICS_BIND; /healthz is always served)
+
+Audio & video huddle options (WebRTC STUN/TURN):
+      --stun-urls LIST     Comma-separated STUN URLs (default: stun:stun.cloudflare.com:3478;
+                           set to "none" to disable public STUN)
+      --turn-url URL(S)    External TURN URL(s), comma-separated (e.g. turn:turn.example.com:3478)
+      --turn-secret STR    Shared secret for time-limited TURN REST credentials (prefer HYTTE_TURN_SECRET)
+      --turn-user NAME     Static TURN username when not using --turn-secret (password: HYTTE_TURN_PASS)
+      --turn-enable        Run the embedded pure-Go STUN/TURN server inside hytte
+      --turn-port PORT     Embedded TURN UDP+TCP listen port         (default: 3478)
+      --turn-public-ip IP  Public IP advertised by embedded TURN     (or resolved from --domain)
+      --turn-realm NAME    Embedded TURN realm                       (default: --domain or hytte)
+      --turn-min-port N    Optional embedded TURN UDP relay min port
+      --turn-max-port N    Optional embedded TURN UDP relay max port
 
 Misc options:
       --env-file           Env file to load                          (default: ~/.config/hytte/env,

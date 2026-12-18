@@ -8,6 +8,19 @@ automatically.
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-18
+
+### Added
+- **Audio & Video Huddles (WebRTC):** Peer-to-peer DTLS-SRTP encrypted voice, camera video, and screen sharing (with optional audio) inside any public channel, private channel, DM, or group DM (up to 12 participants). Includes an audio-first pre-join device picker with live mic meter and speaker test chime (`setSinkId`), Push-to-Talk (`Space`), mute (`M`), spotlight/theater/fullscreen (`F`) views, collapsible sidebar mini-bar, active-speaker rings, live connection quality indicators, and `hytte_huddles_active` / `hytte_huddle_participants` Prometheus metrics.
+- **Built-in single-binary STUN/TURN relay:** Optional embedded pure-Go `pion/turn` (UDP + TCP) relay via `--turn-enable` / `HYTTE_TURN_ENABLE=true` (plus external Coturn support via `--turn-url` / `HYTTE_TURN_SECRET` with time-limited RFC HMAC-SHA1 credentials) for clients behind strict NATs, firewalls, or Qubes OS AppVMs.
+- **Disposable Rooms (`/room`, zero-storage blind relay):** Ephemeral password-based Web UI rooms identified by a randomly generated secret in the URL `#fragment` (or a shared passphrase) that never reaches the server. Messages, display names, typing indicators, and in-memory images (up to 5 MiB, with bounded per-client send queues and browser blob eviction to prevent OOM) are encrypted client-side with Argon2id + HKDF + AES-256-GCM, blindly relayed in memory with zero database or disk persistence, **automatically burned as soon as the last participant leaves**, and immediately wipeable via a **Burn room** button. Access is controlled in **Admin → Settings → Disposable rooms** (`Members only` by default, `Anyone with link`, or `Disabled`).
+- **Admin UI Backup & Restore (`Admin → Backups`):** Owner-only live hot backup downloads (`.tar.gz` via SQLite `VACUUM INTO` + `uploads/`, `avatars/`, `emoji/`, `brand/`, and SHA-256 `manifest.json`), scheduled `--backup-dir` snapshot management, and live restore from uploaded or saved archives with pre-flight manifest, SHA-256, and SQLite `PRAGMA integrity_check` verification followed by a clean in-process server reload (keeping any active `--tunnel` alive).
+- **Multi-device huddle handoff & single-session policy:** Per-user huddle cap (max 2 devices per room) with automatic detection when already in a huddle on another device — defaulting to **Move huddle to this device** (disconnecting the previous tab cleanly) with a muted/deafened **Companion / presenter** option. Added an optional **Concurrent sessions** setting in **Admin → Settings** (`Multi-device allowed` by default, or `Single session only` to revoke and disconnect prior sessions on every new password, OIDC, or passkey login).
+- **Shared signed self-updater SDK (`pkg/update`):** Exported `hyttechat.com/hytte/pkg/update` with Ed25519 `checksums.txt.sig` + SHA-256 verification so `hytte`, `hytte-tui`, and `hytte-bot` all share the same `--update` implementation.
+
+### Security & Upgrading
+- **Unified organization release signing key:** `hytte`, `hytte-tui`, and `hytte-bot` now share a single Ed25519 release signing key (`790aeec464373a158ce257bb90adc5b84c3a2e8c7b56fbdd9f71078ac79a0825`). Because `hytte <= v1.0.7` binaries embed the previous public key, **upgrade once from `v1.0.x` to `v1.1.0`** using `curl -fsSL https://hyttechat.com/install.sh | sh`, the `.deb`/`.rpm` package, Docker, or `go install hyttechat.com/hytte@latest`. From `v1.1.0` onward, `hytte --update` verifies against the unified signing key automatically.
+
 ## [1.0.7] - 2026-12-17
 
 ### Added

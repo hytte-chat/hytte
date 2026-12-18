@@ -319,48 +319,73 @@ func writeOptionalFileToTar(tw *tar.Writer, srcPath, archName string) (FileEntry
 	}, true, nil
 }
 
-// Restore verifies a backup archive's manifest, SHA-256 checksums, and SQLite
-// integrity before atomically restoring it into opts.DataDir with 0700/0600
-// permissions. Refuses to overwrite a non-empty DataDir unless opts.Force is true.
-func Restore(ctx context.Context, opts RestoreOptions) (*Manifest, error) {
-	if strings.TrimSpace(opts.ArchivePath) == "" {
+// BackupInfo describes one archive stored in the configured backup directory.
+type BackupInfo struct {
+	Name      string `json:"name"`
+	Size      int64  `json:"size"`
+	CreatedAt int64  `json:"createdAt"` // unix milliseconds
+}
+
+// SafeBackupName reports whether name is a safe automatic backup filename
+// (no path separators, hidden prefixes, or unexpected characters).
+func SafeBackupName(name string) bool {
+	if !strings.HasPrefix(name, backupPrefix) || !strings.HasSuffix(name, backupSuffix) {
+		return false
+	}
+	if strings.ContainsAny(name, `/\`) || strings.Contains(name, "..") {
+		return false
+	}
+	for _, r := range name {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.') {
+			return false
+		}
+	}
+	return true
+}
+
+// List returns automatic backup archives in backupDir sorted newest-first.
+func List(backupDir string) ([]BackupInfo, error) {
+	if strings.TrimSpace(backupDir) == "" {
+		return []BackupInfo{}, nil
+	}
+	names, err := listScheduledBackups(backupDir)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]BackupInfo, 0, len(names))
+	for i := len(names) - 1; i >= 0; i-- {
+		name := names[i]
+		info, err := os.Stat(filepath.Join(backupDir, name))
+		if err != nil || info.IsDir() {
+			continue
+		}
+		out = append(out, BackupInfo{
+			Name:      name,
+			Size:      info.Size(),
+			CreatedAt: info.ModTime().UTC().UnixMilli(),
+		})
+	}
+	return out, nil
+}
+
+// Verify extracts archivePath into a temporary directory and checks its tar
+// entries, manifest, schema version compatibility, SHA-256 digests, and SQLite
+// integrity without touching any live data directory.
+func Verify(ctx context.Context, archivePath string) (*Manifest, error) {
+	if strings.TrimSpace(archivePath) == "" {
 		return nil, errors.New("backup archive path is required")
 	}
-	if strings.TrimSpace(opts.DataDir) == "" {
-		return nil, errors.New("data directory is required")
-	}
-
-	absDataDir, err := filepath.Abs(opts.DataDir)
+	stageDir, err := os.MkdirTemp("", ".hytte-verify-*")
 	if err != nil {
-		return nil, fmt.Errorf("resolving data directory: %w", err)
+		return nil, fmt.Errorf("creating verification staging directory: %w", err)
 	}
-	absDBPath := filepath.Join(absDataDir, "hytte.db")
-	if opts.DBPath != "" {
-		absDBPath, err = filepath.Abs(opts.DBPath)
-		if err != nil {
-			return nil, fmt.Errorf("resolving database path: %w", err)
-		}
-	}
+	defer os.RemoveAll(stageDir)
+	_ = os.Chmod(stageDir, 0o700)
+	return extractAndVerify(ctx, archivePath, stageDir)
+}
 
-	// Refuse overwriting non-empty targets before creating any directories.
-	dataDirExisted := true
-	if entries, err := os.ReadDir(absDataDir); err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("checking data directory %s: %w", absDataDir, err)
-		}
-		dataDirExisted = false
-	} else if len(entries) > 0 && !opts.Force {
-		return nil, fmt.Errorf("data directory %s is not empty (pass --force to overwrite)", opts.DataDir)
-	}
-	if !opts.Force {
-		for _, p := range []string{absDBPath, absDBPath + "-wal", absDBPath + "-shm"} {
-			if _, err := os.Stat(p); err == nil {
-				return nil, fmt.Errorf("database %s already exists (pass --force to overwrite)", p)
-			}
-		}
-	}
-
-	archFile, err := os.Open(opts.ArchivePath)
+func extractAndVerify(ctx context.Context, archivePath, stageDir string) (*Manifest, error) {
+	archFile, err := os.Open(archivePath)
 	if err != nil {
 		return nil, fmt.Errorf("opening backup archive: %w", err)
 	}
@@ -371,26 +396,6 @@ func Restore(ctx context.Context, opts RestoreOptions) (*Manifest, error) {
 		return nil, fmt.Errorf("reading gzip stream: %w", err)
 	}
 	defer gzr.Close()
-
-	if err := os.MkdirAll(absDataDir, 0o700); err != nil {
-		return nil, fmt.Errorf("creating data directory: %w", err)
-	}
-	_ = os.Chmod(absDataDir, 0o700)
-	restoreSucceeded := false
-	defer func() {
-		if !restoreSucceeded && !dataDirExisted {
-			_ = os.Remove(absDataDir)
-		}
-	}()
-
-	// Stage inside absDataDir so final swaps are guaranteed same-filesystem
-	// renames (including when absDataDir is a Docker /data mount point).
-	stageDir, err := os.MkdirTemp(absDataDir, ".hytte-restore-*")
-	if err != nil {
-		return nil, fmt.Errorf("creating staging directory: %w", err)
-	}
-	defer os.RemoveAll(stageDir)
-	_ = os.Chmod(stageDir, 0o700)
 
 	for _, sub := range assetDirs {
 		p := filepath.Join(stageDir, sub)
@@ -514,6 +519,75 @@ func Restore(ctx context.Context, opts RestoreOptions) (*Manifest, error) {
 	if actualSchema != manifest.SchemaVersion {
 		return nil, fmt.Errorf("database schema version (%d) does not match manifest (%d)", actualSchema, manifest.SchemaVersion)
 	}
+	return &manifest, nil
+}
+
+// Restore verifies a backup archive's manifest, SHA-256 checksums, and SQLite
+// integrity before atomically restoring it into opts.DataDir with 0700/0600
+// permissions. Refuses to overwrite a non-empty DataDir unless opts.Force is true.
+func Restore(ctx context.Context, opts RestoreOptions) (*Manifest, error) {
+	if strings.TrimSpace(opts.ArchivePath) == "" {
+		return nil, errors.New("backup archive path is required")
+	}
+	if strings.TrimSpace(opts.DataDir) == "" {
+		return nil, errors.New("data directory is required")
+	}
+
+	absDataDir, err := filepath.Abs(opts.DataDir)
+	if err != nil {
+		return nil, fmt.Errorf("resolving data directory: %w", err)
+	}
+	absDBPath := filepath.Join(absDataDir, "hytte.db")
+	if opts.DBPath != "" {
+		absDBPath, err = filepath.Abs(opts.DBPath)
+		if err != nil {
+			return nil, fmt.Errorf("resolving database path: %w", err)
+		}
+	}
+
+	// Refuse overwriting non-empty targets before creating any directories.
+	dataDirExisted := true
+	if entries, err := os.ReadDir(absDataDir); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("checking data directory %s: %w", absDataDir, err)
+		}
+		dataDirExisted = false
+	} else if len(entries) > 0 && !opts.Force {
+		return nil, fmt.Errorf("data directory %s is not empty (pass --force to overwrite)", opts.DataDir)
+	}
+	if !opts.Force {
+		for _, p := range []string{absDBPath, absDBPath + "-wal", absDBPath + "-shm"} {
+			if _, err := os.Stat(p); err == nil {
+				return nil, fmt.Errorf("database %s already exists (pass --force to overwrite)", p)
+			}
+		}
+	}
+
+	if err := os.MkdirAll(absDataDir, 0o700); err != nil {
+		return nil, fmt.Errorf("creating data directory: %w", err)
+	}
+	_ = os.Chmod(absDataDir, 0o700)
+	restoreSucceeded := false
+	defer func() {
+		if !restoreSucceeded && !dataDirExisted {
+			_ = os.Remove(absDataDir)
+		}
+	}()
+
+	// Stage inside absDataDir so final swaps are guaranteed same-filesystem
+	// renames (including when absDataDir is a Docker /data mount point).
+	stageDir, err := os.MkdirTemp(absDataDir, ".hytte-restore-*")
+	if err != nil {
+		return nil, fmt.Errorf("creating staging directory: %w", err)
+	}
+	defer os.RemoveAll(stageDir)
+	_ = os.Chmod(stageDir, 0o700)
+
+	manifest, err := extractAndVerify(ctx, opts.ArchivePath, stageDir)
+	if err != nil {
+		return nil, err
+	}
+	stagedDB := filepath.Join(stageDir, "hytte.db")
 
 	// Atomically swap staged directories and database into place with rollback on failure.
 	oldDir, err := os.MkdirTemp(absDataDir, ".hytte-old-*")
@@ -573,7 +647,7 @@ func Restore(ctx context.Context, opts RestoreOptions) (*Manifest, error) {
 	_ = os.Chmod(absDBPath, 0o600)
 
 	restoreSucceeded = true
-	return &manifest, nil
+	return manifest, nil
 }
 
 func validateArchiveEntry(hdr *tar.Header) (clean string, isDir bool, err error) {

@@ -31,6 +31,7 @@ func (h *Hub) ChannelUpdated(ch chat.Channel) {
 
 // ChannelRemoved tells a channel's members it's gone (archived, deleted).
 func (h *Hub) ChannelRemoved(ch chat.Channel) {
+	h.CloseHuddle(ch, "This channel was archived or deleted")
 	h.send(removedEvent(ch.ID), audience(ch))
 }
 

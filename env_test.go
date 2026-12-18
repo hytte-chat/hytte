@@ -188,6 +188,17 @@ func TestApplyEnvPrecedenceAndFields(t *testing.T) {
 		"HYTTE_BACKUP_INTERVAL":   "6h",
 		"HYTTE_BACKUP_KEEP":       "14",
 		"HYTTE_METRICS_BIND":      "127.0.0.1:9090",
+		"HYTTE_STUN_URLS":         "stun:stun.example.com:3478,stun:stun2.example.com:3478",
+		"HYTTE_TURN_URL":          "turn:turn.example.com:3478",
+		"HYTTE_TURN_SECRET":       "turn-hmac-secret",
+		"HYTTE_TURN_USER":         "turnuser",
+		"HYTTE_TURN_PASS":         "turnpass",
+		"HYTTE_TURN_ENABLE":       "true",
+		"HYTTE_TURN_PORT":         "3479",
+		"HYTTE_TURN_PUBLIC_IP":    "203.0.113.42",
+		"HYTTE_TURN_REALM":        "hytte.example.com",
+		"HYTTE_TURN_MIN_PORT":     "49152",
+		"HYTTE_TURN_MAX_PORT":     "49200",
 	}
 
 	procEnv := map[string]string{
@@ -268,6 +279,13 @@ func TestApplyEnvPrecedenceAndFields(t *testing.T) {
 		t.Errorf("Phase 4 ops config mismatch: dir=%q interval=%s keep=%d metrics=%q",
 			cfg.BackupDir, cfg.BackupInterval, cfg.BackupKeep, cfg.MetricsBind)
 	}
+	if len(cfg.Huddle.STUNURLs) != 2 || cfg.Huddle.STUNURLs[0] != "stun:stun.example.com:3478" ||
+		cfg.Huddle.TURNURL != "turn:turn.example.com:3478" || cfg.Huddle.TURNSecret != "turn-hmac-secret" ||
+		cfg.Huddle.TURNUser != "turnuser" || cfg.Huddle.TURNPass != "turnpass" ||
+		!cfg.Huddle.TURNEnable || cfg.Huddle.TURNPort != 3479 || cfg.Huddle.TURNPublicIP != "203.0.113.42" ||
+		cfg.Huddle.TURNRealm != "hytte.example.com" || cfg.Huddle.TURNMinPort != 49152 || cfg.Huddle.TURNMaxPort != 49200 {
+		t.Errorf("Phase 6 huddle config mismatch: %+v", cfg.Huddle)
+	}
 }
 
 func TestApplyEnvInvalidValues(t *testing.T) {
@@ -285,6 +303,8 @@ func TestApplyEnvInvalidValues(t *testing.T) {
 		{"bad backup interval", map[string]string{"HYTTE_BACKUP_INTERVAL": "not-a-duration"}},
 		{"negative backup interval", map[string]string{"HYTTE_BACKUP_INTERVAL": "-1h"}},
 		{"negative backup keep", map[string]string{"HYTTE_BACKUP_KEEP": "-2"}},
+		{"bad turn port", map[string]string{"HYTTE_TURN_PORT": "70000"}},
+		{"inverted turn port range", map[string]string{"HYTTE_TURN_MIN_PORT": "50000", "HYTTE_TURN_MAX_PORT": "49000"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

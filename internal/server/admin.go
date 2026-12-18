@@ -152,20 +152,26 @@ func MakeOwner(cfg Config, username string) error {
 // ── HTTP ────────────────────────────────────────────────────────────────────
 
 type adminHandlers struct {
-	auth      *authHandlers
-	db        *db.DB
-	chat      *chat.Chat
-	hub       *ws.Hub
-	notify    *notifier
-	settings  *settingsStore
-	mail      *mailStore
-	oidc      *oidcStore
-	brand     *brandStore
-	avatarDir string
-	uploadDir string
-	dbPath    string
-	setupURL  func(r *http.Request, token string) string
-	inviteURL func(r *http.Request, token string) string
+	auth           *authHandlers
+	db             *db.DB
+	chat           *chat.Chat
+	hub            *ws.Hub
+	notify         *notifier
+	settings       *settingsStore
+	mail           *mailStore
+	oidc           *oidcStore
+	brand          *brandStore
+	dataDir        string
+	avatarDir      string
+	uploadDir      string
+	dbPath         string
+	version        string
+	backupDir      string
+	backupInterval time.Duration
+	backupKeep     int
+	triggerRestore func(archivePath string, removeAfter bool) error
+	setupURL       func(r *http.Request, token string) string
+	inviteURL      func(r *http.Request, token string) string
 }
 
 func adminRoutes(mux *http.ServeMux, h *adminHandlers) {
@@ -185,6 +191,12 @@ func adminRoutes(mux *http.ServeMux, h *adminHandlers) {
 	mux.HandleFunc("POST /admin/invites/revoke", h.auth.requireAuth(h.admin(h.inviteRevoke), false))
 	mux.HandleFunc("GET /admin/storage", h.auth.requireAuth(h.admin(h.storageStats), false))
 	mux.HandleFunc("POST /admin/storage/cleanup", h.auth.requireAuth(h.admin(h.storageCleanup), false))
+	mux.HandleFunc("GET /admin/backups", h.auth.requireAuth(h.admin(h.backupList), false))
+	mux.HandleFunc("POST /admin/backup/download", h.auth.requireAuth(h.admin(h.backupDownloadLive), false))
+	mux.HandleFunc("POST /admin/backups/create", h.auth.requireAuth(h.admin(h.backupCreateSaved), false))
+	mux.HandleFunc("POST /admin/backups/download", h.auth.requireAuth(h.admin(h.backupDownloadSaved), false))
+	mux.HandleFunc("POST /admin/backups/delete", h.auth.requireAuth(h.admin(h.backupDeleteSaved), false))
+	mux.HandleFunc("POST /admin/backup/restore", h.auth.requireAuth(h.admin(h.backupRestore), false))
 	mux.HandleFunc("POST /admin/bots", h.auth.requireAuth(h.admin(h.botCreate), false))
 	mux.HandleFunc("POST /admin/bots/channels", h.auth.requireAuth(h.admin(h.botChannels), false))
 	mux.HandleFunc("POST /admin/bots/tokens", h.auth.requireAuth(h.admin(h.botTokenCreate), false))

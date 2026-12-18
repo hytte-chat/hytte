@@ -28,6 +28,9 @@ type Hub struct {
 	disconnectUser    chan int64
 	disconnectSession chan string
 	setActive         chan activeChange
+	stop              chan struct{}
+	done              chan struct{}
+	closeOnce         sync.Once
 	mu                sync.RWMutex
 	// presence is each connected user's last announced status.
 	presence map[int64]userPresence
@@ -35,6 +38,7 @@ type Hub struct {
 	// giphyKey enables /giphy when non-empty.
 	giphyKey string
 	limiter  *wsLimiter
+	huddles  *huddleRegistry
 	// OnPost, when set before Run, learns about every new message (push
 	// notifications). It must not block.
 	OnPost func(authorID int64, m chat.Message, ch chat.Channel)
@@ -78,10 +82,13 @@ func NewHub(ch *chat.Chat, giphyKey string) *Hub {
 		disconnectUser:    make(chan int64),
 		disconnectSession: make(chan string),
 		setActive:         make(chan activeChange),
+		stop:              make(chan struct{}),
+		done:              make(chan struct{}),
 		clients:           make(map[*Client]bool),
 		presence:          make(map[int64]userPresence),
 		chat:              ch,
 		limiter:           newWSLimiter(),
+		huddles:           newHuddleRegistry(),
 	}
 }
 
@@ -91,7 +98,10 @@ func NewHub(ch *chat.Chat, giphyKey string) *Hub {
 // stays closed, while a still-valid session simply reconnects. Safe to call
 // from any goroutine; it blocks only until the hub loop picks it up.
 func (h *Hub) DisconnectUser(userID int64) {
-	h.disconnectUser <- userID
+	select {
+	case h.disconnectUser <- userID:
+	case <-h.stop:
+	}
 }
 
 // DisconnectSession closes only open sockets belonging to a single revoked
@@ -100,7 +110,19 @@ func (h *Hub) DisconnectSession(sessionHash string) {
 	if sessionHash == "" {
 		return
 	}
-	h.disconnectSession <- sessionHash
+	select {
+	case h.disconnectSession <- sessionHash:
+	case <-h.stop:
+	}
+}
+
+// Close shuts down the hub loop and closes every connected WebSocket client.
+// Used during graceful in-process server reloads (e.g. Admin UI restore).
+func (h *Hub) Close() {
+	h.closeOnce.Do(func() {
+		close(h.stop)
+	})
+	<-h.done
 }
 
 // Presence returns every connected user's status by username.
@@ -169,13 +191,32 @@ func (h *Hub) send(v any, to map[int64]bool) {
 		log.Printf("Unable to marshal event: %v", err)
 		return
 	}
-	h.broadcast <- outbound{data: data, to: to}
+	select {
+	case h.broadcast <- outbound{data: data, to: to}:
+	case <-h.stop:
+	}
 }
 
 // Run runs the hub
 func (h *Hub) Run() {
+	defer close(h.done)
 	for {
 		select {
+		case <-h.stop:
+			h.mu.Lock()
+			var targets []*Client
+			for client := range h.clients {
+				targets = append(targets, client)
+				delete(h.clients, client)
+				close(client.send)
+			}
+			h.presence = make(map[int64]userPresence)
+			h.mu.Unlock()
+			for _, client := range targets {
+				client.close()
+			}
+			return
+
 		case client := <-h.register:
 			h.mu.Lock()
 			conns := 0
@@ -285,6 +326,9 @@ func (h *Hub) drop(client *Client) {
 	}
 	h.mu.Unlock()
 	if ok {
+		if chID, remaining, left := h.huddles.leave(client); left {
+			h.announceHuddleFromLoop(chID, remaining)
+		}
 		h.updatePresence(client.UserID, client.Username)
 	}
 }

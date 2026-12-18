@@ -398,8 +398,27 @@ func (a *authHandlers) startSession(w http.ResponseWriter, r *http.Request, u db
 		jsonError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
+	a.enforceSingleSession(u.ID, token)
 	a.setSessionCookie(w, r, token)
 	a.keysResponse(w, u.ID, s.CSRFToken)
+}
+
+// enforceSingleSession revokes and disconnects any earlier sessions of userID
+// when the admin has enabled single-session mode (Phase 7.3).
+func (a *authHandlers) enforceSingleSession(userID int64, keepSessionToken string) {
+	if a.settings == nil || !a.settings.get().SingleSession {
+		return
+	}
+	hashes, err := a.db.DeleteOtherSessionsReturningHashes(userID, keepSessionToken)
+	if err != nil {
+		log.Printf("Enforcing single session for user %d failed: %v", userID, err)
+		return
+	}
+	if a.disconnectSession != nil {
+		for _, h := range hashes {
+			a.disconnectSession(h)
+		}
+	}
 }
 
 // revokeOtherAccess revokes other sessions, pending setup tokens, and in-memory

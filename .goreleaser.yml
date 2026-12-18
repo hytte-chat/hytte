@@ -12,7 +12,7 @@ builds:
     flags:
       - -trimpath
     ldflags:
-      - -s -w -X main.version={{ .Tag }} -X hyttechat.com/hytte/internal/update.ReleasePubKeyHex={{ .Env.HYTTE_RELEASE_PUBKEY }}
+      - -s -w -X main.version={{ .Tag }}{{ if .Env.HYTTE_RELEASE_PUBKEY }} -X hyttechat.com/hytte/internal/update.ReleasePubKeyHex={{ .Env.HYTTE_RELEASE_PUBKEY }} -X hyttechat.com/hytte/pkg/update.ReleasePubKeyHex={{ .Env.HYTTE_RELEASE_PUBKEY }}{{ end }}
     mod_timestamp: "{{ .CommitTimestamp }}"
     goos:
       - linux

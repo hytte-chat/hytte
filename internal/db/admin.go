@@ -349,6 +349,8 @@ const (
 	SettingBroadcast       = "broadcast"        // @channel/@all/@here: "everyone" | "admins"
 	SettingPinning         = "pinning"          // public channel pins: "everyone" | "admins"
 	SettingCustomEmoji     = "custom_emoji"     // custom server emoji uploads: "admins" | "everyone"
+	SettingSingleSession   = "single_session"   // "off" (multi-device) | "on" (new login signs out prior devices)
+	SettingDisposableRooms = "disposable_rooms" // "members" | "anyone" | "off"
 )
 
 var settingValues = map[string][]string{
@@ -358,6 +360,8 @@ var settingValues = map[string][]string{
 	SettingBroadcast:       {"everyone", "admins"},
 	SettingPinning:         {"everyone", "admins"},
 	SettingCustomEmoji:     {"admins", "everyone"},
+	SettingSingleSession:   {"off", "on"},
+	SettingDisposableRooms: {"members", "anyone", "off"},
 }
 
 // ServerSettings are the admin-controlled settings.
@@ -368,6 +372,8 @@ type ServerSettings struct {
 	Broadcast       string `json:"broadcast"`
 	Pinning         string `json:"pinning"`
 	CustomEmoji     string `json:"customEmoji"`
+	SingleSession   bool   `json:"singleSession"`
+	DisposableRooms string `json:"disposableRooms"`
 }
 
 // ValidSetting reports whether value is allowed for setting name.
@@ -407,6 +413,8 @@ func (d *DB) Settings() (ServerSettings, error) {
 		Broadcast:       vals[SettingBroadcast],
 		Pinning:         vals[SettingPinning],
 		CustomEmoji:     vals[SettingCustomEmoji],
+		SingleSession:   vals[SettingSingleSession] == "on",
+		DisposableRooms: vals[SettingDisposableRooms],
 	}, rows.Err()
 }
 

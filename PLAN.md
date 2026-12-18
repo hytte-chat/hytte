@@ -16,7 +16,8 @@ This document outlines the next major evolution of **hytte** beyond v1.0.6. Ever
 | **Phase 3** | `v1.3` | Active sessions & revocation, OIDC/SSO (verified live with Keycloak), per-channel retention, branding, reusable invite links, admin storage dashboard | ✅ Completed |
 | **Phase 4** | `v1.4` | Hot SQLite backups & restore, `/healthz` & optional `/metrics`, offline PWA cache & send queue | ✅ Completed |
 | **Phase 5** | `v1.5` | Shared Go E2E SDK (`pkg/e2e`, `pkg/client`), bot accounts, `hytte-bot` & `hytte-tui` (separate repos) | ✅ Completed |
-| **Phase 6** | `v2.0` | Audio & Video Huddles (WebRTC P2P + optional single-binary TURN / SFU) | ▶ **Next up** |
+| **Phase 6** | `v1.1` | Audio & Video Huddles (WebRTC P2P + optional single-binary TURN) | ✅ Completed |
+| **Phase 7** | `v1.1` | Admin UI Backup & Restore, shared `pkg/update` (`--update` for `hytte-tui` & `hytte-bot`), multi-device & huddle session hardening, Disposable Rooms | ✅ Completed |
 
 ---
 
@@ -30,7 +31,8 @@ New features live in focused, self-contained vanilla JS modules loaded via `<scr
 - `polls.js` ✅ — encrypted poll composer, renderer & live tallies
 - `sessions.js` ✅ — User-Agent parser & retention formatting helpers
 - `outbox.js` ✅ — offline IndexedDB cache & send queue (Phase 4)
-- `huddle.js` ⏳ — WebRTC audio/video/screen-share manager & UI (Phase 6)
+- `huddle.js` ✅ — WebRTC audio/video/screen-share manager & UI (Phase 6)
+- `room.js` ✅ — Disposable zero-storage blind-relay E2E rooms (`/room`, Phase 7)
 
 ### 2. Separate Client Repositories with Shared `pkg/e2e` & `pkg/client`
 **Finalized structure:**
@@ -306,7 +308,12 @@ A fast, keyboard-driven terminal chat client built with Bubble Tea + Lip Gloss +
 
 ---
 
-## Phase 6 — Audio & Video Huddles (WebRTC) (`v2.0`) ▶ Next Up
+## Phase 6 — Audio & Video Huddles (WebRTC) (`v2.0`) ✅ Completed
+
+- ✅ Implemented: Ephemeral in-memory huddle registry (`internal/ws/huddle.go`) with member-authorized signaling (`huddleJoin`, `huddleLeave`, `huddleOffer`, `huddleAnswer`, `huddleICE`, `huddleMediaState`), rate limits, bot exclusion, disconnect/channel-leave/channel-removal auto-cleanup, `huddles` snapshot in `hello`, and `hytte_huddles_active`/`hytte_huddle_participants` Prometheus metrics.
+- ✅ Implemented: Authenticated `GET /chat/huddle/ice` (`internal/server/huddle.go`), configurable STUN/TURN flags & `HYTTE_*` env vars (including RFC time-limited HMAC-SHA1 TURN REST credentials and static fallback), optional embedded pure-Go `pion/turn/v4` UDP+TCP relay (`internal/turn/turn.go`) with SSRF-safe permission filtering, and `Permissions-Policy` (`camera=(self), microphone=(self), display-capture=(self)`).
+- ✅ Implemented: Strict-CSP zero-build WebRTC full-mesh engine (`internal/server/static/js/huddle.js` + `internal/server/jstest/huddle.test.mjs`) with Perfect Negotiation, ICE queuing & restart, audio-first join, pre-join/mid-call device picker & live mic meter, speaker `setSinkId`, mute (`M`), Push-to-Talk (`Space`), camera toggle (stops hardware track), screen share (`getDisplayMedia` + audio), grid + spotlight/filmstrip layout, `AnalyserNode` active-speaker ring, `getStats()` connection quality indicators, live sidebar `🔊 N` badges, and collapsible `#huddle-bar` mini-bar.
+- ℹ️ Optional future follow-up: Embedded `pion/webrtc` SFU + SFrame for rooms beyond 12 participants if ever needed.
 
 "Pull up a chair by the fire" — real-time voice, camera video, and screen sharing inside any channel, private channel, DM, or group DM.
 
@@ -334,6 +341,31 @@ A fast, keyboard-driven terminal chat client built with Bubble Tea + Lip Gloss +
 - **Controls:** Mute/unmute (with Push-to-Talk shortcut option), camera toggle, screen share (`getDisplayMedia` with system audio option), participant grid/spotlight layout, active-speaker ring, connection quality indicator, and leave button.
 - **Multitasking:** Collapsible mini-bar at the bottom of the sidebar so you can keep talking/watching while reading other channels or threads.
 - **CSP & Permissions:** Update `Permissions-Policy` header to allow `microphone=(self)`, `camera=(self)`, `display-capture=(self)` without weakening script/connect CSP rules.
+
+---
+
+## Phase 7 — Admin Operations, Client Self-Updates & Multi-Device Hardening (`v2.1`) ✅ Completed
+
+### 7.1 Backup & Restore from the Admin UI ✅ Completed
+Expose Phase 4's `internal/backup` engine safely inside the Admin panel (**Owner-only**, CSRF + password step-up + audit logging):
+- ✅ Implemented: `backup.Verify`, `backup.List`, `backup.SafeBackupName` (`internal/backup/backup.go`), owner-only Admin endpoints (`internal/server/admin_backup.go`: `GET /admin/backups`, `POST /admin/backup/download`, `POST /admin/backups/create`, `POST /admin/backups/download`, `POST /admin/backups/delete`, `POST /admin/backup/restore`), and race-tested in `internal/server/admin_backup_test.go`.
+- ✅ Implemented: Clean in-process server reload loop in `internal/server/server.go` (`runServerOnce`) + `ws.Hub.Close()` that validates archives before touching live state, gracefully stops HTTP/WS/TURN/metrics/background workers, closes SQLite cleanly, runs `backup.Restore(..., Force: true)`, and re-initializes in-process while keeping `--tunnel` alive.
+- ✅ Implemented: Admin → **Backups** tab (`app.js`, `style.css`) with live hot-backup download, scheduled backup management, `.tar.gz` upload/saved restore with `RESTORE` + password confirmation, and automatic `/healthz` reload redirect.
+
+### 7.2 `--update` for `hytte-tui` and `hytte-bot` (Shared `pkg/update`) ✅ Completed
+- ✅ Implemented: Reusable `hyttechat.com/hytte/pkg/update` (`pkg/update/update.go`, `pkg/update/update_test.go`) configurable per binary (`Repo`, `BinaryName`, `AssetPrefix`, `PubKeyHex`), preserving Ed25519 `checksums.txt.sig` verification, SHA-256 verification, GitHub host allowlist, fail-closed semver, atomic replacement, and sanitized multi-release changelogs. `internal/update` wraps `pkg/update` cleanly and `.goreleaser.yml` injects both pubkey symbols.
+- ✅ Implemented: Wired `--update` (plus non-blocking background update notice on exit in `hytte-tui`, and `update` / `--update` in `hytte-bot`), Ed25519 `checksums.txt.sig` signing via `go run hyttechat.com/hytte/cmd/signrelease` in both `.goreleaser.yml` files, and `HYTTE_RELEASE_SIGNING_KEY`/`HYTTE_RELEASE_PUBKEY` env forwarding in both release workflows.
+- ✅ Updated `hytte-landing` (including Go vanity import redirects for `hyttechat.com/hytte/pkg/update` and `hyttechat.com/hytte/cmd/signrelease`) and `hytte-docs` (new `/use/huddles/` page + updated backups, updates, options, admin panel, TUI, and bots docs).
+
+### 7.3 Multi-Device & Huddle Session Hardening ✅ Completed
+- ✅ Verified & regression-tested (`internal/ws/multidevice_test.go`): single-choice polls, multi-choice polls, and reactions are strictly deduplicated per `user_id` across simultaneous connections and stay synced across tabs.
+- ✅ Implemented: Per-user huddle cap (`MaxHuddleConnsPerUser = 2`), `replaceOther` device handoff (`"Huddle moved to another device"`), and muted/deafened companion/presenter mode (`Companion` badge, zero audio echo) in `internal/ws/huddle.go`, `huddle.js`, `app.js`, `index.html`, and `huddle_test.go` / `huddle.test.mjs`.
+- ✅ Implemented: Optional Admin → Settings **Concurrent sessions** (`single_session`, default `off` = multi-device allowed; `on` = new login/OIDC/passkey revokes & disconnects prior sessions) in `internal/db/admin.go`, `internal/db/sessions.go`, `internal/server/auth.go`, `oidc.go`, `mfa.go`, and `admin_backup_test.go`.
+
+### 7.4 Ephemeral Disposable Rooms (`/room`, blind relay) ✅ Completed
+- ✅ Implemented: Purely in-memory blind-relay WebSocket hub (`internal/server/room.go`, `room_test.go`) storing zero messages in RAM or SQLite, auto-burning the room the instant the last participant leaves, plus a manual **Burn room** action that immediately wipes all connected clients and destroys the room.
+- ✅ Implemented: Standalone Web-UI-only `/room` page (`room.html`, `room.js`, `room.test.mjs`) deriving domain-separated `roomId` (32-hex), `AES-256-GCM` encryption key, and `XXXX-XXXX` key fingerprint client-side via Argon2id + HKDF-SHA256 from a URL `#fragment` secret or custom password (never sent to the server), supporting Markdown, typing indicators, and in-memory encrypted images (≤5 MiB with OOM-safe bounded send queues & browser blob eviction).
+- ✅ Implemented: Admin → Settings **Disposable rooms** policy (`members` default / `anyone` with link / `off`) + live sidebar quick-launch shortcut (`#side-room-btn`).
 
 ---
 

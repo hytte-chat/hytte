@@ -360,6 +360,8 @@ var S = {
   outboxInFlight: null,
   outboxTimer: null,
   hydratedCache: false,
+  // Phase 6: WebRTC audio/video huddles (channelId -> HuddlePeer[])
+  huddles: new Map(),
 };
 
 var BROADCAST = ["channel", "all", "here"];
@@ -480,6 +482,7 @@ function connectWS() {
   ws.onopen = function () { setStatus(true, "Connected"); setOffline(false); };
   ws.onclose = function () {
     if (sock !== ws) return; // an old socket
+    onHuddleSocketClosed();
     resetInFlightOutbox();
     setStatus(false, "Disconnected — reconnecting…");
     setOffline(true);
@@ -546,6 +549,12 @@ var HANDLERS = {
   reports: onReports,
   reported: function () { toast("Reported. Thank you: the admins will take a look.", "success"); },
   userDeleted: function () { if (ws) ws.close(); }, // reconnect: a fresh hello without them
+  huddleJoined: onHuddleEvent,
+  huddleParticipants: onHuddleParticipants,
+  huddleOffer: onHuddleEvent,
+  huddleAnswer: onHuddleEvent,
+  huddleICE: onHuddleEvent,
+  huddleKicked: onHuddleEvent,
 };
 
 function storeProfile(u) {
@@ -623,6 +632,14 @@ function onHello(h) {
   S.pollMyTags = new Map();
   S.refCache = new Map();
   S.refPending = new Map();
+  S.huddles = new Map();
+  if (h.huddles && typeof h.huddles === "object") {
+    Object.keys(h.huddles).forEach(function (k) {
+      var id = Number(k);
+      var arr = h.huddles[k];
+      if (id > 0 && Array.isArray(arr) && arr.length) S.huddles.set(id, arr);
+    });
+  }
   updateAdminUI();
   updateMenuLabels();
   rebuildKeyIndex(h.users || []);
@@ -766,7 +783,14 @@ function sideItem(ch) {
   var peerStatus = ch.kind === "dm" ? userStatusBadgeHTML(dmPeer(ch)) : "";
   var draft = S.drafts && S.drafts.hasChannel(ch.id)
     ? '<span class="side-draft" title="Unsent draft">' + EDIT_SVG + "</span>" : "";
-  a.innerHTML = icon + '<span class="side-name">' + esc(channelName(ch)) + "</span>" + peerStatus + draft + sec + badge;
+  var hp = S.huddles.get(ch.id);
+  var huddleTag = "";
+  if (hp && hp.length) {
+    var names = hp.map(function (p) { return displayName(p.user); });
+    var inMine = HUDDLE && HUDDLE.getSnapshot().active && HUDDLE.getSnapshot().channelId === ch.id;
+    huddleTag = '<span class="side-huddle' + (inMine ? " side-huddle-mine" : "") + '" title="Active huddle: ' + esc(names.join(", ")) + '">🔊 ' + hp.length + "</span>";
+  }
+  a.innerHTML = icon + '<span class="side-name">' + esc(channelName(ch)) + "</span>" + peerStatus + huddleTag + draft + sec + badge;
   return a;
 }
 
@@ -944,6 +968,7 @@ function renderHeader() {
     pinsBtn.classList.toggle("active", S.activeDrawer === "pins");
     pinsBtn.title = pc > 0 ? pc + (pc === 1 ? " pinned message" : " pinned messages") : "Pinned messages";
   }
+  updateHeaderHuddleButton(ch);
   var mem = $("conv-members");
   mem.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><path d="M17 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 00-3-3.87"/><path d="M16 3.13a4 4 0 010 7.75"/></svg> ' + memberCount(ch);
   renderKeyApprovalBanner();
@@ -2041,6 +2066,7 @@ function onChannelRemoved(ev) {
   if (!ch) return;
   if (ch.pane) ch.pane.remove();
   S.channels.delete(ev.id);
+  S.huddles.delete(ev.id);
   S.wrapped.delete(ev.id);
   S.keyCache.forEach(function (_, k) { if (k.indexOf(ev.id + ":") === 0) S.keyCache.delete(k); });
   renderSidebar();
@@ -4515,6 +4541,7 @@ function showModal(id) {
 }
 
 function closeModals() {
+  stopHuddleMicMeter();
   var resolvers = dialogResolve;
   dialogResolve = null;
   // Blocking modals (unlock, insecure origin) only close themselves.
@@ -5131,6 +5158,8 @@ function updateAdminUI() {
   $("admin-item").hidden = !S.admin;
   $("admin-badge").textContent = S.admin && S.reports ? String(S.reports) : "";
   $("new-channel-btn").hidden = S.policy.channelCreation === "admins" && !S.admin;
+  var roomBtn = $("side-room-btn");
+  if (roomBtn) roomBtn.hidden = S.policy.disposableRooms === "off";
 }
 
 function onRole(ev) {
@@ -5171,7 +5200,7 @@ var adminTab = "users";
 var lastAdminState = null;
 var smtpDraft = null;
 var oidcDraft = null;
-var ADMIN_TABS = [["users", "Users"], ["bots", "Bots"], ["channels", "Channels"], ["reports", "Reports"], ["storage", "Storage"], ["settings", "Settings"], ["audit", "Audit log"]];
+var ADMIN_TABS = [["users", "Users"], ["bots", "Bots"], ["channels", "Channels"], ["reports", "Reports"], ["storage", "Storage"], ["backups", "Backups"], ["settings", "Settings"], ["audit", "Audit log"]];
 
 function adminGet() {
   return fetch("/admin/state", { credentials: "same-origin", cache: "no-store" }).then(function (r) {
@@ -5198,6 +5227,7 @@ function openAdmin(tab) {
     }
     if (adminTab === "reports") verifyAdminReports(st.reports);
     if (adminTab === "storage") loadAdminStorage();
+    if (adminTab === "backups") loadAdminBackups(st);
   }).catch(function (err) { toast(err.message, "error"); });
 }
 
@@ -5344,6 +5374,13 @@ var ADMIN_VIEWS = {
     return '<div id="admin-storage-box"><p class="modal-note">Loading storage usage…</p></div>';
   },
 
+  backups: function (st) {
+    if (!st.isOwner) {
+      return '<p class="modal-note">Only an instance owner can create, download, or restore server backups.</p>';
+    }
+    return '<div id="admin-backups-box"><p class="modal-note">Loading backups…</p></div>';
+  },
+
   settings: function (st) {
     var locked = st.locked || [];
     var row = function (name, label, help, value, options) {
@@ -5399,6 +5436,10 @@ var ADMIN_VIEWS = {
         [["everyone", "Everyone"], ["admins", "Admins only"]]) +
       row("require_mfa", "Two-factor authentication", "Required: accounts without it must set it up before they can chat.", s.requireMFA ? "on" : "off",
         [["off", "Optional"], ["on", "Required"]]) +
+      row("single_session", "Concurrent sessions", "Multi-device lets browser, phone, and hytte-tui stay signed in at once. Single session signs out earlier devices on each new login.", s.singleSession ? "on" : "off",
+        [["off", "Multi-device allowed"], ["on", "Single session only"]]) +
+      row("disposable_rooms", "Disposable rooms (/room)", "Ephemeral zero-storage blind-relay rooms that vanish when everyone leaves or someone clicks Burn.", s.disposableRooms || "members",
+        [["members", "Members only"], ["anyone", "Anyone with link"], ["off", "Disabled"]]) +
       row("broadcast", "@channel, @all, @here", "Whose mentions of everyone notify people.", s.broadcast,
         [["everyone", "Everyone"], ["admins", "Admins only"]]) +
       row("pinning", "Pinning messages", "Who can pin and unpin messages in public channels.", s.pinning || "everyone",
@@ -8383,6 +8424,216 @@ function adminStorageClean(mode) {
   }).catch(function (err) { toast(err.message, "error"); openAdmin("storage"); });
 }
 
+function loadAdminBackups(st) {
+  if (!st || !st.isOwner) return;
+  fetch("/admin/backups", { credentials: "same-origin", cache: "no-store" })
+    .then(function (r) { return r.json().then(function (d) { if (!r.ok) throw new Error(d.error || "HTTP " + r.status); return d; }); })
+    .then(function (b) {
+      var box = $("admin-backups-box");
+      if (!box) return;
+      var schedTag = b.backupDirConfigured
+        ? (b.interval
+          ? '<span class="admin-tag">every ' + esc(b.interval) + (b.keep > 0 ? " · keep " + b.keep : "") + "</span>"
+          : '<span class="admin-tag">backup dir enabled</span>')
+        : '<span class="admin-tag">manual only</span>';
+      var savedHtml = "";
+      if (b.backupDirConfigured) {
+        var rows = (b.backups || []).map(function (it) {
+          var when = it.createdAt ? new Date(it.createdAt).toLocaleString() : "";
+          var acts = [
+            adminBtn("admin-backup-saved-download", "Download", { name: it.name }),
+          ];
+          if (b.canRestore) {
+            acts.push(adminBtn("admin-backup-restore-saved", "Restore", { name: it.name }));
+          }
+          acts.push(adminBtn("admin-backup-saved-delete", "Delete", { name: it.name }, true));
+          return '<div class="admin-row"><div><b>' + esc(it.name) + '</b><div class="admin-sub">' +
+            esc(fmtSize(it.size)) + (when ? " · " + esc(when) : "") + '</div></div>' +
+            '<div class="admin-acts">' + acts.join("") + "</div></div>";
+        }).join("") || '<p class="modal-note">No saved backups in the backup directory yet.</p>';
+        savedHtml =
+          '<div class="admin-bar backup-bar"><span class="storage-subhead">Saved backups ' + schedTag + '</span>' +
+            '<div class="admin-acts"><button type="button" class="btn btn-sm" data-act="admin-backup-create">Save snapshot now</button></div></div>' +
+          rows;
+      } else {
+        savedHtml = '<p class="modal-note">Tip: start hytte with <code>--backup-dir</code> (or <code>HYTTE_BACKUP_DIR</code>) to store automatic snapshots on the server.</p>';
+      }
+      box.innerHTML =
+        '<div class="backup-card">' +
+          '<div class="backup-card-head"><div><b>Hot Backup</b> ' + schedTag +
+            '<div class="admin-sub">Creates a crash-consistent snapshot (SQLite VACUUM INTO + encrypted uploads, avatars, custom emoji, branding, and SHA-256 manifest) without interrupting active chats.</div></div>' +
+            '<div class="admin-acts"><button type="button" class="btn btn-sm btn-accent" data-act="admin-backup-download">Download backup (.tar.gz)</button></div></div>' +
+        "</div>" +
+        savedHtml +
+        '<div class="backup-card backup-card-danger">' +
+          '<div class="backup-card-head"><div><b>Restore from Archive</b>' +
+            '<div class="admin-sub">Verifies every SHA-256 checksum and SQLite integrity before replacing live data. Once verified, hytte reloads cleanly in-process and signs all devices out.</div></div>' +
+            '<div class="admin-acts">' +
+              (b.canRestore
+                ? '<button type="button" class="btn btn-sm btn-danger-ghost" data-act="admin-backup-restore-upload">Restore from .tar.gz…</button>'
+                : '<span class="admin-tag">CLI only</span>') +
+            "</div></div>" +
+        "</div>";
+    }).catch(function (err) {
+      var box = $("admin-backups-box");
+      if (box) box.innerHTML = '<p class="modal-note">' + esc(err.message || "Could not load backups") + "</p>";
+    });
+}
+
+function downloadBackupResponse(r, fallbackName) {
+  if (!r.ok) {
+    return r.json().catch(function () { return {}; }).then(function (d) {
+      throw new Error(d.error || "HTTP " + r.status);
+    });
+  }
+  var cd = r.headers.get("Content-Disposition") || "";
+  var m = /filename="([^"]+)"/.exec(cd);
+  var filename = (m && m[1]) || fallbackName || "hytte-backup.tar.gz";
+  return r.blob().then(function (blob) {
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+    return filename;
+  });
+}
+
+function adminBackupDownload() {
+  dialog("Download live backup",
+    '<p class="modal-text">Creates a fresh hot snapshot of the database and encrypted assets and downloads it as a <code>.tar.gz</code> archive.</p>' +
+    '<label class="auth-field"><span>Your password (required)</span><input class="auth-input" type="password" name="pw" autocomplete="current-password" required></label>',
+    "Download").then(function (f) {
+    if (!f) return openAdmin("backups");
+    toast("Creating hot backup…", "info");
+    return deriveStepUp(f.pw.value).then(function (auth) {
+      return fetch("/admin/backup/download", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf() },
+        body: JSON.stringify({ auth: auth }),
+        credentials: "same-origin",
+      });
+    }).then(function (r) { return downloadBackupResponse(r, "hytte-backup.tar.gz"); })
+      .then(function (fn) { toast("Downloaded " + fn, "success"); openAdmin("backups"); });
+  }).catch(function (err) { toast(err.message, "error"); openAdmin("backups"); });
+}
+
+function adminBackupCreate() {
+  dialog("Save snapshot on server",
+    '<p class="modal-text">Creates a timestamped backup archive inside the configured backup directory.</p>' +
+    '<label class="auth-field"><span>Your password (required)</span><input class="auth-input" type="password" name="pw" autocomplete="current-password" required></label>',
+    "Create snapshot").then(function (f) {
+    if (!f) return openAdmin("backups");
+    return deriveStepUp(f.pw.value).then(function (auth) {
+      return apiPost("/admin/backups/create", { auth: auth });
+    }).then(function (res) {
+      toast("Saved " + res.name, "success");
+      openAdmin("backups");
+    });
+  }).catch(function (err) { toast(err.message, "error"); openAdmin("backups"); });
+}
+
+function adminBackupSavedDownload(name) {
+  dialog("Download " + name,
+    '<label class="auth-field"><span>Your password (required)</span><input class="auth-input" type="password" name="pw" autocomplete="current-password" required></label>',
+    "Download").then(function (f) {
+    if (!f) return openAdmin("backups");
+    return deriveStepUp(f.pw.value).then(function (auth) {
+      return fetch("/admin/backups/download", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf() },
+        body: JSON.stringify({ name: name, auth: auth }),
+        credentials: "same-origin",
+      });
+    }).then(function (r) { return downloadBackupResponse(r, name); })
+      .then(function (fn) { toast("Downloaded " + fn, "success"); openAdmin("backups"); });
+  }).catch(function (err) { toast(err.message, "error"); openAdmin("backups"); });
+}
+
+function adminBackupSavedDelete(name) {
+  dialog("Delete backup?",
+    '<p class="modal-text">Permanently delete <code>' + esc(name) + "</code> from the server backup directory?</p>" +
+    '<label class="auth-field"><span>Your password (required)</span><input class="auth-input" type="password" name="pw" autocomplete="current-password" required></label>',
+    "Delete").then(function (f) {
+    if (!f) return openAdmin("backups");
+    return deriveStepUp(f.pw.value).then(function (auth) {
+      return apiPost("/admin/backups/delete", { name: name, auth: auth });
+    }).then(function () {
+      toast("Deleted " + name, "success");
+      openAdmin("backups");
+    });
+  }).catch(function (err) { toast(err.message, "error"); openAdmin("backups"); });
+}
+
+function waitForRestoreReload() {
+  toast("Backup verified — hytte is restoring and reloading…", "info");
+  var attempts = 0;
+  var poll = function () {
+    attempts++;
+    fetch("/healthz", { cache: "no-store" }).then(function (r) {
+      if (r.ok && attempts >= 2) {
+        location.href = "/auth/login";
+        return;
+      }
+      if (attempts < 45) setTimeout(poll, 1000);
+    }).catch(function () {
+      if (attempts < 45) setTimeout(poll, 1000);
+    });
+  };
+  setTimeout(poll, 1200);
+}
+
+function adminBackupRestoreSaved(name) {
+  dialog("Restore from " + name + "?",
+    '<p class="modal-text">This replaces the live database and encrypted assets with <code>' + esc(name) + "</code> and reloads the server. All current users will be signed out.</p>" +
+    '<label class="auth-field"><span>Type RESTORE to confirm</span><input class="auth-input" name="confirm" placeholder="RESTORE" autocomplete="off" required></label>' +
+    '<label class="auth-field"><span>Your password (required)</span><input class="auth-input" type="password" name="pw" autocomplete="current-password" required></label>',
+    "Restore & reload").then(function (f) {
+    if (!f) return openAdmin("backups");
+    var confirmVal = (f.confirm.value || "").trim();
+    if (confirmVal !== "RESTORE") throw new Error("Type RESTORE to confirm");
+    return deriveStepUp(f.pw.value).then(function (auth) {
+      return apiPost("/admin/backup/restore", { name: name, auth: auth, confirm: confirmVal });
+    }).then(function () { waitForRestoreReload(); });
+  }).catch(function (err) { toast(err.message, "error"); openAdmin("backups"); });
+}
+
+function adminBackupRestoreUpload() {
+  dialog("Restore from backup file",
+    '<p class="modal-text">Upload a hytte <code>.tar.gz</code> backup archive. Its manifest, SHA-256 checksums, and SQLite integrity are verified before touching live data.</p>' +
+    '<label class="auth-field"><span>Backup archive (.tar.gz)</span><input class="auth-input" type="file" name="file" accept=".tar.gz,.tgz,application/gzip" required></label>' +
+    '<label class="auth-field"><span>Type RESTORE to confirm</span><input class="auth-input" name="confirm" placeholder="RESTORE" autocomplete="off" required></label>' +
+    '<label class="auth-field"><span>Your password (required)</span><input class="auth-input" type="password" name="pw" autocomplete="current-password" required></label>',
+    "Verify & restore").then(function (f) {
+    if (!f) return openAdmin("backups");
+    var file = f.file && f.file.files && f.file.files[0];
+    if (!file) throw new Error("Choose a .tar.gz backup archive");
+    var confirmVal = (f.confirm.value || "").trim();
+    if (confirmVal !== "RESTORE") throw new Error("Type RESTORE to confirm");
+    toast("Uploading and verifying backup archive…", "info");
+    return deriveStepUp(f.pw.value).then(function (auth) {
+      var fd = new FormData();
+      fd.append("auth", auth);
+      fd.append("confirm", confirmVal);
+      fd.append("file", file, file.name);
+      return fetch("/admin/backup/restore", {
+        method: "POST",
+        headers: { "X-CSRF-Token": csrf() },
+        body: fd,
+        credentials: "same-origin",
+      });
+    }).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (d) {
+        if (!r.ok) throw new Error(d.error || "HTTP " + r.status);
+        return d;
+      });
+    }).then(function () { waitForRestoreReload(); });
+  }).catch(function (err) { toast(err.message, "error"); openAdmin("backups"); });
+}
+
 // ── Menus ───────────────────────────────────────────────────────────────────
 
 function closeMenus() {
@@ -8394,6 +8645,772 @@ function toggleMenu(id) {
   var open = m.hidden;
   closeMenus();
   m.hidden = !open;
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// HUDDLES (Phase 6 — WebRTC audio/video huddles)
+// ══════════════════════════════════════════════════════════════════════════════
+
+var HUDDLE_SVG =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><path d="M3 18v-6a9 9 0 0118 0v6"/><path d="M21 19a2 2 0 01-2 2h-1a2 2 0 01-2-2v-3a2 2 0 012-2h3zM3 19a2 2 0 002 2h1a2 2 0 002-2v-3a2 2 0 00-2-2H3z"/></svg>';
+var MIC_SVG =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><path d="M12 1a3 3 0 00-3 3v8a3 3 0 006 0V4a3 3 0 00-3-3z"/><path d="M19 10v2a7 7 0 01-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>';
+var MIC_OFF_SVG =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><line x1="1" y1="1" x2="23" y2="23"/><path d="M9 9v3a3 3 0 005.12 2.12M15 9.34V4a3 3 0 00-5.94-.6"/><path d="M17 16.95A7 7 0 015 12v-2m14 0v2a7 7 0 01-.11 1.23"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>';
+var CAM_SVG =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/></svg>';
+var CAM_OFF_SVG =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><path d="M16 16v1a2 2 0 01-2 2H3a2 2 0 01-2-2V7a2 2 0 012-2h2m5.66 0H14a2 2 0 012 2v3.34l1 1L23 7v10"/><line x1="1" y1="1" x2="23" y2="23"/></svg>';
+var SCREEN_SVG =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><rect x="2" y="3" width="20" height="14" rx="2" ry="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>';
+
+var HUDDLE = null;
+var huddleClockTimer = null;
+var huddleMicMeter = null;
+var huddleDeviceModalMode = "join";
+var huddleDeviceTargetCh = null;
+var huddleAudioEls = new Map(); // peerId -> HTMLAudioElement
+var huddleLastLayoutKey = "";
+var huddleTheater = false;
+var huddleFallbackFS = false;
+
+function isHuddleNativeFS() {
+  var stage = $("huddle-stage");
+  if (!stage) return false;
+  return document.fullscreenElement === stage || document.webkitFullscreenElement === stage;
+}
+
+function isHuddleFullscreen() {
+  return isHuddleNativeFS() || huddleFallbackFS;
+}
+
+function updateHuddleViewButtons() {
+  var stage = $("huddle-stage");
+  var conv = $("conv");
+  var fs = isHuddleFullscreen();
+  if (stage) {
+    stage.classList.toggle("huddle-stage-fs", huddleFallbackFS);
+    stage.classList.toggle("huddle-stage-theater", huddleTheater && !fs);
+  }
+  if (conv) {
+    conv.classList.toggle("conv-huddle-theater", huddleTheater && !fs && !!(stage && !stage.hidden));
+  }
+  var fsBtn = $("huddle-btn-fs");
+  if (fsBtn) {
+    fsBtn.classList.toggle("active", fs);
+    fsBtn.title = fs ? "Exit fullscreen (F / Esc)" : "Fullscreen (F)";
+    fsBtn.setAttribute("aria-label", fs ? "Exit fullscreen" : "Fullscreen");
+  }
+  var thBtn = $("huddle-btn-theater");
+  if (thBtn) {
+    thBtn.classList.toggle("active", huddleTheater && !fs);
+    thBtn.title = huddleTheater ? "Restore split view" : "Expand huddle inside window";
+    thBtn.setAttribute("aria-label", huddleTheater ? "Restore split view" : "Expand huddle inside window");
+  }
+}
+
+function exitHuddleFullscreen() {
+  if (isHuddleNativeFS()) {
+    var exit = document.exitFullscreen || document.webkitExitFullscreen;
+    if (exit) { try { exit.call(document); } catch (_) {} }
+  }
+  if (huddleFallbackFS) {
+    huddleFallbackFS = false;
+  }
+  updateHuddleViewButtons();
+}
+
+function toggleHuddleFullscreen() {
+  var stage = $("huddle-stage");
+  if (!stage || stage.hidden) return;
+  if (isHuddleFullscreen()) {
+    exitHuddleFullscreen();
+    return;
+  }
+  var req = stage.requestFullscreen || stage.webkitRequestFullscreen;
+  if (req) {
+    try {
+      var p = req.call(stage);
+      if (p && typeof p.catch === "function") {
+        p.catch(function () {
+          huddleFallbackFS = true;
+          updateHuddleViewButtons();
+        });
+      }
+      return;
+    } catch (_) {}
+  }
+  huddleFallbackFS = true;
+  updateHuddleViewButtons();
+}
+
+function toggleHuddleTheater() {
+  var stage = $("huddle-stage");
+  if (!stage || stage.hidden) return;
+  if (isHuddleFullscreen()) exitHuddleFullscreen();
+  huddleTheater = !huddleTheater;
+  updateHuddleViewButtons();
+}
+
+function initHuddle() {
+  if (!window.HytteHuddle) return;
+  HUDDLE = HytteHuddle.createController({
+    send: function (msg) {
+      if (!msg || !msg.type) return;
+      var type = msg.type;
+      var body = Object.assign({}, msg);
+      delete body.type;
+      if (!wsOnline()) {
+        if (type === "huddleJoin") toast("Not connected — try again in a moment", "error");
+        return;
+      }
+      ws.send(JSON.stringify({ type: type, content: body }));
+    },
+    fetchIce: function () {
+      return fetch("/chat/huddle/ice", { credentials: "same-origin" }).then(function (r) {
+        if (!r.ok) throw new Error("ICE config failed (" + r.status + ")");
+        return r.json();
+      });
+    },
+    onChange: function (snap) {
+      renderHuddleUI(snap);
+      renderSidebar();
+      renderHeader();
+    },
+    onError: function (msg) {
+      toast(msg, "error");
+    },
+    onKicked: function (_chId, reason) {
+      toast(reason || "Removed from huddle", "warn");
+    },
+  });
+
+  var devForm = $("huddle-device-form");
+  if (devForm) {
+    devForm.addEventListener("submit", function (e) {
+      e.preventDefault();
+      var devices = {
+        audioInId: ($("huddle-dev-mic") && $("huddle-dev-mic").value) || "",
+        audioOutId: ($("huddle-dev-spk") && $("huddle-dev-spk").value) || "",
+        videoInId: ($("huddle-dev-cam") && $("huddle-dev-cam").value) || "",
+      };
+      var mode = huddleDeviceModalMode;
+      var targetCh = huddleDeviceTargetCh;
+      var joinMuted = !!($("huddle-opt-muted") && $("huddle-opt-muted").checked);
+      var joinPtt = !!($("huddle-opt-ptt") && $("huddle-opt-ptt").checked);
+      var mdBox = $("huddle-multidevice-opts");
+      var mdVisible = !!(mdBox && !mdBox.hidden);
+      var mdCompanion = mdVisible && !!($("huddle-md-companion") && $("huddle-md-companion").checked);
+      var mdReplace = mdVisible && !mdCompanion;
+      closeModals();
+      if (mode === "join" && targetCh) {
+        // Brief yield after stopping the mic meter stream so Linux/PulseAudio/
+        // PipeWire USB audio devices finish releasing capture before re-opening.
+        setTimeout(function () {
+          HUDDLE.join(targetCh, {
+            muted: joinMuted || mdCompanion,
+            ptt: mdCompanion ? false : joinPtt,
+            listenOnly: mdCompanion,
+            companion: mdCompanion,
+            replaceOther: mdReplace,
+            devices: devices,
+          });
+        }, 60);
+      } else {
+        HUDDLE.setDevices(devices);
+        toast("Audio/video devices updated", "success");
+      }
+    });
+  }
+
+  var micSel = $("huddle-dev-mic");
+  if (micSel) {
+    micSel.addEventListener("change", function () {
+      startHuddleMicMeterPreview(micSel.value);
+    });
+  }
+
+  document.addEventListener("keydown", onHuddleKeyDown);
+  document.addEventListener("keyup", onHuddleKeyUp);
+  document.addEventListener("fullscreenchange", updateHuddleViewButtons);
+  document.addEventListener("webkitfullscreenchange", updateHuddleViewButtons);
+  var gridEl = $("huddle-grid");
+  if (gridEl) {
+    gridEl.addEventListener("dblclick", function (e) {
+      if (e.target.closest(".huddle-tile")) {
+        e.preventDefault();
+        toggleHuddleFullscreen();
+      }
+    });
+  }
+  window.addEventListener("blur", function () {
+    if (HUDDLE && HUDDLE.getSnapshot().pttHeld) HUDDLE.setPTTHeld(false);
+  });
+  window.addEventListener("beforeunload", function () {
+    if (HUDDLE && HUDDLE.getSnapshot().active) HUDDLE.leave(true);
+  });
+}
+
+function isEditableTarget(el) {
+  if (!el) return false;
+  var tag = (el.tagName || "").toUpperCase();
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  return !!el.isContentEditable;
+}
+
+function onHuddleKeyDown(e) {
+  if (!HUDDLE) return;
+  var snap = HUDDLE.getSnapshot();
+  if (!snap.active) return;
+  if (document.querySelector(".modal-backdrop:not([hidden])")) return;
+  if (isEditableTarget(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
+
+  if (e.key === "m" || e.key === "M") {
+    e.preventDefault();
+    HUDDLE.toggleMute();
+    return;
+  }
+  if ((e.key === "f" || e.key === "F") && snap.expanded) {
+    e.preventDefault();
+    toggleHuddleFullscreen();
+    return;
+  }
+  if (e.code === "Space" && snap.ptt) {
+    e.preventDefault();
+    if (!e.repeat) HUDDLE.setPTTHeld(true);
+  }
+}
+
+function onHuddleKeyUp(e) {
+  if (!HUDDLE) return;
+  var snap = HUDDLE.getSnapshot();
+  if (!snap.active || !snap.ptt) return;
+  if (e.code === "Space" && snap.pttHeld) {
+    e.preventDefault();
+    HUDDLE.setPTTHeld(false);
+  }
+}
+
+function onHuddleParticipants(msg) {
+  if (!msg || !msg.channel) return;
+  var arr = Array.isArray(msg.peers) ? msg.peers : [];
+  if (arr.length) S.huddles.set(msg.channel, arr);
+  else S.huddles.delete(msg.channel);
+  if (HUDDLE) HUDDLE.handleEvent(msg);
+  renderSidebar();
+  renderHeader();
+}
+
+function onHuddleEvent(msg) {
+  if (HUDDLE) HUDDLE.handleEvent(msg);
+}
+
+function onHuddleSocketClosed() {
+  if (HUDDLE && HUDDLE.getSnapshot().active) {
+    HUDDLE.leave(false);
+    toast("Connection lost — left huddle", "warn");
+  }
+}
+
+function updateHeaderHuddleButton(ch) {
+  var btn = $("conv-huddle");
+  if (!btn || !ch) return;
+  var peers = S.huddles.get(ch.id) || [];
+  var snap = HUDDLE ? HUDDLE.getSnapshot() : { active: false };
+  var inHere = snap.active && snap.channelId === ch.id;
+  btn.classList.toggle("active", inHere);
+  btn.classList.toggle("huddle-live", !inHere && peers.length > 0);
+  if (inHere) {
+    var count = Math.max(peers.length, snap.peers.length + 1);
+    btn.innerHTML = HUDDLE_SVG + ' <span class="conv-huddle-lbl">In huddle · ' + count + "</span>";
+    btn.title = snap.expanded ? "Minimize huddle stage" : "Expand huddle stage";
+  } else if (peers.length > 0) {
+    btn.innerHTML = HUDDLE_SVG + ' <span class="conv-huddle-lbl">Join · ' + peers.length + "</span>";
+    btn.title = "Join active huddle (" + peers.map(function (p) { return displayName(p.user); }).join(", ") + ")";
+  } else {
+    btn.innerHTML = HUDDLE_SVG + ' <span class="conv-huddle-lbl">Huddle</span>';
+    btn.title = "Start audio/video huddle in " + channelLabel(ch);
+  }
+}
+
+function onHuddleHeaderClick() {
+  if (!HUDDLE) return;
+  var ch = currentChannel();
+  if (!ch) return;
+  var snap = HUDDLE.getSnapshot();
+  if (snap.active && snap.channelId === ch.id) {
+    HUDDLE.setExpanded(!snap.expanded);
+    return;
+  }
+  if (snap.active && snap.channelId !== ch.id) {
+    var prev = S.channels.get(snap.channelId);
+    var prevLabel = prev ? channelLabel(prev) : "your current huddle";
+    confirmDialog("Switch huddle to " + channelLabel(ch) + "?",
+      "You will leave the huddle in " + prevLabel + " and join " + channelLabel(ch) + ".",
+      "Switch huddle").then(function (ok) {
+      if (ok) openHuddleDeviceModal("join", ch.id);
+    });
+    return;
+  }
+  openHuddleDeviceModal("join", ch.id);
+}
+
+function focusActiveHuddle() {
+  if (!HUDDLE) return;
+  var snap = HUDDLE.getSnapshot();
+  if (!snap.active || !snap.channelId) return;
+  var ch = S.channels.get(snap.channelId);
+  if (ch && S.current !== ch.id) go(ch);
+  HUDDLE.setExpanded(true);
+}
+
+function stopHuddleMicMeter() {
+  if (huddleMicMeter) {
+    try { huddleMicMeter.stop(); } catch (_) {}
+    huddleMicMeter = null;
+  }
+  var bar = $("huddle-mic-meter");
+  if (bar) bar.value = 0;
+}
+
+function startHuddleMicMeterPreview(deviceId) {
+  stopHuddleMicMeter();
+  if (!window.HytteHuddle) return;
+  var bar = $("huddle-mic-meter");
+  HytteHuddle.startMicMeter(deviceId, function (lvl) {
+    if (bar) bar.value = Math.round(lvl * 100);
+  }).then(function (handle) {
+    var modal = $("huddle-device-modal");
+    if (!modal || modal.hidden) {
+      handle.stop();
+      return;
+    }
+    huddleMicMeter = handle;
+  }).catch(function () {
+    if (bar) bar.value = 0;
+  });
+}
+
+function populateDeviceSelect(sel, items, selectedId, defaultLabel) {
+  if (!sel) return;
+  sel.innerHTML = "";
+  var defOpt = document.createElement("option");
+  defOpt.value = "";
+  defOpt.textContent = defaultLabel;
+  sel.appendChild(defOpt);
+  (items || []).forEach(function (d) {
+    var opt = document.createElement("option");
+    opt.value = d.deviceId;
+    opt.textContent = d.label;
+    sel.appendChild(opt);
+  });
+  sel.value = selectedId || "";
+}
+
+function findOtherDeviceHuddleChannel(targetChId) {
+  var snap = HUDDLE ? HUDDLE.getSnapshot() : { active: false };
+  var found = null;
+  S.huddles.forEach(function (peers, chId) {
+    if (!Array.isArray(peers) || !S.me) return;
+    var mine = peers.filter(function (p) { return p && p.user === S.me; });
+    if (!mine.length) return;
+    if (snap.active && snap.channelId === chId && mine.length <= 1) return;
+    if (chId === targetChId || found === null) found = chId;
+  });
+  return found;
+}
+
+function openHuddleDeviceModal(mode, targetChannelId) {
+  if (!window.HytteHuddle) return;
+  if (isHuddleFullscreen()) exitHuddleFullscreen();
+  closeModals();
+  huddleDeviceModalMode = mode || "join";
+  huddleDeviceTargetCh = targetChannelId || null;
+
+  var ch = targetChannelId ? S.channels.get(targetChannelId) : null;
+  var titleEl = $("huddle-device-title");
+  var submitEl = $("huddle-device-submit");
+  var prejoinOpts = $("huddle-prejoin-opts");
+  var noteEl = $("huddle-device-note");
+
+  if (huddleDeviceModalMode === "join") {
+    if (titleEl) titleEl.textContent = ch ? "Join huddle · " + channelLabel(ch) : "Join huddle";
+    if (submitEl) submitEl.textContent = "Join huddle";
+    if (prejoinOpts) prejoinOpts.hidden = false;
+    if (noteEl) noteEl.hidden = false;
+    var mdBox = $("huddle-multidevice-opts");
+    var mdNote = $("huddle-multidevice-note");
+    var mdRep = $("huddle-md-replace");
+    var mdComp = $("huddle-md-companion");
+    var otherChId = findOtherDeviceHuddleChannel(targetChannelId);
+    if (mdBox) {
+      mdBox.hidden = !otherChId;
+      if (otherChId) {
+        var otherCh = S.channels.get(otherChId);
+        var sameRoom = otherChId === targetChannelId;
+        if (mdNote) {
+          mdNote.textContent = sameRoom
+            ? "You are already in this huddle on another device."
+            : "You are already in a huddle in " + (otherCh ? channelLabel(otherCh) : "another channel") + " on another device.";
+        }
+        if (mdRep) mdRep.checked = true;
+        if (mdComp) {
+          mdComp.checked = false;
+          mdComp.disabled = !sameRoom;
+        }
+      }
+    }
+  } else {
+    if (titleEl) titleEl.textContent = "Audio & video devices";
+    if (submitEl) submitEl.textContent = "Apply";
+    if (prejoinOpts) prejoinOpts.hidden = true;
+    if (noteEl) noteEl.hidden = true;
+  }
+
+  var modal = $("huddle-device-modal");
+  if (modal) modal.hidden = false;
+
+  var saved = HUDDLE ? HUDDLE.getSnapshot().devices : HytteHuddle.loadSavedDevices();
+
+  // Start mic meter first (triggers browser permission prompt if needed so
+  // enumerateDevices returns real hardware labels instead of blank strings).
+  HytteHuddle.startMicMeter(saved.audioInId, function (lvl) {
+    var bar = $("huddle-mic-meter");
+    if (bar) bar.value = Math.round(lvl * 100);
+  }).then(function (handle) {
+    if (!modal || modal.hidden) {
+      handle.stop();
+      return null;
+    }
+    huddleMicMeter = handle;
+    return HytteHuddle.probeDevices();
+  }, function () {
+    return HytteHuddle.probeDevices();
+  }).then(function (devs) {
+    if (!devs || !modal || modal.hidden) return;
+    populateDeviceSelect($("huddle-dev-mic"), devs.audioInputs, saved.audioInId, "Default microphone");
+    populateDeviceSelect($("huddle-dev-cam"), devs.videoInputs, saved.videoInId, "Default camera");
+    var spkWrap = $("huddle-dev-spk-wrap");
+    if (spkWrap) spkWrap.hidden = !devs.canSetSinkId || !devs.audioOutputs.length;
+    populateDeviceSelect($("huddle-dev-spk"), devs.audioOutputs, saved.audioOutId, "Default speaker");
+  }).catch(function () {});
+}
+
+function syncHuddleAudioElements(snap) {
+  var bin = $("huddle-audio-bin");
+  if (!bin) return;
+  if (!snap.active) {
+    huddleAudioEls.forEach(function (el) {
+      try { el.srcObject = null; el.remove(); } catch (_) {}
+    });
+    huddleAudioEls.clear();
+    return;
+  }
+  var keep = {};
+  (snap.peers || []).forEach(function (p) {
+    keep[p.peerId] = true;
+    var el = huddleAudioEls.get(p.peerId);
+    if (!el) {
+      el = document.createElement("audio");
+      el.autoplay = true;
+      el.playsInline = true;
+      el.dataset.peer = p.peerId;
+      bin.appendChild(el);
+      huddleAudioEls.set(p.peerId, el);
+    }
+    var aStream = p.audioStream || null;
+    var sinkId = (snap.devices && snap.devices.audioOutId) || "";
+    el.muted = !!snap.deafened;
+    var applyPlay = function () {
+      if (aStream && el.paused) {
+        var playP = el.play();
+        if (playP && typeof playP.catch === "function") playP.catch(function () {});
+      }
+    };
+    if (aStream) {
+      if (el.srcObject !== aStream) {
+        el.srcObject = aStream;
+      }
+      if (typeof el.setSinkId === "function" && (el.sinkId || "") !== sinkId) {
+        el.setSinkId(sinkId).then(applyPlay, function (err) {
+          if (console && console.warn) console.warn("[huddle] setSinkId failed:", err);
+          applyPlay();
+        });
+      } else {
+        applyPlay();
+      }
+    } else if (el.srcObject) {
+      el.srcObject = null;
+    }
+  });
+  huddleAudioEls.forEach(function (el, pid) {
+    if (!keep[pid]) {
+      try { el.srcObject = null; el.remove(); } catch (_) {}
+      huddleAudioEls.delete(pid);
+    }
+  });
+}
+
+function updateHuddleClocks(snap) {
+  if (!snap || !snap.active || !window.HytteHuddle) return;
+  var dur = HytteHuddle.formatDuration(Date.now() - (snap.joinedAt || Date.now()));
+  var barTime = $("huddle-bar-time");
+  if (barTime) barTime.textContent = dur;
+  var meta = $("huddle-stage-meta");
+  if (meta) {
+    var total = (snap.peers ? snap.peers.length : 0) + 1;
+    meta.textContent = total + (total === 1 ? " participant" : " participants") + " · " + dur;
+  }
+}
+
+function buildTileModelList(snap) {
+  var list = [{
+    peerId: snap.peerId || "self",
+    user: S.me || "You",
+    isSelf: true,
+    muted: !!snap.muted,
+    cam: !!snap.cam,
+    screen: !!snap.screen,
+    speaking: !!snap.speaking,
+    companion: !!snap.companion,
+    stream: snap.localPreviewStream,
+    hasVideo: !!(snap.localPreviewStream && snap.localPreviewStream.getVideoTracks().length),
+    quality: "good",
+    rttMs: null,
+    lossPct: 0,
+  }];
+  (snap.peers || []).forEach(function (p) {
+    list.push({
+      peerId: p.peerId,
+      user: p.user,
+      isSelf: false,
+      muted: !!p.muted,
+      cam: !!p.cam,
+      screen: !!p.screen,
+      speaking: !!p.speaking,
+      companion: !!p.companion,
+      stream: p.videoStream || null,
+      hasVideo: !!p.hasVideo,
+      quality: p.quality || "connecting",
+      rttMs: p.rttMs,
+      lossPct: p.lossPct,
+    });
+  });
+  return list;
+}
+
+function createHuddleTileElement(t) {
+  var card = document.createElement("div");
+  card.className = "huddle-tile";
+  card.dataset.peer = t.peerId;
+  card.dataset.act = "huddle-pin";
+  card.title = "Click to spotlight / unpin · Double-click for fullscreen";
+
+  var media = document.createElement("div");
+  media.className = "huddle-tile-media";
+  var video = document.createElement("video");
+  video.className = "huddle-video";
+  video.autoplay = true;
+  video.playsInline = true;
+  video.muted = true; // Audio always plays from persistent #huddle-audio-bin
+  video.hidden = true;
+  media.appendChild(video);
+
+  var avWrap = document.createElement("div");
+  avWrap.className = "huddle-tile-avatar";
+  avWrap.innerHTML = avatarHTML(t.user, "avatar-xl");
+  media.appendChild(avWrap);
+  card.appendChild(media);
+
+  var foot = document.createElement("div");
+  foot.className = "huddle-tile-foot";
+  foot.innerHTML =
+    '<span class="huddle-tile-name"></span>' +
+    '<span class="huddle-tile-badges"></span>';
+  card.appendChild(foot);
+
+  paintAvatars(card);
+  return card;
+}
+
+function updateHuddleTileElement(card, t, isSpotlight) {
+  card.classList.toggle("huddle-speaking", !!t.speaking);
+  card.classList.toggle("huddle-tile-spot", !!isSpotlight);
+  card.classList.toggle("huddle-tile-has-video", !!t.hasVideo);
+
+  var video = card.querySelector("video.huddle-video");
+  var avWrap = card.querySelector(".huddle-tile-avatar");
+  if (video && avWrap) {
+    if (t.hasVideo && t.stream) {
+      video.hidden = false;
+      avWrap.hidden = true;
+      video.classList.toggle("huddle-video-mirror", !!(t.isSelf && !t.screen));
+      if (video.srcObject !== t.stream) {
+        video.srcObject = t.stream;
+      }
+      if (video.paused) {
+        var p = video.play();
+        if (p && typeof p.catch === "function") p.catch(function () {});
+      }
+    } else {
+      video.hidden = true;
+      avWrap.hidden = false;
+      if (video.srcObject) video.srcObject = null;
+    }
+  }
+
+  var nameEl = card.querySelector(".huddle-tile-name");
+  if (nameEl) {
+    nameEl.textContent = displayName(t.user) + (t.isSelf ? " (you)" : "");
+  }
+  var badgesEl = card.querySelector(".huddle-tile-badges");
+  if (badgesEl) {
+    var html = "";
+    if (t.companion) html += '<span class="huddle-pill">Companion</span>';
+    if (t.screen) html += '<span class="huddle-pill huddle-pill-screen">Screen</span>';
+    if (t.muted) html += '<span class="huddle-pill huddle-pill-muted" title="Muted">' + MIC_OFF_SVG + "</span>";
+    if (!t.isSelf) {
+      var qTitle = "Connection: " + t.quality;
+      if (typeof t.rttMs === "number") qTitle += " · " + t.rttMs + "ms RTT";
+      if (t.lossPct > 0) qTitle += " · " + t.lossPct + "% loss";
+      html += '<span class="huddle-q huddle-q-' + esc(t.quality) + '" title="' + esc(qTitle) + '"></span>';
+    }
+    badgesEl.innerHTML = html;
+  }
+}
+
+function renderHuddleUI(snap) {
+  syncHuddleAudioElements(snap);
+
+  var bar = $("huddle-bar");
+  var stage = $("huddle-stage");
+  if (!snap || !snap.active) {
+    if (huddleClockTimer) { clearInterval(huddleClockTimer); huddleClockTimer = null; }
+    exitHuddleFullscreen();
+    huddleTheater = false;
+    if (bar) bar.hidden = true;
+    if (stage) stage.hidden = true;
+    huddleLastLayoutKey = "";
+    updateHuddleViewButtons();
+    return;
+  }
+
+  if (!huddleClockTimer) {
+    huddleClockTimer = setInterval(function () {
+      if (HUDDLE) updateHuddleClocks(HUDDLE.getSnapshot());
+    }, 1000);
+  }
+
+  var ch = S.channels.get(snap.channelId);
+  var chLabel = ch ? channelLabel(ch) : "Huddle";
+
+  // Sidebar collapsible mini-bar (always visible while in a huddle so you can
+  // browse other channels & threads while staying connected).
+  if (bar) {
+    bar.hidden = false;
+    var whereEl = $("huddle-bar-where");
+    if (whereEl) whereEl.textContent = chLabel;
+    var expBtn = $("huddle-bar-expand");
+    if (expBtn) expBtn.hidden = !!snap.expanded;
+    var bMute = $("huddle-bar-mute");
+    if (bMute) {
+      bMute.innerHTML = snap.muted ? MIC_OFF_SVG : MIC_SVG;
+      bMute.classList.toggle("huddle-ctl-off", !!snap.muted);
+    }
+    var bCam = $("huddle-bar-cam");
+    if (bCam) {
+      bCam.innerHTML = snap.cam ? CAM_SVG : CAM_OFF_SVG;
+      bCam.classList.toggle("huddle-ctl-on", !!snap.cam);
+    }
+    var bScr = $("huddle-bar-screen");
+    if (bScr) {
+      bScr.innerHTML = SCREEN_SVG;
+      bScr.classList.toggle("huddle-ctl-on", !!snap.screen);
+    }
+  }
+
+  // Main stage panel (collapsible).
+  if (stage) {
+    if (!snap.expanded) {
+      exitHuddleFullscreen();
+      huddleTheater = false;
+    }
+    stage.hidden = !snap.expanded;
+    var stTitle = $("huddle-stage-title");
+    if (stTitle) stTitle.textContent = chLabel;
+
+    var muteBtn = $("huddle-btn-mute");
+    if (muteBtn) {
+      var muteLabel = snap.listenOnly ? "Enable mic" : (snap.ptt ? (snap.pttHeld ? "Talking…" : "Hold Space") : (snap.muted ? "Unmute" : "Mute"));
+      muteBtn.innerHTML = (snap.muted ? MIC_OFF_SVG : MIC_SVG) + " <span>" + muteLabel + "</span>";
+      muteBtn.classList.toggle("huddle-ctl-off", !!snap.muted && !snap.pttHeld);
+      muteBtn.classList.toggle("huddle-ctl-on", !!snap.pttHeld);
+    }
+    var pttBtn = $("huddle-btn-ptt");
+    if (pttBtn) {
+      pttBtn.classList.toggle("huddle-ctl-on", !!snap.ptt);
+      pttBtn.disabled = !!snap.listenOnly;
+    }
+    var camBtn = $("huddle-btn-cam");
+    if (camBtn) {
+      camBtn.innerHTML = (snap.cam ? CAM_SVG : CAM_OFF_SVG) + " <span>" + (snap.cam ? "Stop video" : "Camera") + "</span>";
+      camBtn.classList.toggle("huddle-ctl-on", !!snap.cam);
+    }
+    var scrBtn = $("huddle-btn-screen");
+    if (scrBtn) {
+      scrBtn.innerHTML = SCREEN_SVG + " <span>" + (snap.screen ? "Stop share" : "Share") + "</span>";
+      scrBtn.classList.toggle("huddle-ctl-on", !!snap.screen);
+    }
+
+    if (snap.expanded) {
+      var grid = $("huddle-grid");
+      if (grid) {
+        var tiles = buildTileModelList(snap);
+        var spotId = snap.spotlightPeerId;
+        var layoutKey = (spotId || "") + "|" + tiles.map(function (t) { return t.peerId; }).join(",");
+
+        var existingByPeer = new Map();
+        grid.querySelectorAll(".huddle-tile").forEach(function (el) {
+          existingByPeer.set(el.dataset.peer, el);
+        });
+
+        if (layoutKey !== huddleLastLayoutKey) {
+          huddleLastLayoutKey = layoutKey;
+          grid.innerHTML = "";
+          grid.className = "huddle-grid";
+          if (spotId) {
+            grid.classList.add("huddle-spotlight");
+            var spotWrap = document.createElement("div");
+            spotWrap.className = "huddle-spot-main";
+            var stripWrap = document.createElement("div");
+            stripWrap.className = "huddle-spot-strip";
+            tiles.forEach(function (t) {
+              var el = existingByPeer.get(t.peerId) || createHuddleTileElement(t);
+              if (t.peerId === spotId) spotWrap.appendChild(el);
+              else stripWrap.appendChild(el);
+            });
+            grid.appendChild(spotWrap);
+            if (stripWrap.children.length) grid.appendChild(stripWrap);
+          } else {
+            var cols = HytteHuddle.computeGridCols(tiles.length);
+            grid.classList.add("huddle-cols-" + cols);
+            tiles.forEach(function (t) {
+              var el = existingByPeer.get(t.peerId) || createHuddleTileElement(t);
+              grid.appendChild(el);
+            });
+          }
+        }
+
+        tiles.forEach(function (t) {
+          var el = grid.querySelector('.huddle-tile[data-peer="' + CSS.escape(t.peerId) + '"]');
+          if (el) updateHuddleTileElement(el, t, t.peerId === spotId);
+        });
+      }
+    }
+  }
+
+  updateHuddleViewButtons();
+  updateHuddleClocks(snap);
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
@@ -8562,6 +9579,13 @@ var ACTIONS = {
   "admin-bot-token-new": adminBotTokenNew,
   "admin-bot-token-revoke": adminBotTokenRevoke,
   "admin-storage-clean": function (el) { adminStorageClean(el.dataset.mode); },
+  "admin-backup-download": adminBackupDownload,
+  "admin-backup-create": adminBackupCreate,
+  "admin-backup-saved-download": function (el) { adminBackupSavedDownload(el.dataset.name); },
+  "admin-backup-saved-delete": function (el) { adminBackupSavedDelete(el.dataset.name); },
+  "admin-backup-restore-saved": function (el) { adminBackupRestoreSaved(el.dataset.name); },
+  "admin-backup-restore-upload": adminBackupRestoreUpload,
+  "open-disposable-room": function () { window.open("/room", "_blank", "noopener"); },
   sessions: openSessionsModal,
   "session-revoke": function (el) {
     apiPost("/auth/sessions/revoke", { id: el.dataset.id }).then(function () {
@@ -8735,6 +9759,27 @@ var ACTIONS = {
     var qid = (card && card.dataset.qid) || el.dataset.qid;
     cancelOutboxItem(qid);
   },
+  // Phase 6: Huddles
+  "huddle-header": function () { onHuddleHeaderClick(); },
+  "huddle-focus": function () { focusActiveHuddle(); },
+  "huddle-expand": function () { if (HUDDLE) HUDDLE.setExpanded(true); },
+  "huddle-collapse": function () { if (HUDDLE) HUDDLE.setExpanded(false); },
+  "huddle-theater": function () { toggleHuddleTheater(); },
+  "huddle-fullscreen": function () { toggleHuddleFullscreen(); },
+  "huddle-mute": function () { if (HUDDLE) HUDDLE.toggleMute(); },
+  "huddle-ptt": function () { if (HUDDLE) HUDDLE.setPTT(!HUDDLE.getSnapshot().ptt); },
+  "huddle-cam": function () { if (HUDDLE) HUDDLE.toggleCam(); },
+  "huddle-screen": function () { if (HUDDLE) HUDDLE.toggleScreen(); },
+  "huddle-devices": function () { openHuddleDeviceModal("settings", null); },
+  "huddle-test-speaker": function () {
+    if (!window.HytteHuddle || !HytteHuddle.playTestTone) return;
+    var sinkId = ($("huddle-dev-spk") && $("huddle-dev-spk").value) || "";
+    HytteHuddle.playTestTone(sinkId).catch(function (err) {
+      toast("Speaker test failed: " + ((err && err.message) || "check OS audio output settings"), "error");
+    });
+  },
+  "huddle-leave": function () { if (HUDDLE) HUDDLE.leave(true); },
+  "huddle-pin": function (el) { if (HUDDLE && el.dataset.peer) HUDDLE.togglePin(el.dataset.peer); },
 };
 
 document.addEventListener("click", function (e) {
@@ -8757,6 +9802,8 @@ document.addEventListener("keydown", function (e) {
   var ep = $("chat-emoji-picker");
   if (ep && !ep.hidden) return closeReactionPicker();
   if (document.querySelector(".modal-backdrop:not([hidden])")) return closeModals();
+  if (huddleFallbackFS) return exitHuddleFullscreen();
+  if (huddleTheater) { huddleTheater = false; return updateHuddleViewButtons(); }
   closeMenus();
 });
 
@@ -8785,6 +9832,7 @@ document.addEventListener("DOMContentLoaded", function () {
     if (S.index) S.index.close();
     if (S.drafts) S.drafts.close();
     if (S.outbox) S.outbox.close();
+    if (HUDDLE && HUDDLE.getSnapshot().active) HUDDLE.leave(true);
     clearCachedAppShell();
     stopPush().catch(function () {})
       .then(function () { return Keystore.forget(S.me); })
@@ -8822,6 +9870,7 @@ document.addEventListener("DOMContentLoaded", function () {
   initInstall();
   initSearch();
   initSwitcher();
+  initHuddle();
   // Refresh DND/quiet-hours indicator and clear expired custom statuses every minute.
   setInterval(function () {
     updateMenuLabels();

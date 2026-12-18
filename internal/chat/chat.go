@@ -94,6 +94,10 @@ func (c *Chat) Channel(id, userID int64) (Channel, error) {
 	return ch, err
 }
 
+// ChannelByID returns channel id without checking a specific user's membership
+// (for internal hub broadcasts such as huddle disconnect cleanup).
+func (c *Chat) ChannelByID(id int64) (Channel, error) { return c.db.GetChannel(id) }
+
 // Channels lists the conversations userID can see, with unread counts.
 func (c *Chat) Channels(userID int64) ([]Channel, error) { return c.db.ChannelsFor(userID) }
 
