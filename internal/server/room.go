@@ -21,14 +21,14 @@ const (
 	maxDisposableRooms        = 256
 	maxPeersPerDisposableRoom = 32
 	// 8 MiB frame cap holds a 5 MiB raw image after base64 + AES-GCM + JSON overhead.
-	maxRoomFrameBytes         = 8 << 20
+	maxRoomFrameBytes = 8 << 20
 	// Hard per-client queued send budget so a slow reader can never pin unbounded RAM.
-	maxRoomClientQueuedBytes  = 16 << 20
+	maxRoomClientQueuedBytes = 16 << 20
 	// Frames larger than 256 KiB are serialized through a small semaphore and cost
 	// extra rate-limit tokens so concurrent image bursts cannot OOM a 1 GB VPS.
-	roomLargeFrameThreshold   = 256 << 10
-	maxRoomConcurrentLarge    = 4
-	roomWriteTimeout          = 10 * time.Second
+	roomLargeFrameThreshold = 256 << 10
+	maxRoomConcurrentLarge  = 4
+	roomWriteTimeout        = 10 * time.Second
 )
 
 var (
