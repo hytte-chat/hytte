@@ -24,6 +24,14 @@ func (c *Client) keyFor(chID int64, epoch int) *e2e.ChannelKey {
 	}
 	row, ok := c.st.wrapped[chID][epoch]
 	sender, sok := c.st.keyOwner[row.Sender]
+	// H-3: only unwrap shares from a pinned, approved key, and the current
+	// epoch only from a current member (or ourselves).
+	if sok && (!sender.trusted || (sender.name != c.st.me && c.st.changed[sender.name])) {
+		sok = false
+	}
+	if ch := c.st.channels[chID]; sok && ch != nil && epoch == ch.Epoch && sender.name != c.st.me && !c.st.isMember(ch, sender.name) {
+		sok = false
+	}
 	ident := c.cfg.Identity
 	c.mu.Unlock()
 	if !ok || !sok || ident == nil {
@@ -32,6 +40,12 @@ func (c *Client) keyFor(chID int64, epoch int) *e2e.ChannelKey {
 	raw, err := e2e.UnwrapChannelKey(ident.DH, sender.dh, row.Wrapped, e2e.WrapContext{
 		Channel: chID, Epoch: epoch, Sender: row.Sender, Recipient: row.Recipient,
 	})
+	// M-5: a share must match the epoch's published key commitment.
+	if err == nil && row.Commit != "" {
+		if want, cerr := e2e.ChannelKeyCommit(raw, chID, epoch); cerr != nil || want != row.Commit {
+			err = fmt.Errorf("key share does not match the epoch's commitment")
+		}
+	}
 	var key *e2e.ChannelKey
 	if err == nil {
 		key, err = e2e.DeriveChannelKey(raw)
@@ -76,6 +90,12 @@ func (c *Client) recipientsLocked(ch *Channel) []recipient {
 			continue
 		}
 		if k := u.CurrentKey(); k != nil {
+			// H-1: a bot waiting for a member's approval in a private
+			// conversation gets no new epochs from this client.
+			if u.Bot && ch.Kind != KindChannel && n != c.st.me &&
+				slices.Contains(c.st.requests, keyRequest{Channel: ch.ID, Key: k.ID}) {
+				continue
+			}
 			out = append(out, recipient{name: n, id: k.ID, dh: k.DH})
 		}
 	}
@@ -106,6 +126,10 @@ func (c *Client) rotate(chID int64) error {
 	if err != nil {
 		return err
 	}
+	commit, err := e2e.ChannelKeyCommit(raw, chID, epoch)
+	if err != nil {
+		return err
+	}
 	keys := make([]map[string]any, 0, len(recips))
 	for _, r := range recips {
 		w, err := e2e.WrapChannelKey(ident.DH, r.dh, raw, e2e.WrapContext{Channel: chID, Epoch: epoch, Sender: ident.KeyID, Recipient: r.id})
@@ -113,7 +137,7 @@ func (c *Client) rotate(chID int64) error {
 			c.logf("hytte: wrapping key for %s: %v", r.name, err)
 			continue
 		}
-		keys = append(keys, map[string]any{"epoch": epoch, "recipient": r.id, "wrapped": w})
+		keys = append(keys, map[string]any{"epoch": epoch, "recipient": r.id, "wrapped": w, "commit": commit})
 	}
 	return c.send(context.Background(), "rotateKey", map[string]any{"channel": chID, "from": from, "keys": keys})
 }
@@ -194,6 +218,9 @@ func (c *Client) readyKey(ctx context.Context, chID int64) (*e2e.ChannelKey, int
 // for them: every epoch this identity holds, wrapped for their identity.
 // Never shares with a user whose key changed without approval.
 func (c *Client) scheduleFulfil() {
+	if c.cfg.NoFulfil {
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.cfg.Identity == nil || c.cfg.Identity.KeyID == 0 {
@@ -206,7 +233,7 @@ func (c *Client) scheduleFulfil() {
 		}
 		ch := c.st.channels[r.Channel]
 		owner, ok := c.st.keyOwner[r.Key]
-		if ch == nil || !ok || len(c.st.wrapped[r.Channel]) == 0 {
+		if ch == nil || !ok || !owner.trusted || len(c.st.wrapped[r.Channel]) == 0 {
 			continue
 		}
 		u := c.st.users[owner.name]
@@ -214,6 +241,11 @@ func (c *Client) scheduleFulfil() {
 			continue
 		}
 		if !c.st.isMember(ch, owner.name) || (owner.name != c.st.me && c.st.changed[owner.name]) {
+			continue
+		}
+		// H-1: a bot in a private conversation only gets a key after a
+		// member explicitly approves it (in the web app), never automatically.
+		if u.Bot && ch.Kind != KindChannel {
 			continue
 		}
 		c.st.sharing[id] = time.Now()
@@ -230,6 +262,15 @@ func (c *Client) shareHistoryFor(chID, recipientKey int64, owner keyOwner) {
 	var epochs []int
 	for e := range c.st.wrapped[chID] {
 		epochs = append(epochs, e)
+	}
+	// H-1: bots never get history automatically, only the current epoch.
+	if u := c.st.users[owner.name]; u != nil && u.Bot {
+		epochs = nil
+		if ch := c.st.channels[chID]; ch != nil {
+			if _, ok := c.st.wrapped[chID][ch.Epoch]; ok {
+				epochs = []int{ch.Epoch}
+			}
+		}
 	}
 	ident := c.cfg.Identity
 	c.mu.Unlock()

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"html/template"
 	"log"
 	"net/http"
@@ -29,6 +30,9 @@ const (
 	roomLargeFrameThreshold = 256 << 10
 	maxRoomConcurrentLarge  = 4
 	roomWriteTimeout        = 10 * time.Second
+	// maxRoomConnsPerOwner caps one member's (or one guest IP's) open room
+	// connections, so a single person can't take all room slots (L-5).
+	maxRoomConnsPerOwner = 8
 )
 
 var (
@@ -79,13 +83,36 @@ type roomHub struct {
 	mu       sync.Mutex
 	rooms    map[string]map[*roomClient]struct{}
 	largeSem chan struct{}
+	owners   map[string]int // open connections per member / guest IP
 }
 
 func newRoomHub() *roomHub {
 	return &roomHub{
 		rooms:    make(map[string]map[*roomClient]struct{}),
 		largeSem: make(chan struct{}, maxRoomConcurrentLarge),
+		owners:   make(map[string]int),
 	}
+}
+
+// acquireOwner reserves one connection for owner; false at the cap.
+func (h *roomHub) acquireOwner(owner string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.owners[owner] >= maxRoomConnsPerOwner {
+		return false
+	}
+	h.owners[owner]++
+	return true
+}
+
+func (h *roomHub) releaseOwner(owner string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.owners[owner] <= 1 {
+		delete(h.owners, owner)
+		return
+	}
+	h.owners[owner]--
 }
 
 func newRoomPeerID() string {
@@ -299,7 +326,7 @@ func (h *roomHandlers) page(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if h.auth != nil {
-		if s, _, ok := h.auth.currentSession(r); ok && !s.IsBot && !h.auth.mfaMissing(s.ID) {
+		if s, _, ok := h.auth.currentSession(r); ok && !s.IsBot && !h.auth.mfaMissing(s) {
 			data.Username = s.Username
 		}
 	}
@@ -321,6 +348,7 @@ func (h *roomHandlers) serveWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	owner := "" // whose connection this is, for the per-owner cap
 	if pol == "members" {
 		if h.auth == nil {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -331,27 +359,43 @@ func (h *roomHandlers) serveWS(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		if s.IsBot || h.auth.mfaMissing(s.ID) {
+		if s.IsBot || h.auth.mfaMissing(s) {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
-	} else if h.auth != nil && h.auth.limiter != nil {
+		owner = fmt.Sprintf("u:%d", s.ID)
+	}
+	if h.auth != nil && h.auth.limiter != nil {
 		if !h.auth.rateLimitIP(w, r, "room-ws", 30, 10) {
 			return
 		}
+		if owner == "" {
+			owner = "ip:" + h.auth.limiter.clientIP(r)
+		}
 	}
-
-	roomID := r.URL.Query().Get("id")
-	if !roomIDRE.MatchString(roomID) {
-		http.Error(w, "invalid room id", http.StatusBadRequest)
+	if owner == "" {
+		owner = "ip:" + hostOnly(r.RemoteAddr)
+	}
+	if !h.rooms.acquireOwner(owner) {
+		http.Error(w, "too many open disposable rooms", http.StatusTooManyRequests)
 		return
 	}
+	defer h.rooms.releaseOwner(owner)
 
 	conn, err := websocket.Accept(w, r, nil)
 	if err != nil {
 		return
 	}
 	conn.SetReadLimit(maxRoomFrameBytes)
+
+	// L-10: the room id comes in the first frame, never in the URL, so it
+	// doesn't land in proxy or access logs (it is derived from the room
+	// password, and a weak password could be guessed from it offline).
+	roomID, ok := readRoomJoin(r.Context(), conn)
+	if !ok {
+		_ = conn.Close(websocket.StatusPolicyViolation, "invalid room id")
+		return
+	}
 
 	client := &roomClient{
 		id:   newRoomPeerID(),
@@ -443,4 +487,25 @@ func (h *roomHandlers) serveWS(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+}
+
+// roomJoinTimeout bounds how long a new room connection may take to say
+// which room it wants.
+const roomJoinTimeout = 10 * time.Second
+
+func readRoomJoin(ctx context.Context, conn *websocket.Conn) (string, bool) {
+	ctx, cancel := context.WithTimeout(ctx, roomJoinTimeout)
+	defer cancel()
+	_, raw, err := conn.Read(ctx)
+	if err != nil {
+		return "", false
+	}
+	var join struct {
+		Type   string `json:"type"`
+		RoomID string `json:"roomId"`
+	}
+	if json.Unmarshal(raw, &join) != nil || join.Type != "join" || !roomIDRE.MatchString(join.RoomID) {
+		return "", false
+	}
+	return join.RoomID, true
 }

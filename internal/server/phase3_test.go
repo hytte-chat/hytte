@@ -369,6 +369,23 @@ func TestPhase3BrandingInvitesAndStorage(t *testing.T) {
 		t.Fatalf("GET /brand/logo = %d ctype=%q", getLogo.Code, getLogo.Header().Get("Content-Type"))
 	}
 
+	// Invite links expire after 7 days unless "never" is asked for explicitly.
+	for _, tc := range []struct {
+		body  map[string]any
+		never bool
+	}{{map[string]any{"label": "default"}, false}, {map[string]any{"label": "forever", "neverExpire": true}, true}} {
+		rec := doJSON("POST", "/admin/invites", tc.body, true)
+		var out struct {
+			Invite db.InviteLink `json:"invite"`
+		}
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		week := time.Now().Add(7 * 24 * time.Hour).Unix()
+		if rec.Code != http.StatusCreated || (tc.never != (out.Invite.ExpiresAt == 0)) ||
+			(!tc.never && (out.Invite.ExpiresAt < week-60 || out.Invite.ExpiresAt > week+60)) {
+			t.Fatalf("invite %v = %d expires %d", tc.body, rec.Code, out.Invite.ExpiresAt)
+		}
+	}
+
 	// 2. Reusable invite link flow.
 	invRec := doJSON("POST", "/admin/invites", map[string]any{"label": "Engineers", "maxUses": 2, "ttlHours": 24}, true)
 	if invRec.Code != http.StatusCreated {

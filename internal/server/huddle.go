@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"strconv"
@@ -23,6 +24,7 @@ type HuddleConfig struct {
 	TURNEnable   bool     // Start the embedded pure-Go STUN/TURN server
 	TURNPort     int      // Embedded TURN listen port (default 3478)
 	TURNPublicIP string   // Public IP advertised by the embedded TURN server
+	TURNBind     string   // Embedded TURN listen address (default: --bind)
 	TURNRealm    string   // Embedded TURN realm (default --domain or "hytte")
 	TURNMinPort  int      // Optional UDP relay port range minimum
 	TURNMaxPort  int      // Optional UDP relay port range maximum
@@ -60,6 +62,13 @@ func (h *huddleHandlers) iceConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.IsBot {
 		jsonError(w, http.StatusForbidden, "bots cannot join huddles")
+		return
+	}
+	// Each answer mints fresh TURN credentials: cap how many a user can
+	// collect (M-3). Joining a huddle needs one.
+	if !h.auth.limiter.allow(fmt.Sprintf("huddle-ice:%d", s.ID), 10, 10) {
+		w.Header().Set("Retry-After", "60")
+		jsonError(w, http.StatusTooManyRequests, "too many requests — try again shortly")
 		return
 	}
 

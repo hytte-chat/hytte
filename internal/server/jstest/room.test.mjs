@@ -18,9 +18,10 @@ test("generateSecret produces 192-bit URL-safe random tokens", () => {
 });
 
 test("deriveRoomKeys is deterministic, domain-separated, and encrypt/decrypt round-trips", async () => {
-  const k1 = await Room.deriveRoomKeys("shared-cabin-secret-42");
-  const k2 = await Room.deriveRoomKeys("shared-cabin-secret-42");
-  const kOther = await Room.deriveRoomKeys("different-secret");
+  const o = "https://chat.example.com";
+  const k1 = await Room.deriveRoomKeys("shared-cabin-secret-42", o);
+  const k2 = await Room.deriveRoomKeys("shared-cabin-secret-42", o);
+  const kOther = await Room.deriveRoomKeys("different-secret", o);
 
   assert.match(k1.roomId, /^[0-9a-f]{32}$/);
   assert.match(k1.fingerprint, /^[0-9A-F]{4}-[0-9A-F]{4}$/);
@@ -45,4 +46,14 @@ test("sanitizeAlias strips bidi/control chars and validateImageAttachment enforc
   assert.equal(Room.validateImageAttachment("image/png", 1024), "");
   assert.match(Room.validateImageAttachment("image/svg+xml", 1024), /PNG, JPEG, GIF, or WebP/);
   assert.match(Room.validateImageAttachment("image/png", Room.MAX_IMAGE_BYTES + 1), /5 MiB/);
+});
+
+// L-10: the salt is bound to the server origin, so the same password gives
+// unrelated rooms (and keys) on different servers.
+test("deriveRoomKeys is bound to the server origin", async () => {
+  const a = await Room.deriveRoomKeys("shared-cabin-secret-42", "https://a.example");
+  const b = await Room.deriveRoomKeys("shared-cabin-secret-42", "https://b.example");
+  assert.notEqual(a.roomId, b.roomId);
+  assert.notEqual(a.fingerprint, b.fingerprint);
+  await assert.rejects(Room.deriveRoomKeys("x", ""), /address/);
 });

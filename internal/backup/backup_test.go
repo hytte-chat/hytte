@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -378,4 +379,21 @@ func rewriteArchive(t *testing.T, src string, mutate func(string, []byte) (strin
 			appendFn(tw)
 		}
 	})
+}
+
+// A small archive that expands far beyond its size (gzip bomb) is refused
+// before it fills the disk.
+func TestRestoreRefusesGzipBomb(t *testing.T) {
+	old := restoreMinBudget
+	restoreMinBudget = 1 << 20
+	t.Cleanup(func() { restoreMinBudget = old })
+	zeros := make([]byte, 8<<20) // compresses to a few KB
+	bomb := buildCustomArchive(t, func(tw *tar.Writer) {
+		_ = tw.WriteHeader(&tar.Header{Name: "uploads/" + strings.Repeat("a", 32), Mode: 0o600, Size: int64(len(zeros)), Typeflag: tar.TypeReg})
+		_, _ = tw.Write(zeros)
+	})
+	_, err := Restore(context.Background(), RestoreOptions{ArchivePath: bomb, DataDir: filepath.Join(t.TempDir(), "t")})
+	if !errors.Is(err, errRestoreTooLarge) {
+		t.Fatalf("gzip bomb: %v", err)
+	}
 }

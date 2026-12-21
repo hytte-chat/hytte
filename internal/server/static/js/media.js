@@ -117,8 +117,26 @@
     };
   }
 
+  // Attachment types shown inline. The type is the sender's claim, so only
+  // formats a browser renders as pixels or sound are listed: SVG, HTML and
+  // anything else stay a download and can never run script here.
+  var INLINE_TYPES = {
+    image: /^image\/(png|jpeg|gif|webp|avif|bmp)$/,
+    video: /^video\/(mp4|webm|ogg|quicktime)$/,
+    audio: /^audio\/(mpeg|mp3|mp4|x-m4a|aac|ogg|opus|wav|x-wav|wave|webm|flac|x-flac)$/,
+  };
+
+  // attachmentKind says how an attachment of type mime is shown: "image",
+  // "video", "audio", or "" for a plain download.
+  function attachmentKind(mime) {
+    var m = String(mime || "").toLowerCase().split(";")[0].trim();
+    for (var k in INLINE_TYPES) if (INLINE_TYPES[k].test(m)) return k;
+    return "";
+  }
+
   return {
     MAX_PREVIEWS: MAX_PREVIEWS,
+    attachmentKind: attachmentKind,
     normalize: normalize,
     youtube: youtube,
     embedURL: embedURL,

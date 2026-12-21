@@ -65,6 +65,20 @@ type Config struct {
 	UserAgent string
 	// Logf receives diagnostic messages; nil discards them.
 	Logf func(format string, args ...any)
+	// NoFulfil stops this client from sharing channel keys with members
+	// who ask for them. One-shot clients without persistent key pins (CI
+	// bots) should set it, so a fresh trust-on-first-use run never hands
+	// keys to a server-substituted identity (L-8).
+	NoFulfil bool
+	// RequireVerified drops new and edited messages whose signature doesn't
+	// verify against a pinned key of the named author, instead of passing
+	// them to Handlers.Message/Edit (with Verified=false). Bots that act on
+	// what they read should set it.
+	RequireVerified bool
+	// SeenPath, when set, persists the replay guard (envelope UUID -> first
+	// message ID and last seq) so a replayed or rolled-back message is still
+	// caught after a restart. Store it next to the pins file.
+	SeenPath string
 	// KeyWait is how long sending waits for a conversation's key to be
 	// shared with this identity (default 8s, like the browser).
 	KeyWait time.Duration
@@ -105,6 +119,9 @@ type Client struct {
 	sends    map[string]chan sendResult
 	seq      int
 	stopping bool
+
+	seenTimer *time.Timer
+	seenWrite sync.Mutex
 }
 
 // New creates a client. Call Login (password accounts) or set BotToken +
@@ -142,6 +159,9 @@ func New(cfg Config) (*Client, error) {
 		ready:   make(chan struct{}),
 		waiters: map[string]chan json.RawMessage{},
 		sends:   map[string]chan sendResult{},
+	}
+	if err := c.loadSeen(); err != nil {
+		return nil, err
 	}
 	if cfg.Session != nil {
 		if err := c.resume(cfg.Session); err != nil {

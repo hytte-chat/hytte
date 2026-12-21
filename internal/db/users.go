@@ -221,6 +221,9 @@ func setAccount(tx *sql.Tx, userID int64, a Account, authHash string, newKeys bo
 	if !newKeys {
 		return nil
 	}
+	if err := rotateForNewIdentity(tx, userID); err != nil {
+		return err
+	}
 	res, err := tx.Exec(`INSERT INTO identity_keys (user_id, dh, sign, created_at) VALUES (?, ?, ?, ?)`,
 		userID, a.PubDH, a.PubSign, time.Now().Unix())
 	if err != nil {
@@ -232,6 +235,32 @@ func setAccount(tx *sql.Tx, userID int64, a Account, authHash string, newKeys bo
 	}
 	// The old identity's recovery copy can't open the new keys.
 	_, err = tx.Exec(`UPDATE users SET identity_key_id = ?, recovery_bundle = '' WHERE id = ?`, kid, userID)
+	return err
+}
+
+// rotateForNewIdentity runs before userID gets a new identity key (L-9): if
+// they had one, every keyed channel they belong to is marked for rotation,
+// so the old (possibly compromised) identity can't read what comes next,
+// and the old identity's channel keys are dropped.
+func rotateForNewIdentity(tx *sql.Tx, userID int64) error {
+	var old sql.NullInt64
+	var bot bool
+	if err := tx.QueryRow(`SELECT identity_key_id, is_bot != 0 FROM users WHERE id = ?`, userID).Scan(&old, &bot); err != nil {
+		return err
+	}
+	if !old.Valid || old.Int64 <= 0 {
+		return nil
+	}
+	q := `UPDATE channels SET rotate_pending = 1 WHERE key_epoch > 0 AND archived = 0
+	      AND (id IN (SELECT channel_id FROM channel_members WHERE user_id = ?)`
+	if !bot {
+		q += ` OR kind = 'channel'`
+	}
+	q += `)`
+	if _, err := tx.Exec(q, userID); err != nil {
+		return err
+	}
+	_, err := tx.Exec(`DELETE FROM channel_keys WHERE recipient_key_id = ?`, old.Int64)
 	return err
 }
 

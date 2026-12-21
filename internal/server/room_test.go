@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -37,14 +38,23 @@ func newRoomTestEnv(t *testing.T) (*notifyEnv, *settingsStore, *roomHub, *httpte
 
 func dialRoomWS(t *testing.T, srv *httptest.Server, roomID, cookieTok string) (*websocket.Conn, *http.Response, error) {
 	t.Helper()
-	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/room/ws?id=" + roomID
+	// L-10: no room id in the URL; it is the first frame.
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/room/ws"
 	hdr := http.Header{}
 	if cookieTok != "" {
 		hdr.Set("Cookie", sessionCookie+"="+cookieTok)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	return websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPHeader: hdr})
+	c, resp, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPHeader: hdr})
+	if err != nil {
+		return c, resp, err
+	}
+	join, _ := json.Marshal(map[string]string{"type": "join", "roomId": roomID})
+	if err := c.Write(ctx, websocket.MessageText, join); err != nil {
+		return nil, resp, err
+	}
+	return c, resp, nil
 }
 
 func readRoomJSON(t *testing.T, c *websocket.Conn) map[string]any {
@@ -71,8 +81,15 @@ func TestDisposableRoomPoliciesAndBlindRelay(t *testing.T) {
 		t.Fatalf("expected 401 for guest under members policy, got resp=%v err=%v", resp, err)
 	}
 	// Invalid room ID rejected even for authenticated member.
-	if _, resp, err := dialRoomWS(t, srv, "not-valid-hex", e.toks["alice"]); err == nil || resp == nil || resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("expected 400 for invalid room id, got resp=%v err=%v", resp, err)
+	bad, _, err := dialRoomWS(t, srv, "not-valid-hex", e.toks["alice"])
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	rctx, rcancel := context.WithTimeout(context.Background(), 3*time.Second)
+	_, _, err = bad.Read(rctx)
+	rcancel()
+	if websocket.CloseStatus(err) != websocket.StatusPolicyViolation {
+		t.Fatalf("invalid room id: got %v, want policy-violation close", err)
 	}
 
 	// 2. Policy "off": even authenticated members get 403 on page & WS.
@@ -187,5 +204,31 @@ func TestRoomClientQueuedBytesCap(t *testing.T) {
 	}
 	if got := c.queuedBytes.Load(); got != 12<<20 {
 		t.Fatalf("queuedBytes = %d, want %d", got, 12<<20)
+	}
+}
+
+// L-5: one member can't hold every room slot.
+func TestRoomConnectionsCappedPerOwner(t *testing.T) {
+	e, _, _, srv := newRoomTestEnv(t)
+	var conns []*websocket.Conn
+	for i := 0; i < maxRoomConnsPerOwner; i++ {
+		c, _, err := dialRoomWS(t, srv, fmt.Sprintf("%032x", i), e.toks["alice"])
+		if err != nil {
+			t.Fatalf("conn %d: %v", i, err)
+		}
+		readRoomJSON(t, c)
+		conns = append(conns, c)
+	}
+	if _, resp, err := dialRoomWS(t, srv, fmt.Sprintf("%032x", 99), e.toks["alice"]); err == nil || resp == nil || resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("conn over the cap: resp=%v err=%v", resp, err)
+	}
+	// Someone else still gets in.
+	if c, _, err := dialRoomWS(t, srv, fmt.Sprintf("%032x", 99), e.toks["bob"]); err != nil {
+		t.Fatalf("other member blocked: %v", err)
+	} else {
+		c.CloseNow()
+	}
+	for _, c := range conns {
+		c.CloseNow()
 	}
 }

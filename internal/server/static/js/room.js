@@ -10,7 +10,9 @@
 
   var te = new TextEncoder();
   var td = new TextDecoder();
-  var ROOM_SALT = te.encode("hytte/disposable-room/v1");
+  // L-10: the Argon2id salt is bound to this server's origin, so a password
+  // table precomputed for one hytte server is useless on any other.
+  var ROOM_SALT_PREFIX = "hytte/disposable-room/v2|";
   var ROOM_KDF = { m: 65536, t: 3, p: 1 };
   var MAX_IMAGE_BYTES = 5 * 1024 * 1024;
   var MAX_MESSAGES_IN_DOM = 200;
@@ -90,15 +92,22 @@
   //   - roomId: 32-char lowercase hex sent to the blind-relay server (reveals nothing about secret/encKey)
   //   - encKey: 256-bit AES-GCM CryptoKey that never leaves the browser
   //   - fingerprint: XXXX-XXXX verification code so participants confirm identical key derivation
-  async function deriveRoomKeys(secret) {
+  async function roomSalt(origin) {
+    var digest = await getSubtle().digest("SHA-256", te.encode(ROOM_SALT_PREFIX + String(origin || "")));
+    return new Uint8Array(digest);
+  }
+
+  async function deriveRoomKeys(secret, origin) {
     var clean = String(secret || "");
     if (!clean) throw new Error("A room password is required.");
+    if (origin === undefined) origin = root.location && root.location.origin;
+    if (!origin) throw new Error("The room needs the server's address.");
     var subtle = getSubtle();
     var master;
     if (root.hashwasm && typeof root.hashwasm.argon2id === "function") {
       master = await root.hashwasm.argon2id({
         password: clean,
-        salt: ROOM_SALT,
+        salt: await roomSalt(origin),
         parallelism: ROOM_KDF.p,
         iterations: ROOM_KDF.t,
         memorySize: ROOM_KDF.m,
@@ -109,9 +118,9 @@
       throw new Error("Argon2id WASM module failed to load.");
     }
     var parts = await Promise.all([
-      hkdfBytes(master, "hytte/room/id/v1", 16),
-      hkdfBytes(master, "hytte/room/enc/v1", 32),
-      hkdfBytes(master, "hytte/room/fp/v1", 4),
+      hkdfBytes(master, "hytte/room/id/v2", 16),
+      hkdfBytes(master, "hytte/room/enc/v2", 32),
+      hkdfBytes(master, "hytte/room/fp/v2", 4),
     ]);
     var encKey = await subtle.importKey("raw", parts[1], { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
     var fpHex = toHex(parts[2]).toUpperCase();
@@ -339,7 +348,8 @@
         try { history.replaceState(null, "", "/room#" + encodeURIComponent(cleanSecret)); } catch (_) {}
 
         var proto = location.protocol === "https:" ? "wss:" : "ws:";
-        var ws = new WebSocket(proto + "//" + location.host + "/room/ws?id=" + keys.roomId);
+        // The room id goes in the first frame, never in the URL (L-10).
+        var ws = new WebSocket(proto + "//" + location.host + "/room/ws");
 
         active = {
           secret: cleanSecret,
@@ -362,6 +372,7 @@
         msgInput.focus();
 
         ws.onopen = function () {
+          ws.send(JSON.stringify({ type: "join", roomId: keys.roomId }));
           sendEncrypted("relay", { k: "join", name: cleanAlias }).catch(function () {});
         };
 

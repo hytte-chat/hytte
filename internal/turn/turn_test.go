@@ -43,26 +43,57 @@ func TestGenerateCredentialMatchesPionAuthHandler(t *testing.T) {
 	}
 }
 
-func TestSafePermissionHandler(t *testing.T) {
+func testGuard(relay string, self ...string) *permissionGuard {
+	g := newPermissionGuard(net.ParseIP(relay))
+	g.listIPs = func() ([]net.Addr, error) {
+		var out []net.Addr
+		for _, s := range append([]string{"127.0.0.1/8", "::1/128"}, self...) {
+			ip, n, _ := net.ParseCIDR(s)
+			n.IP = ip
+			out = append(out, n)
+		}
+		return out, nil
+	}
+	return g
+}
+
+// M-3 (audit-artefacts turn PoC): relaying into the host's networks.
+func TestPermissionGuard(t *testing.T) {
 	remote := &net.UDPAddr{IP: net.ParseIP("198.51.100.10"), Port: 40000}
 	local := &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 40000}
+	g := testGuard("8.8.4.4", "10.0.0.5/24", "172.17.0.1/16", "8.8.4.4/32", "8.8.8.200/24")
 
-	// Remote client cannot relay to metadata, loopback, multicast, or unspecified.
-	for _, blocked := range []string{"169.254.169.254", "127.0.0.1", "::1", "0.0.0.0", "224.0.0.1", "fe80::1"} {
-		if safePermissionHandler(remote, net.ParseIP(blocked)) {
-			t.Errorf("remote client should not be allowed to relay to %s", blocked)
+	for _, blocked := range []string{
+		"169.254.169.254", "127.0.0.1", "::1", "0.0.0.0", "224.0.0.1", "fe80::1",
+		"10.0.0.1", "192.168.1.1", "172.17.0.2", "fd00::1", "100.64.0.1", // private / ULA / CGNAT
+		"64:ff9b::a00:1", "::ffff:10.0.0.1", "2002:a00:1::", // embedded private IPv4
+		"203.0.113.5", "240.0.0.1", // reserved
+		"8.8.8.200", // another address of this host
+	} {
+		if g.allow(remote, net.ParseIP(blocked)) {
+			t.Errorf("remote client may relay to %s", blocked)
 		}
 	}
-	// Remote client CAN relay to normal unicast peers.
-	if !safePermissionHandler(remote, net.ParseIP("203.0.113.5")) {
-		t.Error("remote client should be allowed to relay to public peer IP")
+	for _, ok := range []string{"8.8.8.8", "1.1.1.1", "2606:4700::1111", "8.8.4.4" /* relay↔relay */} {
+		if !g.allow(remote, net.ParseIP(ok)) {
+			t.Errorf("remote client should relay to %s", ok)
+		}
 	}
-	// Loopback client can relay to loopback (local dev/tests), still blocked from metadata.
-	if !safePermissionHandler(local, net.ParseIP("127.0.0.1")) {
-		t.Error("loopback client should be allowed to relay to loopback")
+	if !g.allow(local, net.ParseIP("127.0.0.1")) {
+		t.Error("loopback client should relay to loopback")
 	}
-	if safePermissionHandler(local, net.ParseIP("169.254.169.254")) {
-		t.Error("loopback client should still be blocked from link-local metadata")
+	if g.allow(local, net.ParseIP("169.254.169.254")) || g.allow(local, net.ParseIP("10.0.0.1")) {
+		t.Error("loopback client reached metadata / private range")
+	}
+
+	// LAN-only deployment: private peers are where the clients are, but the
+	// host itself and metadata stay off limits.
+	lan := testGuard("192.168.1.10", "192.168.1.10/24")
+	if !lan.allow(remote, net.ParseIP("192.168.1.20")) || !lan.allow(remote, net.ParseIP("192.168.1.10")) {
+		t.Error("LAN deployment should relay between LAN peers")
+	}
+	if lan.allow(remote, net.ParseIP("169.254.169.254")) || lan.allow(remote, net.ParseIP("127.0.0.1")) {
+		t.Error("LAN deployment reached metadata / loopback")
 	}
 }
 

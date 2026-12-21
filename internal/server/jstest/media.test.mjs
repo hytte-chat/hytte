@@ -45,3 +45,15 @@ test("links outside code, images separately", () => {
   assert.deepEqual(Media.extractLinks("no links here").links, []);
   assert.deepEqual(Media.extractLinks("ftp://x.example/ javascript:alert(1)").links, []);
 });
+
+test("attachmentKind: only playable/raster types render inline", () => {
+  const k = Media.attachmentKind;
+  assert.equal(k("image/png"), "image");
+  assert.equal(k("video/mp4"), "video");
+  assert.equal(k("VIDEO/WebM; codecs=vp9"), "video");
+  assert.equal(k("audio/mpeg"), "audio");
+  assert.equal(k("audio/x-m4a"), "audio");
+  for (const bad of ["image/svg+xml", "text/html", "video/x-evil", "application/pdf", "", undefined, "audio/mpeg\nx", "javascript:alert(1)"]) {
+    assert.equal(k(bad), "", String(bad));
+  }
+});

@@ -87,12 +87,10 @@ type Profile struct {
 	LinkPreviews bool   `json:"linkPreviews"`
 }
 
-func cleanField(label, s string, max int) (string, error) {
-	if !utf8.ValidString(s) {
-		return "", fmt.Errorf("%w: %s is not valid text", ErrBadProfile, label)
-	}
-	// I-7: strip Unicode format (bidi overrides, zero-width chars) and control
-	// characters, and normalize all Unicode whitespace to single ASCII spaces.
+// cleanInlineText strips Unicode format (bidi overrides, zero-width chars) and
+// control characters (C0/C1, including ESC/BEL/DEL) and normalizes all Unicode
+// whitespace to single ASCII spaces.
+func cleanInlineText(s string) string {
 	var stripped strings.Builder
 	stripped.Grow(len(s))
 	for _, r := range s {
@@ -108,7 +106,14 @@ func cleanField(label, s string, max int) (string, error) {
 		}
 		stripped.WriteRune(r)
 	}
-	s = strings.Join(strings.Fields(stripped.String()), " ")
+	return strings.Join(strings.Fields(stripped.String()), " ")
+}
+
+func cleanField(label, s string, max int) (string, error) {
+	if !utf8.ValidString(s) {
+		return "", fmt.Errorf("%w: %s is not valid text", ErrBadProfile, label)
+	}
+	s = cleanInlineText(s)
 	if strings.HasPrefix(strings.ToLower(s), DeletedPrefix) {
 		return "", fmt.Errorf("%w: %s uses a reserved prefix", ErrBadProfile, label)
 	}

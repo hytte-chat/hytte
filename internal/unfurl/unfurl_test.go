@@ -349,32 +349,45 @@ func TestProxy(t *testing.T) {
 		return w
 	}
 
-	w := get(s.ProxyURL(srv.URL + "/img.png"))
+	pu := func(u string) string { return s.ProxyURLFor(1, u, time.Minute) }
+	w := get(pu(srv.URL + "/img.png"))
 	if w.Code != 200 || w.Header().Get("Content-Type") != "image/png" || w.Header().Get("X-Content-Type-Options") != "nosniff" ||
 		!strings.HasPrefix(w.Body.String(), "\x89PNG") {
 		t.Errorf("image: %d %v %q", w.Code, w.Header(), w.Body.String())
 	}
-	tampered := strings.Replace(s.ProxyURL(srv.URL+"/img.png"), "img.png", "page.html", 1)
+	tampered := strings.Replace(pu(srv.URL+"/img.png"), "img.png", "page.html", 1)
 	if w := get(tampered); w.Code != 403 {
 		t.Errorf("tampered URL: %d", w.Code)
 	}
 	if w := get(ProxyPath + "?u=" + url.QueryEscape(srv.URL+"/img.png")); w.Code != 403 {
 		t.Errorf("unsigned URL: %d", w.Code)
 	}
-	if w := get(s.ProxyURL(srv.URL + "/page.html")); w.Code != 415 {
+	if w := get(pu(srv.URL + "/page.html")); w.Code != 415 {
 		t.Errorf("HTML through the proxy: %d", w.Code)
 	}
-	if w := get(s.ProxyURL(srv.URL + "/big.png")); w.Code != 413 {
+	if w := get(pu(srv.URL + "/big.png")); w.Code != 413 {
 		t.Errorf("oversized image: %d", w.Code)
 	}
-	w = get(s.ProxyURL(srv.URL+"/v.mp4"), "Range", "bytes=2-5")
+	w = get(pu(srv.URL+"/v.mp4"), "Range", "bytes=2-5")
 	if w.Code != 206 || w.Body.String() != "2345" || w.Header().Get("Content-Type") != "video/mp4" || w.Header().Get("Content-Range") != "bytes 2-5/10" {
 		t.Errorf("video range: %d %q %v", w.Code, w.Body.String(), w.Header())
 	}
 
+	// Legacy non-expiring v1 links and other users' links are refused.
+	v1 := ProxyPath + "?u=" + url.QueryEscape(srv.URL+"/img.png") + "&s=AAAAAAAAAAAAAAAAAAAAAAAA"
+	if w := get(v1); w.Code != 403 {
+		t.Errorf("v1 link: %d", w.Code)
+	}
+	if w := get(s.ProxyURLFor(2, srv.URL+"/img.png", time.Minute)); w.Code != 403 {
+		t.Errorf("other user's link: %d", w.Code)
+	}
+	if w := get(s.ProxyURLFor(1, srv.URL+"/img.png", -time.Minute)); w.Code != 403 {
+		t.Errorf("expired link: %d", w.Code)
+	}
+
 	// With the guard on, a signed URL to a private address is still refused.
 	s.Fetch.AllowPrivate = false
-	if w := get(s.ProxyURL(srv.URL + "/img.png")); w.Code != 403 {
+	if w := get(pu(srv.URL + "/img.png")); w.Code != 403 {
 		t.Errorf("private address via proxy: %d", w.Code)
 	}
 }

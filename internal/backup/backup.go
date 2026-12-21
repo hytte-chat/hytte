@@ -384,12 +384,38 @@ func Verify(ctx context.Context, archivePath string) (*Manifest, error) {
 	return extractAndVerify(ctx, archivePath, stageDir)
 }
 
+// Restore extraction limits (Info DoS): a small gzip bomb must not fill
+// the disk. Real backups are mostly SQLite plus already-compressed media,
+// so they expand far less than restoreMaxRatio.
+const (
+	restoreMaxFiles    = 1_000_000
+	restoreMaxRatio    = 50 // up to 50× the archive size…
+	errRestoreTooLarge = restoreError("backup archive expands to more than allowed; it may be corrupt or malicious")
+)
+
+// restoreMinBudget is always allowed (4 GiB; a variable for tests).
+var restoreMinBudget int64 = 4 << 30
+
+type restoreError string
+
+func (e restoreError) Error() string { return string(e) }
+
+func restoreBudget(archiveSize int64) int64 {
+	return max(restoreMinBudget, archiveSize*restoreMaxRatio)
+}
+
 func extractAndVerify(ctx context.Context, archivePath, stageDir string) (*Manifest, error) {
 	archFile, err := os.Open(archivePath)
 	if err != nil {
 		return nil, fmt.Errorf("opening backup archive: %w", err)
 	}
 	defer archFile.Close()
+	fi, err := archFile.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("opening backup archive: %w", err)
+	}
+	budget := restoreBudget(fi.Size())
+	files := 0
 
 	gzr, err := gzip.NewReader(archFile)
 	if err != nil {
@@ -434,6 +460,9 @@ func extractAndVerify(ctx context.Context, archivePath, stageDir string) (*Manif
 			return nil, fmt.Errorf("duplicate archive entry %q", clean)
 		}
 		seen[clean] = true
+		if files++; files > restoreMaxFiles || hdr.Size < 0 || hdr.Size > budget {
+			return nil, errRestoreTooLarge
+		}
 
 		if clean == "manifest.json" {
 			if hdr.Size > maxManifestSize {
@@ -459,7 +488,13 @@ func extractAndVerify(ctx context.Context, archivePath, stageDir string) (*Manif
 			return nil, fmt.Errorf("extracting %s: %w", clean, err)
 		}
 		h := sha256.New()
-		n, copyErr := io.Copy(io.MultiWriter(dst, h), tr)
+		// Copy at most the remaining budget (+1 to notice going over),
+		// whatever the header claims.
+		n, copyErr := io.Copy(io.MultiWriter(dst, h), io.LimitReader(tr, budget+1))
+		if copyErr == nil && n > budget {
+			copyErr = errRestoreTooLarge
+		}
+		budget -= n
 		syncErr := dst.Sync()
 		closeErr := dst.Close()
 		if copyErr != nil {

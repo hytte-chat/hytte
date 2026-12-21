@@ -292,7 +292,7 @@ func (d *DB) CreateChannel(nc NewChannel, creator int64) (Channel, error) {
 	res, err := tx.Exec(`
 		INSERT INTO channels (name, kind, topic, created_by, created_at)
 		VALUES (?, ?, ?, ?, ?)`,
-		nc.Name, nc.Kind, truncate(nc.Topic, 250), creator, time.Now().Unix())
+		nc.Name, nc.Kind, truncate(cleanInlineText(nc.Topic), 250), creator, time.Now().Unix())
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
 			return Channel{}, ErrChannelExists
@@ -397,7 +397,7 @@ func (d *DB) RemoveMember(channelID, userID int64) error {
 
 // SetTopic changes a channel's topic.
 func (d *DB) SetTopic(channelID int64, topic string) error {
-	_, err := d.sql.Exec(`UPDATE channels SET topic = ? WHERE id = ?`, truncate(strings.TrimSpace(topic), 250), channelID)
+	_, err := d.sql.Exec(`UPDATE channels SET topic = ? WHERE id = ?`, truncate(cleanInlineText(topic), 250), channelID)
 	return err
 }
 

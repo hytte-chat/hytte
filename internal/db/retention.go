@@ -70,12 +70,23 @@ func (d *DB) PruneExpiredMessages(now time.Time) ([]PrunedChannel, error) {
 		if err != nil {
 			return results, err
 		}
+		// Reports keep no copy of what disappears: the ciphertext snapshot
+		// always goes; a resolved report loses the text too (an open one
+		// keeps what the reporter chose to show the admins until resolved).
+		if _, err := tx.Exec(`
+			UPDATE reports SET envelope = '',
+				content = CASE WHEN resolved_at IS NULL THEN content ELSE '' END
+			WHERE message_id IN (SELECT id FROM messages WHERE channel_id = ? AND created_at < ?)`,
+			t.id, cutoffMs); err != nil {
+			tx.Rollback()
+			return results, err
+		}
+		// L-13: pinned messages disappear too (their pins cascade).
 		res, err := tx.Exec(`
 			DELETE FROM messages
 			WHERE channel_id = ?
-			  AND created_at < ?
-			  AND id NOT IN (SELECT message_id FROM channel_pins WHERE channel_id = ?)`,
-			t.id, cutoffMs, t.id,
+			  AND created_at < ?`,
+			t.id, cutoffMs,
 		)
 		if err != nil {
 			tx.Rollback()

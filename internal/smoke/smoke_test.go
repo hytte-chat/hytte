@@ -14,6 +14,8 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -125,6 +127,14 @@ func (b *browser) post(t *testing.T, text string) {
 	b.do(t, "post", chromedp.SendKeys(chromedp.CSS(`#composer-main textarea`), text+kb.Enter))
 }
 
+// waitJS waits until the JavaScript expression js is true.
+func (b *browser) waitJS(t *testing.T, step, js string) {
+	t.Helper()
+	if _, err := chromedp.Run(b.ctx, chromedp.Poll[bool](js, chromedp.WithPollingTimeout(30*time.Second))); err != nil {
+		t.Fatalf("%s: %s: %v (page errors: %v)", b.name, step, err, b.errors())
+	}
+}
+
 // waitText waits until a rendered message body contains text.
 func (b *browser) waitText(t *testing.T, text string) {
 	t.Helper()
@@ -157,6 +167,58 @@ func TestTwoBrowsersChat(t *testing.T) {
 	locked, err := chromedp.Run(bob.ctx, chromedp.Evaluate[bool](`document.querySelector(".chat-locked") !== null`))
 	if err != nil || locked {
 		t.Errorf("a message stayed locked (key not shared): %v", err)
+	}
+	for _, b := range []*browser{alice, bob} {
+		if errs := b.errors(); len(errs) > 0 {
+			t.Errorf("%s: JavaScript errors: %v", b.name, errs)
+		}
+	}
+}
+
+// Video and audio attachments play inline: alice uploads an encrypted
+// WebM and WAV; bob's browser shows play cards, and pressing one fetches,
+// decrypts and plays the file in the browser's own player.
+func TestMediaAttachmentsPlayInline(t *testing.T) {
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("needs ffmpeg to make test media")
+	}
+	dir := t.TempDir()
+	video := filepath.Join(dir, "clip.webm")
+	audio := filepath.Join(dir, "tone.wav")
+	for _, args := range [][]string{
+		{"-f", "lavfi", "-i", "testsrc=duration=1:size=160x120:rate=10", "-c:v", "libvpx", "-y", video},
+		{"-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-y", audio},
+	} {
+		if out, err := exec.Command(ffmpeg, append([]string{"-loglevel", "error"}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("ffmpeg: %v: %s", err, out)
+		}
+	}
+
+	base := startServer(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+	alice := newBrowser(t, ctx, "alice")
+	bob := newBrowser(t, ctx, "bob")
+	alice.register(t, base, "alice")
+	bob.register(t, base, "bob")
+	alice.post(t, "key warm-up")
+	bob.waitText(t, "key warm-up")
+
+	alice.do(t, "attach", chromedp.SetUploadFiles(chromedp.CSS(`#file-input`), []string{video, audio}))
+	alice.waitJS(t, "upload", `document.querySelectorAll("#composer-main .chat-attachment").length === 2 && !document.querySelector("#composer-main .chat-attachment.uploading")`)
+	alice.post(t, "media test")
+	bob.waitText(t, "media test")
+
+	for _, kind := range []string{"video", "audio"} {
+		start := fmt.Sprintf(`.chat-media-%s .chat-media-start`, kind)
+		bob.do(t, "play "+kind, chromedp.WaitVisible(chromedp.CSS(start)), chromedp.Click(chromedp.CSS(start)))
+		bob.waitJS(t, kind+" loaded", fmt.Sprintf(`(function () { var p = document.querySelector("%s.chat-%s"); return !!p && p.readyState >= 1 && p.duration > 0.5 && p.src.indexOf("blob:") === 0; })()`, kind, kind))
+	}
+	// The original file is still one click away.
+	n, err := chromedp.Run(bob.ctx, chromedp.Evaluate[int](`document.querySelectorAll(".chat-media-save").length`))
+	if err != nil || n != 2 {
+		t.Errorf("download buttons: %d, %v", n, err)
 	}
 	for _, b := range []*browser{alice, bob} {
 		if errs := b.errors(); len(errs) > 0 {

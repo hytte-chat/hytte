@@ -37,6 +37,9 @@ type profileView struct {
 // upload/removal, and avatar serving (Phase 6 + FEAT-SMTP). Profiles and
 // avatars are server metadata and stay unencrypted; email addresses are private
 // to the user and server admins.
+// errNoMailOrigin: verification links need a fixed public address (L-4).
+const errNoMailOrigin = "verification emails need the server's public address: start hytte with --domain (or --tunnel)"
+
 func profileRoutes(mux *http.ServeMux, auth *authHandlers, database *db.DB, mailer *mailStore, avatarDir string, profileChanged func(int64), verifyURL func(r *http.Request, token string) string) {
 	notify := func(userID int64) {
 		if profileChanged != nil {
@@ -128,7 +131,9 @@ func profileRoutes(mux *http.ServeMux, auth *authHandlers, database *db.DB, mail
 			}
 			if changed && newEmail != "" && mailer != nil && mailer.configured() && verifyURL != nil {
 				tok, addr, err := database.NewEmailVerifyToken(s.ID)
-				if err != nil {
+				if verifyURL(r, "") == "" {
+					emailErr = errNoMailOrigin
+				} else if err != nil {
 					log.Printf("Creating verification token for %s: %v", s.Username, err)
 					emailErr = "could not create verification link"
 				} else if err := mailer.sendVerifyEmail(r.Context(), addr, s.Username, verifyURL(r, tok)); err != nil {
@@ -172,6 +177,10 @@ func profileRoutes(mux *http.ServeMux, auth *authHandlers, database *db.DB, mail
 			jsonError(w, http.StatusBadRequest, "email delivery (SMTP) is not configured on this server")
 			return
 		}
+		if verifyURL(r, "") == "" {
+			jsonError(w, http.StatusBadRequest, errNoMailOrigin)
+			return
+		}
 		if auth.limiter != nil && !auth.limiter.allow(fmt.Sprintf("email-verify:%d", s.ID), 5, 3) {
 			jsonError(w, http.StatusTooManyRequests, "too many verification emails — wait a minute and try again")
 			return
@@ -193,6 +202,10 @@ func profileRoutes(mux *http.ServeMux, auth *authHandlers, database *db.DB, mail
 	mux.HandleFunc("POST /profile/avatar", func(w http.ResponseWriter, r *http.Request) {
 		s, _, ok := auth.session(w, r)
 		if !ok {
+			return
+		}
+		if auth.limiter != nil && !auth.limiter.allow(fmt.Sprintf("avatar:%d", s.ID), 6, 3) {
+			jsonError(w, http.StatusTooManyRequests, "too many avatar changes — wait a minute")
 			return
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, maxAvatarBytes+(64<<10))

@@ -233,21 +233,10 @@ func cacheKey(u string) string {
 	return hex.EncodeToString(h[:])
 }
 
-func (s *Service) sig(u string) string {
-	m := hmac.New(sha256.New, s.key)
-	m.Write([]byte("hytte/media/v1|" + u))
-	return base64.RawURLEncoding.EncodeToString(m.Sum(nil)[:18])
-}
-
 func (s *Service) sigV2(userID, exp int64, u string) string {
 	m := hmac.New(sha256.New, s.key)
 	m.Write([]byte("hytte/media/v2|" + strconv.FormatInt(userID, 10) + "|" + strconv.FormatInt(exp, 10) + "|" + u))
 	return base64.RawURLEncoding.EncodeToString(m.Sum(nil)[:18])
-}
-
-// ProxyURL is the legacy v1 signed proxy path for a media URL.
-func (s *Service) ProxyURL(u string) string {
-	return ProxyPath + "?u=" + url.QueryEscape(u) + "&s=" + s.sig(u)
 }
 
 // ProxyURLFor returns a short-lived, user-bound signed proxy URL (HYT-10).
@@ -265,16 +254,14 @@ func (s *Service) verifyProxy(q url.Values, userID int64) bool {
 	if raw == "" || got == "" {
 		return false
 	}
-	if uidStr, expStr := q.Get("uid"), q.Get("exp"); uidStr != "" || expStr != "" {
-		uid, err1 := strconv.ParseInt(uidStr, 10, 64)
-		exp, err2 := strconv.ParseInt(expStr, 10, 64)
-		if err1 != nil || err2 != nil || uid != userID || time.Now().Unix() > exp {
-			return false
-		}
-		return hmac.Equal([]byte(got), []byte(s.sigV2(uid, exp, raw)))
+	// Only short-lived, user-bound v2 signatures: the old v1 ones never
+	// expired and worked for anyone holding the link.
+	uid, err1 := strconv.ParseInt(q.Get("uid"), 10, 64)
+	exp, err2 := strconv.ParseInt(q.Get("exp"), 10, 64)
+	if err1 != nil || err2 != nil || uid != userID || time.Now().Unix() > exp {
+		return false
 	}
-	// Legacy v1 fallback so historical encrypted video previews keep playing.
-	return hmac.Equal([]byte(got), []byte(s.sig(raw)))
+	return hmac.Equal([]byte(got), []byte(s.sigV2(uid, exp, raw)))
 }
 
 func (s *Service) acquireStream(ctx context.Context, userID int64) (func(), bool) {

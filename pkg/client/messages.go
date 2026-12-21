@@ -50,7 +50,7 @@ func (c *Client) open(w wireMessage) *Message {
 	owner, ok := c.st.keyOwner[env.K]
 	c.mu.Unlock()
 	signPub := ""
-	if ok && owner.name == w.Author {
+	if ok && owner.trusted && owner.name == w.Author {
 		signPub = owner.sign
 	}
 	dm, err := e2e.DecryptMessage(e2e.DecryptParams{Content: w.Content, Key: key, Channel: w.Channel, Parent: w.Parent, SignPub: signPub})
@@ -62,11 +62,8 @@ func (c *Client) open(w wireMessage) *Message {
 	m.UUID, m.Seq, m.Verified = dm.UUID, dm.Seq, dm.Verified
 	if dm.UUID != "" {
 		c.mu.Lock()
-		prev, seen := c.st.seen[dm.UUID]
-		if seen && (prev.id != w.ID || dm.Seq < prev.seq) {
+		if !c.checkSeenLocked(dm.UUID, w.ID, dm.Seq) {
 			m.Verified = false
-		} else if !seen || dm.Seq >= prev.seq {
-			c.st.seen[dm.UUID] = seenUUID{id: w.ID, seq: dm.Seq}
 		}
 		c.mu.Unlock()
 	}
@@ -401,6 +398,16 @@ func (c *Client) SendFile(ctx context.Context, channel int64, name string, data 
 
 // Download fetches and decrypts an attachment.
 func (c *Client) Download(ctx context.Context, a e2e.Attachment) ([]byte, error) {
+	return c.DownloadLimit(ctx, a, 1<<30)
+}
+
+// ErrDownloadTooLarge: the server sent more than DownloadLimit allows.
+var ErrDownloadTooLarge = errors.New("attachment is larger than allowed")
+
+// DownloadLimit is Download reading at most max bytes of ciphertext: use it
+// when the plaintext size is known (a preview), so a server can't make the
+// client buffer far more than the message declared.
+func (c *Client) DownloadLimit(ctx context.Context, a e2e.Attachment, max int64) ([]byte, error) {
 	if !uploadURLRE.MatchString(a.URL) {
 		return nil, fmt.Errorf("not a hytte upload URL: %q", a.URL)
 	}
@@ -414,9 +421,12 @@ func (c *Client) Download(ctx context.Context, a e2e.Attachment) ([]byte, error)
 		return nil, err
 	}
 	defer resp.Body.Close()
-	ct, err := io.ReadAll(io.LimitReader(resp.Body, 1<<30))
+	ct, err := io.ReadAll(io.LimitReader(resp.Body, max+1))
 	if err != nil {
 		return nil, err
+	}
+	if int64(len(ct)) > max {
+		return nil, ErrDownloadTooLarge
 	}
 	return e2e.DecryptFile(a.Key, ct)
 }

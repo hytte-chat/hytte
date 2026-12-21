@@ -18,7 +18,17 @@ type Session struct {
 	CSRFToken string
 	ExpiresAt int64
 	IsBot     bool
+	// AuthMethod is how the session signed in: AuthLocal, AuthOIDC or
+	// AuthPasskey (M-2).
+	AuthMethod string
 }
+
+// Session auth methods.
+const (
+	AuthLocal   = "local"
+	AuthOIDC    = "oidc"
+	AuthPasskey = "passkey"
+)
 
 func randomHex(n int) (string, error) {
 	b := make([]byte, n)
@@ -57,6 +67,17 @@ func (d *DB) CreateSession(userID int64) (token string, err error) {
 // CreateSessionWithMeta starts a session for userID recording its User-Agent
 // and timestamps for the Active Sessions UI (Phase 3.1).
 func (d *DB) CreateSessionWithMeta(userID int64, userAgent string) (token string, err error) {
+	return d.CreateSessionWithMethod(userID, userAgent, AuthLocal)
+}
+
+// CreateSessionWithMethod is CreateSessionWithMeta recording how the session
+// signed in (AuthLocal, AuthOIDC or AuthPasskey).
+func (d *DB) CreateSessionWithMethod(userID int64, userAgent, method string) (token string, err error) {
+	switch method {
+	case AuthLocal, AuthOIDC, AuthPasskey:
+	default:
+		return "", errors.New("unknown session auth method")
+	}
 	token, err = randomHex(32)
 	if err != nil {
 		return "", err
@@ -79,9 +100,9 @@ func (d *DB) CreateSessionWithMeta(userID int64, userAgent string) (token string
 		return "", err
 	}
 	_, err = d.sql.Exec(
-		`INSERT INTO sessions (token_hash, user_id, csrf_token, expires_at, id, user_agent, created_at, last_seen_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		hashToken(token), userID, csrf, now.Add(SessionTTL).Unix(), sid, userAgent, nowUnix, nowUnix,
+		`INSERT INTO sessions (token_hash, user_id, csrf_token, expires_at, id, user_agent, created_at, last_seen_at, auth_method)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		hashToken(token), userID, csrf, now.Add(SessionTTL).Unix(), sid, userAgent, nowUnix, nowUnix, method,
 	)
 	if err != nil {
 		return "", err
@@ -165,11 +186,11 @@ func (d *DB) ValidateSession(token string) (Session, error) {
 	}
 	var s Session
 	err := d.sql.QueryRow(`
-		SELECT u.id, u.username, s.csrf_token, s.expires_at
+		SELECT u.id, u.username, s.csrf_token, s.expires_at, s.auth_method
 		FROM sessions s JOIN users u ON u.id = s.user_id
 		WHERE s.token_hash = ? AND s.expires_at > ? AND u.disabled = 0`,
 		hashToken(token), time.Now().Unix(),
-	).Scan(&s.ID, &s.Username, &s.CSRFToken, &s.ExpiresAt)
+	).Scan(&s.ID, &s.Username, &s.CSRFToken, &s.ExpiresAt, &s.AuthMethod)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Session{}, ErrNotFound
 	}

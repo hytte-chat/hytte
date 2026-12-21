@@ -8,6 +8,15 @@ automatically.
 
 ## [Unreleased]
 
+### Added
+- **Inline video and audio attachments (web):** Encrypted video (MP4, WebM, MOV) and audio (MP3, M4A, AAC, Ogg/Opus, WAV, FLAC, WebM) attachments get an in-chat player. Nothing is fetched until you press play; the file is then decrypted in the browser and played from a `blob:` URL, with a download button alongside.
+
+### Security
+- Fixes for the findings of the December 2026 security audit: end-to-end key pinning and key commitments, admin access to private channels, SSO/MFA enforcement, proxy header trust, TURN relay restrictions, self-update rollback protection, and resource limits. Bot accounts can no longer vote in polls.
+
+### Upgrading
+- `--tunnel` now binds to 127.0.0.1 unless `--bind` is set. Verification emails need `--domain` or an active tunnel. Invites created through the API without a lifetime expire after 7 days. Disposable rooms created before this version can't be rejoined. hytte-tui and hytte-bot need the matching new release.
+
 ## [1.1.0] - 2026-12-18
 
 ### Added

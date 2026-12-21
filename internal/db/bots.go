@@ -17,6 +17,9 @@ var (
 	ErrNotBot       = errors.New("account is not a bot")
 	ErrBadBotToken  = errors.New("invalid or revoked bot token")
 	ErrBotKeysExist = errors.New("bot already has registered E2E identity keys")
+	// ErrNotChannelMember: an admin tried to add a bot to a private channel
+	// they aren't a member of (H-1: admins can't read private channels).
+	ErrNotChannelMember = errors.New("only members of a private channel can add a bot to it")
 )
 
 // BotTokenInfo summarizes one scoped bearer token belonging to a bot account.
@@ -63,6 +66,8 @@ func (d *DB) IsBot(userID int64) (bool, error) {
 
 // CreateBot creates a new bot user (never admin/owner), assigns it to the
 // requested public/private channels, and issues an initial scoped bearer token.
+// When createdBy > 0 (an admin over HTTP), private channels require createdBy
+// to be a member; createdBy == 0 is the server owner's CLI.
 func (d *DB) CreateBot(username, fullName, tokenName string, createdBy int64, channelIDs []int64) (User, string, BotTokenInfo, error) {
 	username = strings.TrimSpace(username)
 	if !ValidUsername(username) {
@@ -105,12 +110,22 @@ func (d *DB) CreateBot(username, fullName, tokenName string, createdBy int64, ch
 		if cid <= 0 {
 			continue
 		}
-		var exists int
-		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM channels WHERE id = ? AND archived = 0 AND kind IN ('channel', 'private'))`, cid).Scan(&exists); err != nil {
+		var kind string
+		err := tx.QueryRow(`SELECT kind FROM channels WHERE id = ? AND archived = 0 AND kind IN ('channel', 'private')`, cid).Scan(&kind)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
 			return User{}, "", BotTokenInfo{}, err
 		}
-		if exists == 0 {
-			continue
+		if kind == KindPrivate && createdBy > 0 {
+			var member int
+			if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM channel_members WHERE channel_id = ? AND user_id = ?)`, cid, createdBy).Scan(&member); err != nil {
+				return User{}, "", BotTokenInfo{}, err
+			}
+			if member == 0 {
+				return User{}, "", BotTokenInfo{}, ErrNotChannelMember
+			}
 		}
 		if _, err := tx.Exec(`INSERT OR IGNORE INTO channel_members (channel_id, user_id) VALUES (?, ?)`, cid, botID); err != nil {
 			return User{}, "", BotTokenInfo{}, err
@@ -282,6 +297,9 @@ func (d *DB) RegisterBotKeys(botUserID int64, pubDH, pubSign string, replace boo
 		}
 	}
 
+	if err := rotateForNewIdentity(tx, botUserID); err != nil {
+		return 0, false, err
+	}
 	res, err := tx.Exec(`INSERT INTO identity_keys (user_id, dh, sign, created_at) VALUES (?, ?, ?, ?)`,
 		botUserID, pubDH, pubSign, time.Now().Unix())
 	if err != nil {
@@ -332,7 +350,11 @@ func (d *DB) BotDetails(botUserID int64) (BotInfo, error) {
 // SetBotChannels updates a bot's explicit channel memberships (for public and
 // private channels), opening key requests on newly added channels and marking
 // removed channels for key epoch rotation.
-func (d *DB) SetBotChannels(botUserID int64, channelIDs []int64) (added []int64, removed []int64, err error) {
+//
+// H-1: when actorID > 0 (an admin over HTTP), the bot can only be added to
+// private channels actorID is a member of, and its memberships in private
+// channels actorID can't see are left untouched. actorID == 0 is the CLI.
+func (d *DB) SetBotChannels(botUserID int64, channelIDs []int64, actorID int64) (added []int64, removed []int64, err error) {
 	isBot, err := d.IsBot(botUserID)
 	if err != nil {
 		return nil, nil, err
@@ -375,14 +397,39 @@ func (d *DB) SetBotChannels(botUserID int64, channelIDs []int64) (added []int64,
 		return nil, nil, err
 	}
 
+	// visible reports whether actorID may manage the bot's membership of cid.
+	visible := func(cid int64) (bool, error) {
+		if actorID <= 0 {
+			return true, nil
+		}
+		var ok int
+		err := d.sql.QueryRow(`
+			SELECT EXISTS(SELECT 1 FROM channels c WHERE c.id = ? AND (c.kind = 'channel'
+			  OR EXISTS(SELECT 1 FROM channel_members m WHERE m.channel_id = c.id AND m.user_id = ?)))`,
+			cid, actorID).Scan(&ok)
+		return ok != 0, err
+	}
 	for _, cid := range validWant {
 		if !slices.Contains(current, cid) {
+			ok, err := visible(cid)
+			if err != nil {
+				return nil, nil, err
+			}
+			if !ok {
+				return nil, nil, ErrNotChannelMember
+			}
 			added = append(added, cid)
 		}
 	}
 	for _, cid := range current {
 		if !slices.Contains(validWant, cid) {
-			removed = append(removed, cid)
+			ok, err := visible(cid)
+			if err != nil {
+				return nil, nil, err
+			}
+			if ok {
+				removed = append(removed, cid)
+			}
 		}
 	}
 

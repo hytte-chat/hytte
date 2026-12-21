@@ -239,6 +239,9 @@ type oidcStateCookie struct {
 	Verifier string `json:"v"`
 	Mode     string `json:"m"`           // "login" | "link"
 	UserID   int64  `json:"u,omitempty"` // non-zero when mode == "link"
+	// SessHash binds a link flow to the step-up-verified session that
+	// started it (L-1): the callback must arrive on that same session.
+	SessHash string `json:"h,omitempty"`
 	Exp      int64  `json:"e"`
 }
 
@@ -293,38 +296,44 @@ func (a *authHandlers) oidcStart(w http.ResponseWriter, r *http.Request, mode st
 	if !a.rateLimitIP(w, r, "oidc-login", 20, 10) {
 		return
 	}
+	target, msg := a.oidcPrepare(w, r, mode, linkUserID, "")
+	if msg != "" {
+		oidcRedirectError(w, r, msg)
+		return
+	}
+	http.Redirect(w, r, target, http.StatusFound)
+}
+
+// oidcPrepare sets the signed one-shot state cookie and returns the IdP
+// authorization URL, or a user-facing error message.
+func (a *authHandlers) oidcPrepare(w http.ResponseWriter, r *http.Request, mode string, linkUserID int64, sessHash string) (string, string) {
 	cfg := a.oidc.get()
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 	doc, err := a.oidc.client.Discover(ctx, cfg.Issuer, false)
 	if err != nil {
 		log.Printf("OIDC discovery failed for %s: %v", cfg.Issuer, err)
-		oidcRedirectError(w, r, "Could not reach the identity provider.")
-		return
+		return "", "Could not reach the identity provider."
 	}
 	state, err := db.RandomToken()
 	if err != nil {
-		oidcRedirectError(w, r, "Internal error.")
-		return
+		return "", "Internal error."
 	}
 	nonce, err := db.RandomToken()
 	if err != nil {
-		oidcRedirectError(w, r, "Internal error.")
-		return
+		return "", "Internal error."
 	}
 	verifier, challenge, err := oidc.NewPKCE()
 	if err != nil {
-		oidcRedirectError(w, r, "Internal error.")
-		return
+		return "", "Internal error."
 	}
 	st := oidcStateCookie{
 		State: state, Nonce: nonce, Verifier: verifier, Mode: mode, UserID: linkUserID,
-		Exp: time.Now().Add(oidcFlowTTL).Unix(),
+		SessHash: sessHash, Exp: time.Now().Add(oidcFlowTTL).Unix(),
 	}
 	val, err := signOIDCState(a.oidcSecret, st)
 	if err != nil {
-		oidcRedirectError(w, r, "Internal error.")
-		return
+		return "", "Internal error."
 	}
 	sec := a.secure(r)
 	http.SetCookie(w, &http.Cookie{
@@ -339,23 +348,72 @@ func (a *authHandlers) oidcStart(w http.ResponseWriter, r *http.Request, mode st
 	redirectURI := a.publicURL(r, "/auth/oidc/callback")
 	target, err := oidc.AuthURL(doc, cfg, redirectURI, state, nonce, challenge)
 	if err != nil {
-		oidcRedirectError(w, r, "Invalid identity provider URL.")
-		return
+		return "", "Invalid identity provider URL."
 	}
-	http.Redirect(w, r, target, http.StatusFound)
+	return target, ""
 }
 
 func (a *authHandlers) oidcLogin(w http.ResponseWriter, r *http.Request) {
 	a.oidcStart(w, r, "login", 0)
 }
 
+// oidcLink starts linking an SSO identity to the signed-in account (L-1).
+// It is a CSRF-protected POST that needs the password (step-up) and a fully
+// signed-in session (MFA gate, no bots); the flow is bound to this session.
 func (a *authHandlers) oidcLink(w http.ResponseWriter, r *http.Request) {
-	s, _, ok := a.currentSession(r)
+	s, token, ok := a.session(w, r)
 	if !ok {
-		http.Redirect(w, r, "/auth/login", http.StatusSeeOther)
 		return
 	}
-	a.oidcStart(w, r, "link", s.ID)
+	if s.IsBot {
+		jsonError(w, http.StatusForbidden, "not permitted for bot accounts")
+		return
+	}
+	if a.oidc == nil || !a.oidc.configured() {
+		jsonError(w, http.StatusBadRequest, "single sign-on is not enabled on this server")
+		return
+	}
+	var in struct {
+		Auth string `json:"auth"`
+	}
+	if !readJSON(w, r, &in) || !a.stepUp(w, r, s.ID, in.Auth) {
+		return
+	}
+	target, msg := a.oidcPrepare(w, r, "link", s.ID, db.TokenHash(token))
+	if msg != "" {
+		jsonError(w, http.StatusBadGateway, msg)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"redirectUrl": target})
+}
+
+// ssoMFACookie carries the MFA ticket from the SSO callback to the login
+// page, which completes the second factor (M-1).
+const ssoMFACookie = "hytte_sso_mfa"
+
+// oidcMFA hands the login page the pending MFA challenge of an SSO login
+// (from the HttpOnly cookie set by the callback) so it can ask for the
+// second factor exactly like after a password.
+func (a *authHandlers) oidcMFA(w http.ResponseWriter, r *http.Request) {
+	if !a.rateLimitIP(w, r, "mfa", 30, 15) {
+		return
+	}
+	var empty struct{}
+	if !preLogin(w, r, &empty) {
+		return
+	}
+	c, err := r.Cookie(ssoMFACookie)
+	http.SetCookie(w, &http.Cookie{Name: ssoMFACookie, Value: "", Path: "/auth/oidc/mfa", MaxAge: -1, HttpOnly: true, Secure: a.secure(r), SameSite: http.SameSiteLaxMode})
+	if err != nil || c.Value == "" || a.mfa == nil {
+		jsonError(w, http.StatusUnauthorized, "sign-in expired — use single sign-on again")
+		return
+	}
+	u, ok := a.mfa.peekTicket(c.Value)
+	if !ok {
+		jsonError(w, http.StatusUnauthorized, "sign-in expired — use single sign-on again")
+		return
+	}
+	a.mfaChallenge(w, r, u, c.Value)
 }
 
 func (a *authHandlers) oidcCallback(w http.ResponseWriter, r *http.Request) {
@@ -420,14 +478,21 @@ func (a *authHandlers) oidcCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if st.Mode == "link" {
-		s, _, ok := a.currentSession(r)
-		if !ok || s.ID != st.UserID {
+		s, token, ok := a.currentSession(r)
+		if !ok || s.IsBot || s.ID != st.UserID || st.SessHash == "" || db.TokenHash(token) != st.SessHash {
 			oidcRedirectError(w, r, "Please log in again before linking SSO.")
 			return
 		}
 		if err := a.db.LinkOIDC(claims.Issuer, claims.Subject, s.ID, claims.Email); err != nil {
 			http.Redirect(w, r, "/?oidc_error="+url.QueryEscape(err.Error()), http.StatusSeeOther)
 			return
+		}
+		// A new way into the account: end every other session and alert the
+		// owner, like a password change (L-1).
+		log.Printf("SECURITY: user %q linked SSO identity %s (%s)", s.Username, claims.Subject, claims.Issuer)
+		a.revokeOtherAccess(s.ID, token)
+		if a.securityAlert != nil {
+			a.securityAlert(s.ID, "A single sign-on identity was linked to your account. Other devices were signed out.")
 		}
 		http.Redirect(w, r, "/?oidc=linked", http.StatusSeeOther)
 		return
@@ -459,9 +524,50 @@ func (a *authHandlers) oidcCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !created && cfg.AdminClaim != "" && cfg.AdminValue != "" && claims.HasClaimValue(cfg.AdminClaim, cfg.AdminValue) {
-		if admin, _ := a.db.IsAdmin(u.ID); !admin {
-			_ = a.db.SetAdmin(u.ID, true)
+	if !created && cfg.AdminClaim != "" && cfg.AdminValue != "" {
+		admin, _ := a.db.IsAdmin(u.ID)
+		switch want := claims.HasClaimValue(cfg.AdminClaim, cfg.AdminValue); {
+		case want && !admin:
+			if a.db.SetAdmin(u.ID, true) == nil && a.roleChanged != nil {
+				a.roleChanged(u.ID, true)
+			}
+		case !want && admin:
+			// The IdP is the source of truth for the admin role: revoke it
+			// when the claim is gone, except for the owner and the last admin.
+			if owner, _ := a.db.IsOwner(u.ID); !owner {
+				if err := a.db.SetAdmin(u.ID, false); err == nil {
+					log.Printf("SSO: removed admin role from %q (claim %s missing)", u.Username, cfg.AdminClaim)
+					if a.roleChanged != nil {
+						a.roleChanged(u.ID, false)
+					}
+				} else if !errors.Is(err, db.ErrLastAdmin) {
+					log.Printf("SSO: removing admin role from %q: %v", u.Username, err)
+				}
+			}
+		}
+	}
+
+	// M-1: SSO is a first factor. Locally enrolled TOTP / security keys are
+	// still required unless the admin trusts the IdP's MFA.
+	if !created && a.mfa != nil && !cfg.TrustIdPMFA {
+		mst, err := a.db.MFA(u.ID)
+		if err != nil {
+			log.Printf("Loading MFA for %s: %v", u.Username, err)
+			oidcRedirectError(w, r, "Internal error.")
+			return
+		}
+		if mst.Enabled() {
+			tok, err := a.mfa.newTicketFor(u, db.AuthOIDC)
+			if err != nil {
+				oidcRedirectError(w, r, "Internal error.")
+				return
+			}
+			http.SetCookie(w, &http.Cookie{
+				Name: ssoMFACookie, Value: tok, Path: "/auth/oidc/mfa",
+				MaxAge: int(mfaChallengeTTL.Seconds()), HttpOnly: true, Secure: a.secure(r), SameSite: http.SameSiteLaxMode,
+			})
+			http.Redirect(w, r, "/auth/login?sso_mfa=1", http.StatusSeeOther)
+			return
 		}
 	}
 
@@ -470,7 +576,7 @@ func (a *authHandlers) oidcCallback(w http.ResponseWriter, r *http.Request) {
 			_ = a.db.DeleteSession(old.Value)
 		}
 	}
-	sessTok, err := a.db.CreateSessionWithMeta(u.ID, r.UserAgent())
+	sessTok, err := a.db.CreateSessionWithMethod(u.ID, r.UserAgent(), db.AuthOIDC)
 	if err != nil {
 		log.Printf("OIDC session creation failed: %v", err)
 		oidcRedirectError(w, r, "Internal error.")
@@ -515,8 +621,9 @@ func (a *authHandlers) oidcUnlink(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Issuer  string `json:"issuer"`
 		Subject string `json:"subject"`
+		Auth    string `json:"auth"`
 	}
-	if !readJSON(w, r, &in) {
+	if !readJSON(w, r, &in) || !a.stepUp(w, r, s.ID, in.Auth) {
 		return
 	}
 	if err := a.db.UnlinkOIDC(s.ID, in.Issuer, in.Subject); err != nil {
@@ -530,6 +637,10 @@ func (a *authHandlers) oidcUnlink(w http.ResponseWriter, r *http.Request) {
 		}
 		jsonError(w, http.StatusInternalServerError, "could not unlink SSO")
 		return
+	}
+	log.Printf("SECURITY: user %q unlinked SSO identity %s (%s)", s.Username, in.Subject, in.Issuer)
+	if a.securityAlert != nil {
+		a.securityAlert(s.ID, "A single sign-on identity was unlinked from your account.")
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

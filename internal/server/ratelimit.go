@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"net/netip"
 	"runtime"
 	"strings"
 	"sync"
@@ -18,6 +19,19 @@ type authLimiter struct {
 	fails      map[string]*failState
 	bcryptSem  chan struct{}
 	trustProxy bool
+	// proxies are the peers (besides loopback) whose forwarding headers
+	// are believed when trustProxy is set (L-3).
+	proxies []netip.Prefix
+}
+
+// DefaultTrustedProxies is what --trust-proxy believes without
+// --trusted-proxies: loopback (always) plus private networks, where a
+// reverse proxy in front of hytte normally sits.
+var DefaultTrustedProxies = []netip.Prefix{
+	netip.MustParsePrefix("10.0.0.0/8"),
+	netip.MustParsePrefix("172.16.0.0/12"),
+	netip.MustParsePrefix("192.168.0.0/16"),
+	netip.MustParsePrefix("fc00::/7"),
 }
 
 type tokenBucket struct {
@@ -44,17 +58,50 @@ func newAuthLimiter(trustProxy bool) *authLimiter {
 	}
 }
 
+func (l *authLimiter) isProxy(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	if ip.IsLoopback() {
+		return true
+	}
+	for _, p := range l.proxies {
+		if p.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// trustedPeer reports whether r came straight from a trusted proxy, so its
+// forwarding headers (client IP, scheme) may be believed (L-3). Anyone else
+// could simply send those headers themselves.
+func (l *authLimiter) trustedPeer(r *http.Request) bool {
+	if l == nil || !l.trustProxy {
+		return false
+	}
+	ip, err := netip.ParseAddr(hostOnly(r.RemoteAddr))
+	return err == nil && l.isProxy(ip)
+}
+
 func (l *authLimiter) clientIP(r *http.Request) string {
-	if l != nil && l.trustProxy {
+	if l.trustedPeer(r) {
 		if cf := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cf != "" {
 			if ip := net.ParseIP(cf); ip != nil {
 				return ip.String()
 			}
 		}
-		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-			first, _, _ := strings.Cut(xff, ",")
-			if ip := net.ParseIP(strings.TrimSpace(first)); ip != nil {
-				return ip.String()
+		// Right to left: each proxy appends the address it received from,
+		// so the first one that isn't a trusted proxy is the client. The
+		// left-most entries are whatever the client claimed.
+		if xff := r.Header.Values("X-Forwarded-For"); len(xff) > 0 {
+			parts := strings.Split(strings.Join(xff, ","), ",")
+			for i := len(parts) - 1; i >= 0; i-- {
+				ip, err := netip.ParseAddr(strings.TrimSpace(parts[i]))
+				if err != nil {
+					break
+				}
+				if !l.isProxy(ip) || i == 0 {
+					return ip.Unmap().String()
+				}
 			}
 		}
 	}
@@ -122,6 +169,12 @@ func (l *authLimiter) checkBackoff(key string) (retryAfter time.Duration, ok boo
 // recordFail increments the failure count for key and applies exponential
 // backoff starting after 5 consecutive failures (2s, 4s, ..., capped at 5m).
 func (l *authLimiter) recordFail(key string) {
+	l.recordFailAfter(key, 5, 5*time.Minute)
+}
+
+// recordFailAfter is recordFail with backoff starting after threshold
+// failures and capped at maxDelay.
+func (l *authLimiter) recordFailAfter(key string, threshold int, maxDelay time.Duration) {
 	if l == nil {
 		return
 	}
@@ -143,14 +196,14 @@ func (l *authLimiter) recordFail(key string) {
 	}
 	st.count++
 	st.updated = now
-	if st.count >= 5 {
-		shift := st.count - 5
+	if st.count >= threshold {
+		shift := st.count - threshold
 		if shift > 8 {
 			shift = 8
 		}
 		delay := time.Duration(1<<shift) * time.Second
-		if delay > 5*time.Minute {
-			delay = 5 * time.Minute
+		if delay > maxDelay {
+			delay = maxDelay
 		}
 		st.until = now.Add(delay)
 	}

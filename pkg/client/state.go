@@ -86,6 +86,7 @@ type wrappedKey struct {
 	Recipient int64  `json:"recipient"`
 	Sender    int64  `json:"sender"`
 	Wrapped   string `json:"wrapped"`
+	Commit    string `json:"commit,omitempty"`
 }
 
 type keyRequest struct {
@@ -177,31 +178,39 @@ type helloEvent struct {
 
 // state is the client's view of the server, guarded by Client.mu.
 type state struct {
-	me       string
-	meKey    int64
-	pageSize int
-	channels map[int64]*Channel
-	users    map[string]*User
-	keyOwner map[int64]keyOwner // identity key ID -> owner
-	changed  map[string]bool    // users whose key changed (unapproved)
-	wrapped  map[int64]map[int]wrappedKey
-	keys     map[string]*e2e.ChannelKey // "chan:epoch" -> unwrapped
-	rejected map[string]bool
-	requests []keyRequest
-	seen     map[string]seenUUID // envelope UUID -> first message ID / last seq
-	rotating map[int64]time.Time
-	sharing  map[string]time.Time
+	me    string
+	meKey int64
+	// selfDH/selfSign are this client's own identity public keys, so the
+	// server can't attribute other key bytes to our own key ID.
+	selfDH, selfSign string
+	pageSize         int
+	channels         map[int64]*Channel
+	users            map[string]*User
+	keyOwner         map[int64]keyOwner // identity key ID -> owner
+	changed          map[string]bool    // users whose key changed (unapproved)
+	wrapped          map[int64]map[int]wrappedKey
+	keys             map[string]*e2e.ChannelKey // "chan:epoch" -> unwrapped
+	rejected         map[string]bool
+	requests         []keyRequest
+	seen             map[string]seenUUID // envelope UUID -> first message ID / last seq
+	seenClock        int64               // insertion counter for evicting the oldest
+	rotating         map[int64]time.Time
+	sharing          map[string]time.Time
 }
 
 type keyOwner struct {
 	name string
 	dh   string
 	sign string
+	// trusted: the key's bytes are pinned and approved (H-3). Only trusted
+	// keys count for signatures, channel-key unwrapping and sharing.
+	trusted bool
 }
 
 type seenUUID struct {
 	id  int
 	seq int
+	at  int64
 }
 
 func newState() *state {
@@ -312,11 +321,20 @@ func (c *Client) ApproveKey(name string) error {
 	if k == nil {
 		return ErrNotFound
 	}
-	if err := c.trust.Approve(name, k.DH, k.Sign); err != nil {
+	var err error
+	if kt, ok := c.trust.(KeyHistoryTrust); ok {
+		err = kt.ApproveKeys(name, u.Keys)
+	} else {
+		err = c.trust.Approve(name, k.DH, k.Sign)
+	}
+	if err != nil {
 		return err
 	}
 	c.mu.Lock()
 	delete(c.st.changed, name)
+	if cur := c.st.users[name]; cur != nil {
+		c.st.indexUser(cur, c.trust)
+	}
 	c.mu.Unlock()
 	c.scheduleFulfil()
 	return nil
@@ -346,11 +364,30 @@ func (s *state) indexUser(u *User, trust TrustStore) {
 	} else {
 		s.users[u.Name] = u
 	}
-	for _, k := range u.Keys {
-		s.keyOwner[k.ID] = keyOwner{name: u.Name, dh: k.DH, sign: k.Sign}
+	// H-3: every key (not just the current one) is checked against pinned
+	// key bytes; injected or swapped "historic" keys are untrusted and
+	// raise the key-changed warning.
+	var trusted map[int64]bool
+	changed := false
+	if len(u.Keys) > 0 && !u.Deleted {
+		if kt, ok := trust.(KeyHistoryTrust); ok {
+			trusted, changed = kt.ObserveKeys(u.Name, u.Keys)
+		} else {
+			k := u.CurrentKey()
+			changed = trust.Observe(u.Name, k.DH, k.Sign)
+			trusted = map[int64]bool{k.ID: !changed}
+		}
 	}
-	if k := u.CurrentKey(); k != nil && u.Name != s.me && !u.Deleted {
-		if trust.Observe(u.Name, k.DH, k.Sign) {
+	for _, k := range u.Keys {
+		ok := trusted[k.ID]
+		if u.Name == s.me && s.selfDH != "" && k.ID == s.meKey {
+			// Our own current key must be exactly our identity.
+			ok = k.DH == s.selfDH && k.Sign == s.selfSign
+		}
+		s.keyOwner[k.ID] = keyOwner{name: u.Name, dh: k.DH, sign: k.Sign, trusted: ok}
+	}
+	if u.Name != s.me && !u.Deleted && u.CurrentKey() != nil {
+		if changed {
 			s.changed[u.Name] = true
 		} else {
 			delete(s.changed, u.Name)

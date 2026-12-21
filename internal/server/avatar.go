@@ -42,6 +42,14 @@ func encodeAvatar(r io.Reader) (data []byte, ext string, err error) {
 	if cfg.Width > maxAvatarDim || cfg.Height > maxAvatarDim {
 		return nil, "", errors.New("image dimensions must be at most 8192×8192")
 	}
+	if err := checkPixels(cfg.Width, cfg.Height); err != nil {
+		return nil, "", err
+	}
+	release, err := decodeSlot()
+	if err != nil {
+		return nil, "", err
+	}
+	defer release()
 	src, _, err := image.Decode(bytes.NewReader(raw))
 	if err != nil {
 		return nil, "", errBadAvatar

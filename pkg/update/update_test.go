@@ -58,7 +58,7 @@ func TestFindAssetCompanionBinaries(t *testing.T) {
 		{"hytte-tui_", "windows", "amd64", "hytte-tui_0.2.0_windows_amd64.zip"},
 		{"hytte-bot_", "linux", "amd64", "hytte-bot_0.2.0_linux_amd64.tar.gz"},
 	} {
-		a, err := findAsset(assets, tc.prefix, tc.os, tc.arch)
+		a, err := findAsset(assets, tc.prefix, "v0.2.0", tc.os, tc.arch)
 		if err != nil || a.Name != tc.want {
 			t.Errorf("findAsset(%s, %s/%s) = (%q, %v), want %q", tc.prefix, tc.os, tc.arch, a.Name, err, tc.want)
 		}
@@ -224,5 +224,28 @@ func TestDefaultRepoURLs(t *testing.T) {
 	}
 	if got := c.assetPrefix(); got != "hytte-bot_" {
 		t.Fatalf("assetPrefix = %q", got)
+	}
+}
+
+// M-6: an asset of another version or project, even listed in a validly
+// signed checksums.txt, is never installed as this release.
+func TestFindAssetExactVersionAndProject(t *testing.T) {
+	assets := []Asset{
+		{Name: "hytte_1.0.0_linux_amd64.tar.gz"},     // old, vulnerable build re-uploaded
+		{Name: "hytte-bot_9.9.9_linux_amd64.tar.gz"}, // other project, same key
+		{Name: "hytte_9.9.9_linux_amd64.tar.gz.bak"},
+		{Name: "xhytte_9.9.9_linux_amd64.tar.gz"},
+	}
+	if a, err := findAsset(assets, "hytte_", "v9.9.9", "linux", "amd64"); err == nil {
+		t.Fatalf("rollback / replay accepted: %s", a.Name)
+	}
+	assets = append(assets, Asset{Name: "hytte_9.9.9_linux_amd64.tar.gz"})
+	if a, err := findAsset(assets, "hytte_", "v9.9.9", "linux", "amd64"); err != nil || a.Name != "hytte_9.9.9_linux_amd64.tar.gz" {
+		t.Fatalf("exact asset = %q, %v", a.Name, err)
+	}
+	for _, tag := range []string{"latest", "v9.9", "v9.9.9/../x", ""} {
+		if _, err := findAsset(assets, "hytte_", tag, "linux", "amd64"); err == nil {
+			t.Errorf("tag %q accepted", tag)
+		}
 	}
 }

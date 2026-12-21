@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"image"
 	"image/gif"
 	"image/png"
@@ -57,6 +58,21 @@ func encodeCustomEmoji(r io.Reader) (data []byte, contentType, ext string, err e
 	if cfg.Width > maxEmojiDim || cfg.Height > maxEmojiDim {
 		return nil, "", "", errors.New("emoji dimensions must be at most 1024×1024")
 	}
+	if format == "gif" {
+		// Count frames and their area from the descriptors before decoding
+		// anything: 128 full-size frames would be 128 MB of pixels (M-7).
+		if err := gifFrameBudget(raw, maxEmojiFrames, maxGIFTotalArea); err != nil {
+			if errors.Is(err, errGIFTooLarge) {
+				return nil, "", "", errors.New("animated GIF is too large (max 128 frames, 32 megapixels in total)")
+			}
+			return nil, "", "", errBadEmojiImage
+		}
+	}
+	release, err := decodeSlot()
+	if err != nil {
+		return nil, "", "", err
+	}
+	defer release()
 	switch format {
 	case "gif":
 		g, err := gif.DecodeAll(bytes.NewReader(raw))
@@ -129,6 +145,10 @@ func emojiRoutes(mux *http.ServeMux, auth *authHandlers, database *db.DB, emojiD
 	mux.HandleFunc("POST /emoji", func(w http.ResponseWriter, r *http.Request) {
 		s, _, ok := auth.session(w, r)
 		if !ok {
+			return
+		}
+		if auth.limiter != nil && !auth.limiter.allow(fmt.Sprintf("emoji:%d", s.ID), 10, 5) {
+			jsonError(w, http.StatusTooManyRequests, "too many emoji uploads — wait a minute")
 			return
 		}
 		settings, err := database.Settings()
@@ -239,9 +259,15 @@ func emojiRoutes(mux *http.ServeMux, auth *authHandlers, database *db.DB, emojiD
 			http.NotFound(w, r)
 			return
 		}
-		w.Header().Set("Content-Type", em.ContentType)
+		// The type follows the validated file suffix, never the stored
+		// column; sandbox keeps the file inert even if opened directly.
+		ctype := "image/png"
+		if strings.HasSuffix(em.FileName, ".gif") {
+			ctype = "image/gif"
+		}
+		w.Header().Set("Content-Type", ctype)
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("Content-Security-Policy", "default-src 'none'")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 		w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
 		http.ServeFile(w, r, filepath.Join(emojiDir, em.FileName))
 	}, false))

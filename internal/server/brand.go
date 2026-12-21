@@ -104,6 +104,11 @@ func encodeBrandLogo(r io.Reader) ([]byte, error) {
 	if cfg.Width > maxBrandLogoDim || cfg.Height > maxBrandLogoDim {
 		return nil, errors.New("logo dimensions must be at most 2048×2048")
 	}
+	release, err := decodeSlot()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	src, _, err := image.Decode(bytes.NewReader(raw))
 	if err != nil {
 		return nil, errors.New("could not decode logo image")
@@ -176,7 +181,7 @@ func (b *brandStore) serveLogo(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "image/png")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	w.Header().Set("Cache-Control", "public, max-age=86400")
 	http.ServeFile(w, r, filepath.Join(b.dir, fn))
 }

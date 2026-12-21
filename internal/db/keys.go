@@ -22,6 +22,9 @@ type WrappedKey struct {
 	Recipient int64  `json:"recipient"` // identity key ID
 	Sender    int64  `json:"sender"`    // identity key ID
 	Wrapped   string `json:"wrapped"`
+	// Commit is the epoch's key commitment (M-5): sent with a rotation,
+	// returned with every key of an epoch that has one.
+	Commit string `json:"commit,omitempty"`
 }
 
 // KeyRequest asks the members of a channel to share its keys with an identity.
@@ -62,6 +65,39 @@ func (d *DB) memberKeys(ch Channel) (map[int64]int64, error) {
 	return out, rows.Err()
 }
 
+// rotationRequired lists the member keys a rotation from epoch `from` must
+// cover: holders of that epoch, or at epoch 0 every human member.
+func (d *DB) rotationRequired(ch Channel, from int, members map[int64]int64) (map[int64]bool, error) {
+	req := map[int64]bool{}
+	if from == 0 {
+		for k, uid := range members {
+			bot, err := d.IsBot(uid)
+			if err != nil {
+				return nil, err
+			}
+			if !bot {
+				req[k] = true
+			}
+		}
+		return req, nil
+	}
+	rows, err := d.sql.Query(`SELECT recipient_key_id FROM channel_keys WHERE channel_id = ? AND epoch = ?`, ch.ID, from)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var k int64
+		if err := rows.Scan(&k); err != nil {
+			return nil, err
+		}
+		if _, ok := members[k]; ok {
+			req[k] = true
+		}
+	}
+	return req, rows.Err()
+}
+
 // Rotate starts epoch from+1 of channelID with keys wrapped by senderKey
 // (a member's current identity) for all active members. It is accepted only
 // when the channel has no key yet (epoch 0), has a pending rotation, or has
@@ -87,14 +123,30 @@ func (d *DB) Rotate(ch Channel, senderKey int64, from int, keys []WrappedKey) (i
 		return 0, ErrBadKeys
 	}
 	covered := make(map[int64]bool, len(members))
+	commit := keys[0].Commit
 	for _, k := range keys {
-		if _, ok := members[k.Recipient]; !ok || !validWrapped(k.Wrapped) {
+		if _, ok := members[k.Recipient]; !ok || !validWrapped(k.Wrapped) || k.Commit != commit {
 			return 0, ErrBadKeys
 		}
 		covered[k.Recipient] = true
 	}
-	if !covered[senderKey] || len(covered) != len(members) {
+	if commit != "" && !decodeLen(commit, 32) {
 		return 0, ErrBadKeys
+	}
+	// Every member who can read the current epoch must get the next one.
+	// Members whose current identity doesn't hold epoch `from` (a reset or
+	// changed key awaiting approval, or a bot awaiting a member's approval;
+	// L-9/H-1) may be left out: SyncKeyRequests keeps a key request open
+	// for them, so clients don't deadlock refusing to wrap for them.
+	required, err := d.rotationRequired(ch, from, members)
+	if err != nil {
+		return 0, err
+	}
+	required[senderKey] = true
+	for k := range required {
+		if !covered[k] {
+			return 0, ErrBadKeys
+		}
 	}
 	tx, err := d.sql.Begin()
 	if err != nil {
@@ -112,6 +164,12 @@ func (d *DB) Rotate(ch Channel, senderKey int64, from int, keys []WrappedKey) (i
 	for _, k := range keys {
 		if _, err := tx.Exec(`INSERT OR IGNORE INTO channel_keys (channel_id, epoch, recipient_key_id, sender_key_id, wrapped, created_at)
 			VALUES (?, ?, ?, ?, ?, ?)`, ch.ID, from+1, k.Recipient, senderKey, k.Wrapped, now); err != nil {
+			return 0, err
+		}
+	}
+	if commit != "" {
+		if _, err := tx.Exec(`INSERT OR REPLACE INTO channel_epochs (channel_id, epoch, key_commit) VALUES (?, ?, ?)`,
+			ch.ID, from+1, commit); err != nil {
 			return 0, err
 		}
 	}
@@ -136,6 +194,15 @@ func (d *DB) ShareKeys(ch Channel, senderKey int64, keys []WrappedKey) ([]Wrappe
 	now := time.Now().Unix()
 	for _, k := range keys {
 		if _, ok := members[k.Recipient]; !ok || k.Epoch < 1 || k.Epoch > ch.Epoch || !validWrapped(k.Wrapped) {
+			return nil, ErrBadKeys
+		}
+		// M-5: only a member who holds an epoch can share it.
+		var holds int
+		if err := d.sql.QueryRow(`SELECT EXISTS(SELECT 1 FROM channel_keys WHERE channel_id = ? AND epoch = ? AND recipient_key_id = ?)`,
+			ch.ID, k.Epoch, senderKey).Scan(&holds); err != nil {
+			return nil, err
+		}
+		if holds == 0 {
 			return nil, ErrBadKeys
 		}
 		var rejected int
@@ -200,8 +267,9 @@ func (d *DB) RejectKeyShare(ch Channel, recipientKey int64, epoch int, senderKey
 // channels they can still see (channelID 0: all channels).
 func (d *DB) KeysFor(userID, channelID int64) ([]WrappedKey, error) {
 	q := `
-		SELECT k.channel_id, k.epoch, k.recipient_key_id, k.sender_key_id, k.wrapped
+		SELECT k.channel_id, k.epoch, k.recipient_key_id, k.sender_key_id, k.wrapped, COALESCE(e.key_commit, '')
 		FROM channel_keys k
+		LEFT JOIN channel_epochs e ON e.channel_id = k.channel_id AND e.epoch = k.epoch
 		JOIN users u ON u.identity_key_id = k.recipient_key_id
 		JOIN channels c ON c.id = k.channel_id
 		WHERE u.id = ? AND c.archived = 0
@@ -219,7 +287,7 @@ func (d *DB) KeysFor(userID, channelID int64) ([]WrappedKey, error) {
 	out := []WrappedKey{}
 	for rows.Next() {
 		var k WrappedKey
-		if err := rows.Scan(&k.Channel, &k.Epoch, &k.Recipient, &k.Sender, &k.Wrapped); err != nil {
+		if err := rows.Scan(&k.Channel, &k.Epoch, &k.Recipient, &k.Sender, &k.Wrapped, &k.Commit); err != nil {
 			return nil, err
 		}
 		out = append(out, k)

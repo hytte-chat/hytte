@@ -186,7 +186,7 @@ func (h *adminHandlers) botChannels(w http.ResponseWriter, r *http.Request, s db
 		h.fail(w, "Updating bot channels", err)
 		return
 	}
-	added, removed, err := h.db.SetBotChannels(in.UserID, in.Channels)
+	added, removed, err := h.db.SetBotChannels(in.UserID, in.Channels, s.ID)
 	if err != nil {
 		h.fail(w, "Updating bot channels", err)
 		return

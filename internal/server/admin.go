@@ -74,16 +74,19 @@ func onOff(b bool) string {
 	return "off"
 }
 
-// mfaMissing reports whether the server requires MFA and userID has none:
-// they may sign in, but only to set it up.
-func (a *authHandlers) mfaMissing(userID int64) bool {
+// mfaMissing reports whether the server requires MFA and session s's user
+// has none: they may sign in, but only to set it up. --oidc-trust-idp-mfa
+// exempts only sessions that actually signed in through SSO (M-2), never a
+// password or passkey login of an SSO-linked account.
+func (a *authHandlers) mfaMissing(s db.Session) bool {
+	userID := s.ID
 	if a.settings == nil || !a.settings.get().RequireMFA {
 		return false
 	}
 	if isBot, err := a.db.IsBot(userID); err == nil && isBot {
 		return false
 	}
-	if a.oidc != nil && a.oidc.configured() && a.oidc.get().TrustIdPMFA {
+	if s.AuthMethod == db.AuthOIDC && a.oidc != nil && a.oidc.configured() && a.oidc.get().TrustIdPMFA {
 		if has, err := a.db.UserHasOIDC(userID); err == nil && has {
 			return false
 		}
@@ -99,7 +102,7 @@ func (a *authHandlers) mfaMissing(userID int64) bool {
 // requireMFASetUp wraps a chat endpoint: refused until required MFA is set up.
 func (a *authHandlers) requireMFASetUp(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if s, ok := sessionFrom(r); ok && a.mfaMissing(s.ID) {
+		if s, ok := sessionFrom(r); ok && a.mfaMissing(s) {
 			http.Error(w, "two-factor authentication required", http.StatusForbidden)
 			return
 		}
@@ -219,7 +222,7 @@ func (h *adminHandlers) admin(next func(w http.ResponseWriter, r *http.Request, 
 		if err != nil && !errors.Is(err, db.ErrNotFound) {
 			log.Printf("Checking admin: %v", err)
 		}
-		if !ok || h.auth.mfaMissing(s.ID) {
+		if !ok || h.auth.mfaMissing(s) {
 			jsonError(w, http.StatusForbidden, "admins only")
 			return
 		}
@@ -237,6 +240,8 @@ func (h *adminHandlers) fail(w http.ResponseWriter, what string, err error) {
 		errors.Is(err, db.ErrBadEmail), errors.Is(err, errBadSMTP), errors.Is(err, oidc.ErrBadConfig),
 		errors.Is(err, db.ErrBotAccount), errors.Is(err, db.ErrNotBot):
 		jsonError(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, db.ErrNotChannelMember):
+		jsonError(w, http.StatusForbidden, err.Error())
 	default:
 		log.Printf("Admin: %s failed: %v", what, err)
 		jsonError(w, http.StatusInternalServerError, what+" failed")
@@ -747,7 +752,8 @@ func (h *adminHandlers) smtpTest(w http.ResponseWriter, r *http.Request, s db.Se
 			return
 		}
 		h.audit(s, "smtp test", "failed", "")
-		jsonError(w, http.StatusBadGateway, err.Error())
+		log.Printf("SMTP test failed: %v", err)
+		jsonError(w, http.StatusBadGateway, "Sending the test email failed (details are in the server log).")
 		return
 	}
 	h.audit(s, "smtp test", "sent", "")
@@ -790,6 +796,10 @@ func (h *adminHandlers) oidcSave(w http.ResponseWriter, r *http.Request, s db.Se
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// defaultInviteTTLHours is a reusable invite link's lifetime when the
+// request doesn't say (7 days).
+const defaultInviteTTLHours = 7 * 24
+
 func (h *adminHandlers) oidcTest(w http.ResponseWriter, r *http.Request, s db.Session) {
 	if ok, _ := h.db.IsOwner(s.ID); !ok {
 		jsonError(w, http.StatusForbidden, "only an owner can test SSO discovery")
@@ -805,18 +815,26 @@ func (h *adminHandlers) oidcTest(w http.ResponseWriter, r *http.Request, s db.Se
 	if !readJSON(w, r, &in) {
 		return
 	}
+	if h.auth != nil && h.auth.limiter != nil && !h.auth.limiter.allow(fmt.Sprintf("oidc-test:%d", s.ID), 10, 5) {
+		jsonError(w, http.StatusTooManyRequests, "testing too often — slow down")
+		return
+	}
 	issuer := strings.TrimSpace(in.Issuer)
 	if issuer == "" {
 		issuer = h.oidc.get().Issuer
 	}
+	// Details stay in the server log: the endpoint fetches arbitrary URLs,
+	// and echoing errors would turn it into a network probe.
 	doc, err := h.oidc.client.Discover(r.Context(), issuer, true)
 	if err != nil {
-		jsonError(w, http.StatusBadGateway, err.Error())
+		log.Printf("SSO discovery test for %q failed: %v", issuer, err)
+		jsonError(w, http.StatusBadGateway, "Discovery failed: check the issuer URL (details are in the server log).")
 		return
 	}
 	keys, err := h.oidc.client.FetchJWKSCount(r.Context(), doc.JWKSURI)
 	if err != nil {
-		jsonError(w, http.StatusBadGateway, "Discovery succeeded, but JWKS fetch failed: "+err.Error())
+		log.Printf("SSO JWKS test for %q failed: %v", doc.JWKSURI, err)
+		jsonError(w, http.StatusBadGateway, "Discovery succeeded, but fetching the signing keys failed (details are in the server log).")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -906,12 +924,17 @@ func (h *adminHandlers) inviteCreate(w http.ResponseWriter, r *http.Request, s d
 		Label    string `json:"label"`
 		MaxUses  int    `json:"maxUses"`
 		TTLHours int    `json:"ttlHours"`
+		// NeverExpire must be explicit: a missing ttlHours means 7 days.
+		NeverExpire bool `json:"neverExpire"`
 	}
 	if !readJSON(w, r, &in) {
 		return
 	}
+	if in.TTLHours <= 0 && !in.NeverExpire {
+		in.TTLHours = defaultInviteTTLHours
+	}
 	var ttl time.Duration
-	if in.TTLHours > 0 {
+	if in.TTLHours > 0 && !in.NeverExpire {
 		if in.TTLHours > 24*365 {
 			in.TTLHours = 24 * 365
 		}

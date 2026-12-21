@@ -22,6 +22,8 @@ const (
 	mfaChallengeTTL = 5 * time.Minute
 	maxMFAAttempts  = 5
 	maxMFAStoreSize = 10000
+	// maxPasskeyChallenges caps unauthenticated passkey sign-in challenges.
+	maxPasskeyChallenges = 2000
 )
 
 // prfSaltBytes is the fixed domain-separated 32-byte input for WebAuthn PRF
@@ -37,6 +39,9 @@ type mfaTicket struct {
 	user     db.User
 	expires  time.Time
 	attempts int
+	// method is how the first factor was passed (db.AuthLocal or
+	// db.AuthOIDC); the session created after MFA records it (M-1/M-2).
+	method string
 }
 
 type totpPending struct {
@@ -88,6 +93,11 @@ func (m *mfaStore) pruneLocked(now time.Time) {
 }
 
 func (m *mfaStore) newTicket(u db.User) (string, error) {
+	return m.newTicketFor(u, db.AuthLocal)
+}
+
+// newTicketFor starts an MFA step after a first factor of the given method.
+func (m *mfaStore) newTicketFor(u db.User, method string) (string, error) {
 	tok, err := db.RandomToken()
 	if err != nil {
 		return "", err
@@ -105,7 +115,7 @@ func (m *mfaStore) newTicket(u db.User) (string, error) {
 	if len(m.tickets) >= maxMFAStoreSize {
 		return "", errors.New("too many pending MFA challenges")
 	}
-	m.tickets[tok] = &mfaTicket{user: u, expires: now.Add(mfaChallengeTTL)}
+	m.tickets[tok] = &mfaTicket{user: u, expires: now.Add(mfaChallengeTTL), method: method}
 	return tok, nil
 }
 
@@ -150,16 +160,23 @@ func (m *mfaStore) failTicket(tok string) {
 }
 
 func (m *mfaStore) consumeTicket(tok string) (db.User, bool) {
+	u, _, ok := m.consumeTicketMethod(tok)
+	return u, ok
+}
+
+// consumeTicketMethod is consumeTicket also returning the first factor's
+// method.
+func (m *mfaStore) consumeTicketMethod(tok string) (db.User, string, bool) {
 	now := time.Now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.pruneLocked(now)
 	t, ok := m.tickets[tok]
 	if !ok {
-		return db.User{}, false
+		return db.User{}, "", false
 	}
 	delete(m.tickets, tok)
-	return t.user, true
+	return t.user, t.method, true
 }
 
 // purgeUser removes all in-memory MFA tickets and pending challenges for
@@ -222,6 +239,23 @@ func (m *mfaStore) putWA(p waPending) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.pruneLocked(now)
+	// L-2: bounded. Passwordless passkey challenges need no account, so
+	// they get their own smaller share: flooding them can't crowd out the
+	// second-factor and enrolment challenges of signed-in users.
+	if len(m.wa) >= maxMFAStoreSize {
+		return "", errors.New("too many pending security key challenges")
+	}
+	if p.kind == "passkey" {
+		n := 0
+		for _, w := range m.wa {
+			if w.kind == "passkey" {
+				n++
+			}
+		}
+		if n >= maxPasskeyChallenges {
+			return "", errors.New("too many pending passkey sign-ins")
+		}
+	}
 	m.wa[id] = p
 	return id, nil
 }
@@ -396,15 +430,19 @@ func (a *authHandlers) loginTOTP(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusUnauthorized, "invalid authentication code")
 		return
 	}
-	if _, ok := a.mfa.consumeTicket(in.MFAToken); !ok {
+	_, method, ok := a.mfa.consumeTicketMethod(in.MFAToken)
+	if !ok {
 		jsonError(w, http.StatusUnauthorized, "login session expired — enter your password again")
 		return
 	}
 	_ = a.db.ResetMFAFailures(u.ID)
-	a.startSession(w, r, u)
+	a.startSessionWith(w, r, u, method)
 }
 
 func (a *authHandlers) loginWebAuthnBegin(w http.ResponseWriter, r *http.Request) {
+	if !a.rateLimitIP(w, r, "mfa", 30, 15) {
+		return
+	}
 	var in struct {
 		MFAToken string `json:"mfaToken"`
 	}
@@ -495,7 +533,8 @@ func (a *authHandlers) loginWebAuthnFinish(w http.ResponseWriter, r *http.Reques
 		jsonError(w, http.StatusUnauthorized, "authenticator clone detected — sign in with another method and contact your admin")
 		return
 	}
-	if _, ok := a.mfa.consumeTicket(p.mfaToken); !ok {
+	_, method, ok := a.mfa.consumeTicketMethod(p.mfaToken)
+	if !ok {
 		jsonError(w, http.StatusUnauthorized, "login session expired — enter your password again")
 		return
 	}
@@ -503,10 +542,17 @@ func (a *authHandlers) loginWebAuthnFinish(w http.ResponseWriter, r *http.Reques
 	if _, err := a.db.WebAuthnKeyUsed(u.ID, cred); err != nil {
 		log.Printf("Updating WebAuthn key usage: %v", err)
 	}
-	a.startSession(w, r, u)
+	a.startSessionWith(w, r, u, method)
 }
 
 func (a *authHandlers) passkeyBegin(w http.ResponseWriter, r *http.Request) {
+	if a.oidc != nil && a.oidc.localLoginDisabled() {
+		jsonError(w, http.StatusForbidden, "local login is disabled; use single sign-on")
+		return
+	}
+	if !a.rateLimitIP(w, r, "passkey", 20, 10) {
+		return
+	}
 	var empty struct{}
 	if !preLogin(w, r, &empty) {
 		return
@@ -527,13 +573,20 @@ func (a *authHandlers) passkeyBegin(w http.ResponseWriter, r *http.Request) {
 	}
 	cid, err := a.mfa.putWA(waPending{kind: "passkey", session: *sd})
 	if err != nil {
-		jsonError(w, http.StatusInternalServerError, "internal error")
+		jsonError(w, http.StatusServiceUnavailable, "too many sign-ins in progress — try again shortly")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"challengeId": cid, "options": assertion})
 }
 
 func (a *authHandlers) passkeyFinish(w http.ResponseWriter, r *http.Request) {
+	if a.oidc != nil && a.oidc.localLoginDisabled() {
+		jsonError(w, http.StatusForbidden, "local login is disabled; use single sign-on")
+		return
+	}
+	if !a.rateLimitIP(w, r, "passkey", 20, 10) {
+		return
+	}
 	if !sameOrigin(r) {
 		jsonError(w, http.StatusForbidden, "cross-origin request rejected")
 		return
@@ -579,7 +632,7 @@ func (a *authHandlers) passkeyFinish(w http.ResponseWriter, r *http.Request) {
 	if c, err := r.Cookie(sessionCookie); err == nil && c.Value != "" {
 		_ = a.db.DeleteSession(c.Value)
 	}
-	token, err := a.db.CreateSessionWithMeta(resolved.ID, r.UserAgent())
+	token, err := a.db.CreateSessionWithMethod(resolved.ID, r.UserAgent(), db.AuthPasskey)
 	if err != nil {
 		log.Printf("Creating session for %s: %v", resolved.Username, err)
 		jsonError(w, http.StatusInternalServerError, "internal error")
@@ -621,7 +674,7 @@ func (a *authHandlers) mfaStatus(w http.ResponseWriter, r *http.Request) {
 		// Required: the server requires MFA and this account has none.
 		Required bool `json:"required,omitempty"`
 	}{
-		Required:          !st.Enabled() && a.mfaMissing(s.ID),
+		Required:          !st.Enabled() && a.mfaMissing(s),
 		MFAStatus:         st,
 		PasskeysAvailable: a.passkeysAvailable(r),
 		QuickTunnel:       a.quickTunnel && !a.passkeysAvailable(r),
