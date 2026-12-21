@@ -94,6 +94,28 @@ func newBrowser(t *testing.T, parent context.Context, name string, extra ...chro
 	return b
 }
 
+// newTab opens another tab in b's browser (same profile, same session).
+func (b *browser) newTab(t *testing.T, name string) *browser {
+	t.Helper()
+	ctx, cancel := chromedp.NewContext(b.ctx)
+	t.Cleanup(cancel)
+	tab := &browser{name: name, ctx: ctx}
+	messages := chromedp.Console(ctx)
+	go func() {
+		for m, err := range messages {
+			if err != nil {
+				return
+			}
+			if m.Type == chromedp.ConsoleException {
+				tab.mu.Lock()
+				tab.errs = append(tab.errs, m.Text)
+				tab.mu.Unlock()
+			}
+		}
+	}()
+	return tab
+}
+
 func (b *browser) do(t *testing.T, step string, steps ...chromedp.Action[chromedp.Void]) {
 	t.Helper()
 	if err := chromedp.Do(b.ctx, steps...); err != nil {
@@ -369,6 +391,94 @@ func TestVoiceMessage(t *testing.T) {
 	bob.shot(t, "voice-player")
 
 	for _, b := range []*browser{alice, bob} {
+		if errs := b.errors(); len(errs) > 0 {
+			t.Errorf("%s: JavaScript errors: %v", b.name, errs)
+		}
+	}
+}
+
+// Sidebar favourites and sections are sealed, synced to the user's other
+// tabs and kept across reloads.
+func TestSidebarSectionsSync(t *testing.T) {
+	base := startServer(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+	alice := newBrowser(t, ctx, "alice")
+	bob := newBrowser(t, ctx, "bob")
+	alice.register(t, base, "alice")
+	bob.register(t, base, "bob")
+
+	// A DM, so there are two conversations.
+	alice.do(t, "open DM", chromedp.Click(chromedp.CSS(`.side-person[data-user="bob"]`)))
+	alice.waitJS(t, "DM open", `location.hash.indexOf("#/d/") === 0`)
+	dm, err := chromedp.Run(alice.ctx, chromedp.Evaluate[string](`location.hash.slice(4)`))
+	if err != nil || dm == "" {
+		t.Fatalf("DM id: %q %v", dm, err)
+	}
+	alice.setHash(t, "#/c/general")
+	alice.waitJS(t, "general open", `document.getElementById("conv-title").textContent === "#general"`)
+
+	// Star #general.
+	alice.do(t, "star", chromedp.Click(chromedp.CSS(`#conv-fav`)))
+	alice.waitJS(t, "in favourites", `!!document.querySelector('[data-sec="fav"] .side-conv[href="#/c/general"]')`)
+
+	// A second tab gets it from the server.
+	tab2 := alice.newTab(t, "alice-tab2")
+	tab2.do(t, "open", chromedp.Navigate(base+"/"), chromedp.WaitVisible(chromedp.CSS(`#composer-main textarea`)))
+	tab2.waitJS(t, "favourites synced", `!!document.querySelector('[data-sec="fav"] .side-conv[href="#/c/general"]')`)
+
+	// tab2 puts the DM into a new section from the context menu.
+	tab2.waitJS(t, "context menu", fmt.Sprintf(`(function () {
+		var a = document.querySelector('.side-conv[data-ch="%s"]');
+		if (!a) return false;
+		a.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 50, clientY: 300 }));
+		var b = document.querySelector('#side-ctx-menu [data-what="move"]');
+		if (!b) return false;
+		b.click();
+		return true;
+	})()`, dm))
+	tab2.do(t, "new section",
+		chromedp.WaitVisible(chromedp.CSS(`#dialog-body input[name=newName]`)),
+		chromedp.SendKeys(chromedp.CSS(`#dialog-body input[name=newName]`), "Clients"),
+		chromedp.Click(chromedp.CSS(`#dialog-ok`)),
+	)
+	inClients := fmt.Sprintf(`Array.from(document.querySelectorAll("#side-convs .side-section")).some(function (s) {
+		return s.querySelector(".side-toggle").textContent.indexOf("Clients") >= 0 && !!s.querySelector('.side-conv[data-ch="%s"]');
+	})`, dm)
+	tab2.waitJS(t, "section in tab2", inClients)
+	alice.waitJS(t, "section synced to tab1", inClients)
+
+	// Drag the DM from Clients into Favourites, above #general.
+	alice.waitJS(t, "drag", fmt.Sprintf(`(function () {
+		var src = document.querySelector('.side-conv[data-ch="%s"]');
+		var dst = document.querySelector('[data-sec="fav"] .side-conv[href="#/c/general"]');
+		if (!src || !dst) return false;
+		var dt = new DataTransfer();
+		var r = dst.getBoundingClientRect();
+		var at = { bubbles: true, cancelable: true, dataTransfer: dt, clientX: r.left + 5, clientY: r.top + 2 };
+		src.dispatchEvent(new DragEvent("dragstart", at));
+		dst.dispatchEvent(new DragEvent("dragover", at));
+		dst.dispatchEvent(new DragEvent("drop", at));
+		src.dispatchEvent(new DragEvent("dragend", at));
+		return true;
+	})()`, dm))
+	favOrder := fmt.Sprintf(`Array.from(document.querySelectorAll('[data-sec="fav"] .side-conv')).map(function (a) { return a.dataset.ch; }).join(",") === "%s," + document.querySelector('.side-conv[href="#/c/general"]').dataset.ch`, dm)
+	alice.waitJS(t, "dropped first in favourites", favOrder)
+	tab2.waitJS(t, "drop synced", favOrder)
+
+	// Collapse Channels in tab1; it stays collapsed after a reload.
+	alice.do(t, "collapse", chromedp.Click(chromedp.CSS(`[data-act=side-collapse][data-key=channels]`)))
+	alice.waitJS(t, "collapsed", `document.querySelector('[data-key=channels]').getAttribute("aria-expanded") === "false"`)
+	alice.do(t, "wait for save", chromedp.Sleep(time.Second))
+	alice.shot(t, "sidebar-sections")
+	alice.do(t, "reload", chromedp.Reload(), chromedp.WaitVisible(chromedp.CSS(`#composer-main textarea`)))
+	alice.waitJS(t, "kept after reload", favOrder+` && document.querySelector('[data-key=channels]').getAttribute("aria-expanded") === "false" &&
+		!!document.querySelector('[data-sec="fav"] .side-conv[href="#/c/general"]')`)
+
+	// Bob's sidebar is his own.
+	bob.waitJS(t, "bob unaffected", `!document.querySelector('[data-sec="fav"] .side-conv') && document.querySelectorAll("#side-convs .side-section").length === 3`)
+
+	for _, b := range []*browser{alice, tab2, bob} {
 		if errs := b.errors(); len(errs) > 0 {
 			t.Errorf("%s: JavaScript errors: %v", b.name, errs)
 		}

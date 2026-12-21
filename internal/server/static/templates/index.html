@@ -104,14 +104,8 @@
                     <span class="side-name">Disposable room</span>
                 </button>
             </nav>
-            <section class="side-section">
-                <div class="side-head"><span>Channels</span><button class="btn btn-sm btn-ghost" data-act="new-channel" id="new-channel-btn" title="New channel" aria-label="New channel">+</button></div>
-                <nav id="side-channels"></nav>
-            </section>
-            <section class="side-section">
-                <div class="side-head"><span>Direct messages</span><button class="btn btn-sm btn-ghost" data-act="new-dm" title="New direct message" aria-label="New direct message">+</button></div>
-                <nav id="side-dms"></nav>
-            </section>
+            <div id="side-convs" class="side-convs"></div>
+            <div class="menu side-ctx-menu" id="side-ctx-menu" role="menu" hidden></div>
             <section class="side-section">
                 <div class="side-head"><span>People</span></div>
                 <nav id="side-people"></nav>
@@ -140,6 +134,7 @@
         <main class="conv" id="conv">
             <div class="conv-header">
                 <div class="conv-heading">
+                    <button type="button" class="conv-fav" id="conv-fav" data-act="toggle-fav" hidden></button>
                     <span class="conv-title" id="conv-title"></span>
                     <span class="conv-badge" id="conv-badge" hidden></span>
                     <button type="button" class="conv-badge conv-retention" id="conv-retention" data-act="set-retention" hidden></button>
@@ -475,6 +470,7 @@
     <script src="/static/js/refs.js?v={{.V}}"></script>
     <script src="/static/js/quotes.js?v={{.V}}"></script>
     <script src="/static/js/voice.js?v={{.V}}"></script>
+    <script src="/static/js/prefs.js?v={{.V}}"></script>
     <script src="/static/js/drafts.js?v={{.V}}"></script>
     <script src="/static/js/outbox.js?v={{.V}}"></script>
     <script src="/static/js/switcher.js?v={{.V}}"></script>

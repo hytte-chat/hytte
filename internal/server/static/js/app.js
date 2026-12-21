@@ -512,6 +512,8 @@ function wsSend(type, content) {
 
 var HANDLERS = {
   hello: onHello,
+  prefs: onPrefs,
+  prefsConflict: onPrefsConflict,
   history: onHistory,
   historyAfter: onHistoryAfter,
   messageContext: onMessageContext,
@@ -651,6 +653,7 @@ function onHello(h) {
   S.hydratedCache = false;
   resetInFlightOutbox();
   if (!S.notify) loadNotify();
+  startPrefs();
   sendPresence(true);
   updateTopbarMe();
   renderSidebar();
@@ -757,7 +760,9 @@ function sortedChannels(filter) {
 function sideItem(ch) {
   var a = document.createElement("a");
   a.href = hashFor(ch);
-  a.className = "side-item";
+  a.className = "side-item side-conv";
+  a.dataset.ch = String(ch.id);
+  a.draggable = true;
   a.classList.toggle("active", ch.id === S.current);
   a.classList.toggle("unread", (ch.unread || 0) > 0 || (ch.threadUnread || 0) > 0);
   a.classList.toggle("muted", !!(S.notify && S.notify.channels[ch.id] === "nothing"));
@@ -799,14 +804,71 @@ function presenceDot(name) {
   return '<span class="dot dot-' + st + '" title="' + st + '"></span>';
 }
 
+function canCreateChannel() { return S.policy.channelCreation !== "admins" || S.admin; }
+
+var CHEVRON_SVG =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" width="10" height="10"><polyline points="6 9 12 15 18 9"/></svg>';
+var STAR_SVG =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>';
+var STAR_FILLED_SVG = STAR_SVG.replace('fill="none"', 'fill="currentColor"');
+
+// sideSection builds one collapsible sidebar section. key: "fav", a custom
+// section id, "channels" or "dms"; place: the section id items dropped
+// here go to ("" = no section).
+function sideSection(key, name, collapsed, items, opts) {
+  var sec = document.createElement("section");
+  sec.className = "side-section";
+  sec.dataset.sec = key;
+  sec.dataset.place = opts.place;
+  if (opts.manual) sec.dataset.manual = "1";
+  var unread = collapsed ? items.filter(function (c) { return (c.unread || 0) > 0 || (c.threadUnread || 0) > 0 || c.mentions > 0; }).length : 0;
+  var head = '<div class="side-head">' +
+    '<button type="button" class="side-toggle" data-act="side-collapse" data-key="' + esc(key) + '" aria-expanded="' + (!collapsed) + '">' +
+    '<span class="side-chevron">' + CHEVRON_SVG + "</span><span>" + esc(name) + "</span>" +
+    (unread ? '<span class="side-dot" title="Unread conversations"></span>' : "") + "</button>" +
+    (opts.extra || "") + "</div>";
+  sec.innerHTML = head;
+  var nav = document.createElement("nav");
+  nav.className = "side-list";
+  nav.hidden = collapsed;
+  // A collapsed section still shows the open conversation.
+  items.forEach(function (c) { if (!collapsed || c.id === S.current) nav.appendChild(sideItem(c)); });
+  if (collapsed && nav.children.length) nav.hidden = false;
+  if (!items.length && opts.empty) nav.innerHTML = '<p class="side-empty">' + opts.empty + "</p>";
+  sec.appendChild(nav);
+  if (!items.length && opts.hideEmpty) sec.classList.add("side-section-empty");
+  return sec;
+}
+
 function renderSidebar() {
-  var chs = $("side-channels"), dms = $("side-dms"), people = $("side-people");
-  chs.innerHTML = "";
-  dms.innerHTML = "";
+  var people = $("side-people");
+  var box = $("side-convs");
   people.innerHTML = "";
-  sortedChannels(function (c) { return !isDM(c); }).forEach(function (c) { chs.appendChild(sideItem(c)); });
-  sortedChannels(isDM).forEach(function (c) { dms.appendChild(sideItem(c)); });
-  if (!dms.children.length) dms.innerHTML = '<p class="side-empty">Click someone below to start a conversation.</p>';
+  box.innerHTML = "";
+  var convs = [];
+  S.channels.forEach(function (c) { convs.push({ id: c.id, dm: isDM(c), name: channelName(c).toLowerCase(), last: c.lastId || 0 }); });
+  var lay = HyttePrefs.layout(prefsView(), convs);
+  var get = function (list) { return list.map(function (x) { return S.channels.get(x.id); }); };
+  lay.sections.forEach(function (sec) {
+    var fav = sec.id === HyttePrefs.FAV;
+    box.appendChild(sideSection(sec.id, sec.name, sec.c, get(sec.items), {
+      place: sec.id,
+      manual: sec.sort === "manual",
+      hideEmpty: fav,
+      empty: fav ? "Drop here to add to favourites" : "Drag conversations here",
+      extra: fav ? "" : '<button class="btn btn-sm btn-ghost side-sec-menu" data-act="section-menu" data-id="' + esc(sec.id) + '" title="Section options" aria-label="Section options">⋯</button>',
+    }));
+  });
+  box.appendChild(sideSection("channels", "Channels", lay.c.channels, get(lay.channels), {
+    place: "",
+    extra: '<button class="btn btn-sm btn-ghost" data-act="new-channel" id="new-channel-btn" title="New channel" aria-label="New channel"' + (canCreateChannel() ? "" : " hidden") + ">+</button>",
+  }));
+  box.appendChild(sideSection("dms", "Direct messages", lay.c.dms, get(lay.dms), {
+    place: "",
+    empty: "Click someone below to start a conversation.",
+    extra: '<button class="btn btn-sm btn-ghost" data-act="new-dm" title="New direct message" aria-label="New direct message">+</button>',
+  }));
+  renderFavButton();
   var names = Array.from(S.users.keys()).filter(function (n) { return n !== S.me; });
   var rank = { active: 0, away: 1, offline: 2 };
   names.sort(function (a, b) {
@@ -918,7 +980,22 @@ function openChannel(ch, opts) {
   renderThreadJump();
 }
 
+function renderFavButton() {
+  var b = $("conv-fav");
+  if (!b) return;
+  var ch = currentChannel();
+  if (!ch || !window.HyttePrefs) { b.hidden = true; return; }
+  var on = HyttePrefs.sectionOf(prefsView(), ch.id) === HyttePrefs.FAV;
+  b.hidden = false;
+  b.classList.toggle("on", on);
+  b.innerHTML = on ? STAR_FILLED_SVG : STAR_SVG;
+  b.title = on ? "Remove from favourites" : "Add to favourites";
+  b.setAttribute("aria-label", b.title);
+  b.setAttribute("aria-pressed", String(on));
+}
+
 function renderHeader() {
+  renderFavButton();
   var ch = currentChannel();
   if (!ch) return;
   $("conv-title").textContent = channelLabel(ch);
@@ -1104,7 +1181,7 @@ var BOOKMARK_SVG =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><path d="M19 21l-7-5-7 5V5a2 2 0 012-2h10a2 2 0 012 2z"/></svg>';
 var QUOTE_SVG =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><path d="M3 21c3 0 7-1 7-8V5H3v7h4c0 3-1 5-4 5z"/><path d="M14 21c3 0 7-1 7-8V5h-7v7h4c0 3-1 5-4 5z"/></svg>';
-var MIC_SVG =
+var VOICE_SVG =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10v1a7 7 0 0014 0v-1"/><line x1="12" y1="18" x2="12" y2="22"/></svg>';
 var FORWARD_SVG =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><polyline points="15 17 20 12 15 7"/><path d="M4 18v-2a4 4 0 014-4h12"/></svg>';
@@ -2424,7 +2501,7 @@ function makeComposer(slot, kind) {
     '<button type="button" class="btn btn-sm btn-ghost" data-act="new-poll" title="Create encrypted poll (/poll)">' +
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg></button>' +
     (metaFlag("chat-upload") && window.MediaRecorder && navigator.mediaDevices
-      ? '<button type="button" class="btn btn-sm btn-ghost" data-act="voice-record" title="Record a voice message">' + MIC_SVG + "</button>"
+      ? '<button type="button" class="btn btn-sm btn-ghost" data-act="voice-record" title="Record a voice message">' + VOICE_SVG + "</button>"
       : "") +
     (metaFlag("chat-upload")
       ? '<button type="button" class="btn btn-sm btn-ghost" data-act="attach" title="Attach a file">' +
@@ -4864,6 +4941,11 @@ function dmUser(name) {
 
 function convMenuItems(ch) {
   var items = [];
+  if (window.HyttePrefs) {
+    var inFav = HyttePrefs.sectionOf(prefsView(), ch.id) === HyttePrefs.FAV;
+    items.push(["toggle-fav", inFav ? "Remove from favourites" : "Add to favourites"]);
+    items.push(["move-to-section", "Move to section…"]);
+  }
   if (!isDM(ch)) items.push(["set-topic", "Set topic"]);
   if (ch.kind === "private") items.push(["invite", "Invite people"]);
   items.push(["members", "Members"]);
@@ -5342,7 +5424,8 @@ function noteFlags(u) {
 function updateAdminUI() {
   $("admin-item").hidden = !S.admin;
   $("admin-badge").textContent = S.admin && S.reports ? String(S.reports) : "";
-  $("new-channel-btn").hidden = S.policy.channelCreation === "admins" && !S.admin;
+  var ncb = $("new-channel-btn");
+  if (ncb) ncb.hidden = !canCreateChannel();
   var roomBtn = $("side-room-btn");
   if (roomBtn) roomBtn.hidden = S.policy.disposableRooms === "off";
 }
@@ -6618,6 +6701,264 @@ function renderRefs(card, plainText) {
   });
 }
 
+// ── Sidebar sections & favourites (1.3) ──────────────────────────────────────
+//
+// The preferences are sealed to this account's identity key ("sidebar-prefs")
+// and synced through the server with a version counter. Local changes are
+// kept as operations: pending (not sent yet) and inflight (sent, waiting
+// for the server's echo with our rid). A conflict means another device saved
+// first: its version becomes the base and our operations are replayed on it.
+
+var PREFS = { base: null, version: 0, loaded: false, pending: [], inflight: null, timer: null, queue: Promise.resolve() };
+
+function prefsView() {
+  if (!window.HyttePrefs) return null;
+  var ops = (PREFS.inflight ? PREFS.inflight.ops : []).concat(PREFS.pending);
+  return HyttePrefs.applyAll(PREFS.base || HyttePrefs.defaults(), ops);
+}
+
+function startPrefs() {
+  if (!window.HyttePrefs) return;
+  if (PREFS.inflight) {
+    // Sent before the connection dropped, maybe never stored: send again.
+    PREFS.pending = PREFS.inflight.ops.concat(PREFS.pending);
+    PREFS.inflight = null;
+  }
+  PREFS.loaded = false;
+  wsSend("getPrefs", {});
+}
+
+function openPrefs(data) {
+  if (!data) return Promise.resolve(HyttePrefs.defaults());
+  return unlockIdentity().then(function (id) {
+    return E2E.openForSelf(id.dh, myPublicDH(), id.keyId, "sidebar-prefs", data);
+  }).then(function (json) {
+    return HyttePrefs.normalize(JSON.parse(json));
+  }, function () {
+    // Sealed for keys this account no longer has (a reset): start over;
+    // the next change overwrites it.
+    return HyttePrefs.defaults();
+  });
+}
+
+function onPrefs(ev) {
+  PREFS.queue = PREFS.queue.then(function () {
+    if (PREFS.loaded && ev.version < PREFS.version) return;
+    return openPrefs(ev.data).then(function (st) {
+      PREFS.base = st;
+      PREFS.version = ev.version;
+      PREFS.loaded = true;
+      if (PREFS.inflight && ev.rid && ev.rid === PREFS.inflight.rid) PREFS.inflight = null;
+      renderSidebar();
+      flushPrefs();
+    });
+  });
+}
+
+function onPrefsConflict(ev) {
+  PREFS.queue = PREFS.queue.then(function () {
+    if (!PREFS.inflight || ev.rid !== PREFS.inflight.rid) return;
+    return openPrefs(ev.data).then(function (st) {
+      PREFS.base = st;
+      PREFS.version = ev.version;
+      PREFS.pending = PREFS.inflight.ops.concat(PREFS.pending);
+      PREFS.inflight = null;
+      renderSidebar();
+      flushPrefs();
+    });
+  });
+}
+
+function changePrefs(op) {
+  if (!window.HyttePrefs) return;
+  PREFS.pending.push(op);
+  renderSidebar();
+  clearTimeout(PREFS.timer);
+  PREFS.timer = setTimeout(flushPrefs, 400);
+}
+
+function flushPrefs() {
+  if (!PREFS.loaded || PREFS.inflight || !PREFS.pending.length) return;
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  var ops = PREFS.pending;
+  PREFS.pending = [];
+  var rid = Array.from(crypto.getRandomValues(new Uint8Array(8)), function (b) { return (b + 256).toString(16).slice(1); }).join("");
+  PREFS.inflight = { rid: rid, ops: ops };
+  var next = HyttePrefs.applyAll(PREFS.base, ops);
+  var version = PREFS.version;
+  unlockIdentity().then(function (id) {
+    return E2E.sealForSelf(id.dh, myPublicDH(), id.keyId, "sidebar-prefs", JSON.stringify(next));
+  }).then(function (data) {
+    if (!PREFS.inflight || PREFS.inflight.rid !== rid) return;
+    if (!ws || ws.readyState !== WebSocket.OPEN) throw new Error("offline");
+    ws.send(JSON.stringify({ type: "setPrefs", content: { data: data, version: version, rid: rid } }));
+  }).catch(function () {
+    if (PREFS.inflight && PREFS.inflight.rid === rid) {
+      PREFS.pending = ops.concat(PREFS.pending);
+      PREFS.inflight = null;
+    }
+  });
+}
+
+function toggleFav(chId) {
+  var inFav = HyttePrefs.sectionOf(prefsView(), chId) === HyttePrefs.FAV;
+  changePrefs({ op: "place", ch: chId, to: inFav ? "" : HyttePrefs.FAV });
+}
+
+function newSectionID() {
+  return HyttePrefs.newSectionID(crypto.getRandomValues(new Uint8Array(8)));
+}
+
+// pickSection asks which section a conversation goes to (or a new one).
+function pickSection(chId) {
+  var ch = S.channels.get(chId);
+  if (!ch) return;
+  var st = prefsView();
+  var cur = HyttePrefs.sectionOf(st, chId);
+  var opt = function (val, label, checked) {
+    return '<label class="fwd-option"><input type="radio" name="sec" value="' + esc(val) + '"' + (checked ? " checked" : "") + "> " + label + "</label>";
+  };
+  var html = '<div class="fwd-list" role="radiogroup" aria-label="Sections">' +
+    opt("", isDM(ch) ? "Direct messages (no section)" : "Channels (no section)", cur === "") +
+    st.sections.map(function (s) { return opt(s.id, esc(s.name), cur === s.id); }).join("") +
+    opt("+new", "New section…", false) + "</div>" +
+    '<label class="auth-field"><span>New section name</span><input class="auth-input" name="newName" maxlength="40" placeholder="e.g. Projects"></label>';
+  dialog("Move " + channelLabel(ch) + " to…", html, "Move").then(function (f) {
+    if (!f) return;
+    var sel = f.querySelector('input[name="sec"]:checked');
+    var val = sel ? sel.value : "";
+    var name = f.newName.value.trim();
+    if (val === "+new" || (name && val === "")) {
+      if (!name) return toast("Give the new section a name", "warn");
+      if (st.sections.length - 1 >= HyttePrefs.MAX_SECTIONS) return toast("You have the most sections there can be", "warn");
+      var id = newSectionID();
+      changePrefs({ op: "addSection", id: id, name: name });
+      val = id;
+    }
+    changePrefs({ op: "place", ch: chId, to: val });
+  });
+  var nameInput = document.querySelector('#dialog-body input[name="newName"]');
+  if (nameInput) nameInput.addEventListener("input", function () {
+    var n = document.querySelector('#dialog-body input[name="sec"][value="+new"]');
+    if (n && nameInput.value.trim()) n.checked = true;
+  });
+}
+
+function renameSection(id) {
+  var sec = prefsView().sections.filter(function (s) { return s.id === id; })[0];
+  if (!sec) return;
+  dialog("Rename section", '<label class="auth-field"><span>Name</span><input class="auth-input" name="name" maxlength="40" value="' + esc(sec.name) + '"></label>', "Rename")
+    .then(function (f) { if (f && f.name.value.trim()) changePrefs({ op: "renameSection", id: id, name: f.name.value }); });
+}
+
+function deleteSection(id) {
+  var sec = prefsView().sections.filter(function (s) { return s.id === id; })[0];
+  if (!sec) return;
+  confirmDialog("Delete " + sec.name + "?", "Its conversations go back to Channels and Direct messages. Nobody else is affected.", "Delete")
+    .then(function (ok) { if (ok) changePrefs({ op: "deleteSection", id: id }); });
+}
+
+function moveSectionBy(id, delta) {
+  var secs = prefsView().sections;
+  var i = secs.map(function (s) { return s.id; }).indexOf(id);
+  if (i > 0) changePrefs({ op: "moveSection", id: id, index: i + delta });
+}
+
+function showSideMenu(x, y, items, data) {
+  var m = $("side-ctx-menu");
+  closeMenus();
+  m.dataset.ch = data.ch || "";
+  m.dataset.sec = data.sec || "";
+  m.innerHTML = items.map(function (it) {
+    return '<button type="button" role="menuitem" data-act="side-ctx" data-what="' + it[0] + '"' + (it[2] ? ' class="' + it[2] + '"' : "") + "><span>" + esc(it[1]) + "</span></button>";
+  }).join("");
+  m.hidden = false;
+  var r = m.getBoundingClientRect();
+  m.style.left = Math.max(4, Math.min(x, window.innerWidth - r.width - 4)) + "px";
+  m.style.top = Math.max(4, Math.min(y, window.innerHeight - r.height - 4)) + "px";
+  var first = m.querySelector("button");
+  if (first) first.focus();
+}
+
+function openSectionMenu(id, anchor) {
+  var st = prefsView();
+  var i = st.sections.map(function (s) { return s.id; }).indexOf(id);
+  if (i <= 0) return;
+  var sec = st.sections[i];
+  var sorts = [["manual", "Sort: my order"], ["alpha", "Sort: A–Z"], ["recent", "Sort: recent activity"]];
+  var items = [["sec-rename", "Rename…"]].concat(sorts.map(function (s) {
+    return ["sec-sort-" + s[0], (sec.sort === s[0] ? "✓ " : "") + s[1]];
+  }));
+  if (i > 1) items.push(["sec-up", "Move up"]);
+  if (i < st.sections.length - 1) items.push(["sec-down", "Move down"]);
+  items.push(["sec-delete", "Delete section", "danger"]);
+  var r = anchor.getBoundingClientRect();
+  showSideMenu(r.left, r.bottom + 2, items, { sec: id });
+}
+
+document.addEventListener("contextmenu", function (e) {
+  var a = e.target.closest && e.target.closest(".side-conv");
+  if (!a || !window.HyttePrefs) return;
+  e.preventDefault();
+  var id = Number(a.dataset.ch);
+  var where = HyttePrefs.sectionOf(prefsView(), id);
+  var items = [["fav", where === HyttePrefs.FAV ? "Remove from favourites" : "Add to favourites"], ["move", "Move to section…"]];
+  if (where && where !== HyttePrefs.FAV) items.push(["unplace", "Remove from section"]);
+  var x = e.clientX, y = e.clientY;
+  if (!x && !y) { var r = a.getBoundingClientRect(); x = r.left + 24; y = r.bottom; }
+  showSideMenu(x, y, items, { ch: String(id) });
+});
+
+// Drag and drop between sections. Within a section sorted "my order",
+// the drop position sets the order.
+var sideDrag = null;
+document.addEventListener("dragstart", function (e) {
+  var a = e.target.closest && e.target.closest(".side-conv");
+  if (!a) return;
+  sideDrag = Number(a.dataset.ch);
+  e.dataTransfer.effectAllowed = "move";
+  e.dataTransfer.setData("text/x-hytte-conv", a.dataset.ch);
+  document.body.classList.add("side-dragging");
+});
+document.addEventListener("dragend", function () {
+  sideDrag = null;
+  document.body.classList.remove("side-dragging");
+  document.querySelectorAll(".side-drop-before, .side-drop-into").forEach(function (n) { n.classList.remove("side-drop-before", "side-drop-into"); });
+});
+function sideDropTarget(e) {
+  if (sideDrag === null) return null;
+  var sec = e.target.closest && e.target.closest("#side-convs .side-section");
+  if (!sec) return null;
+  var before = null;
+  if (sec.dataset.manual) {
+    var items = Array.from(sec.querySelectorAll(".side-conv"));
+    before = items.find(function (it) { var r = it.getBoundingClientRect(); return e.clientY < r.top + r.height / 2; }) || null;
+  }
+  return { sec: sec, before: before };
+}
+document.addEventListener("dragover", function (e) {
+  var t = sideDropTarget(e);
+  if (!t) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = "move";
+  document.querySelectorAll(".side-drop-before, .side-drop-into").forEach(function (n) { n.classList.remove("side-drop-before", "side-drop-into"); });
+  if (t.before) t.before.classList.add("side-drop-before");
+  else t.sec.classList.add("side-drop-into");
+});
+document.addEventListener("drop", function (e) {
+  var t = sideDropTarget(e);
+  if (!t) return;
+  e.preventDefault();
+  var id = sideDrag;
+  var to = t.sec.dataset.place || "";
+  var op = { op: "place", ch: id, to: to };
+  if (to && t.before) {
+    var ids = Array.from(t.sec.querySelectorAll(".side-conv")).map(function (n) { return Number(n.dataset.ch); }).filter(function (x) { return x !== id; });
+    op.index = ids.indexOf(Number(t.before.dataset.ch));
+  }
+  changePrefs(op);
+});
+
 // ── Voice messages (1.3) ─────────────────────────────────────────────────────
 
 var playingVoice = null; // the Audio element playing now, one at a time
@@ -6749,7 +7090,7 @@ function renderVoiceBar(comp) {
   }
   bar.innerHTML =
     '<button type="button" class="btn btn-sm btn-ghost voice-preview-btn" data-act="voice-preview" title="Listen">' + (r.previewing ? "❚❚" : "▶") + "</button>" +
-    '<span class="voice-rec-label">' + MIC_SVG + " Voice message · " + HytteVoice.fmtDuration(r.elapsed) + "</span>" +
+    '<span class="voice-rec-label">' + VOICE_SVG + " Voice message · " + HytteVoice.fmtDuration(r.elapsed) + "</span>" +
     '<button type="button" class="btn btn-sm btn-ghost btn-danger-ghost" data-act="voice-discard">Delete</button>' +
     '<button type="button" class="btn btn-sm btn-accent" data-act="voice-send"' + (r.sending ? " disabled" : "") + ">" +
     (r.sending ? "Sending…" : "Send") + "</button>";
@@ -10425,6 +10766,30 @@ var ACTIONS = {
   send: function (el) { var c = composerOf(el); if (c) send(c); },
   attach: function (el) { var c = composerOf(el); if (c) openAttach(c); },
   "cancel-edit": function (el) { var c = composerOf(el); if (c) { exitEdit(c); c.input.focus(); } },
+  "toggle-fav": function () { var ch = currentChannel(); if (ch) toggleFav(ch.id); },
+  "move-to-section": function () { var ch = currentChannel(); if (ch) pickSection(ch.id); },
+  "side-collapse": function (el) {
+    var key = el.dataset.key;
+    var v = HyttePrefs.layout(prefsView(), []);
+    var on = key === "channels" || key === "dms" ? !v.c[key]
+      : !(v.sections.filter(function (s) { return s.id === key; })[0] || {}).c;
+    changePrefs({ op: "collapse", key: key, on: on });
+  },
+  "section-menu": function (el) { openSectionMenu(el.dataset.id, el); },
+  "side-ctx": function (el) {
+    var m = $("side-ctx-menu");
+    var id = Number(m.dataset.ch);
+    var what = el.dataset.what;
+    closeMenus();
+    if (!id) return;
+    if (what === "fav") toggleFav(id);
+    else if (what === "move") pickSection(id);
+    else if (what === "unplace") changePrefs({ op: "place", ch: id, to: "" });
+    else if (what === "sec-rename") renameSection(m.dataset.sec);
+    else if (what === "sec-delete") deleteSection(m.dataset.sec);
+    else if (what === "sec-up" || what === "sec-down") moveSectionBy(m.dataset.sec, what === "sec-up" ? -1 : 1);
+    else if (what.indexOf("sec-sort-") === 0) changePrefs({ op: "sort", id: m.dataset.sec, sort: what.slice(9) });
+  },
   "voice-record": function (el) { var c = composerOf(el); if (c) startVoice(c); },
   "voice-stop": function (el) { var c = composerOf(el); if (c) stopVoice(c); },
   "voice-discard": function (el) { var c = composerOf(el); if (c) { discardVoice(c); c.input.focus(); } },

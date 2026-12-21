@@ -109,7 +109,7 @@ func (c *Client) fail(what string, err error) {
 		errors.Is(err, chat.ErrAdminsOnly), errors.Is(err, db.ErrBadReport),
 		errors.Is(err, chat.ErrTooLarge), errors.Is(err, db.ErrPollClosed), errors.Is(err, chat.ErrTooMany), errors.Is(err, chat.ErrBotVote),
 		errors.Is(err, db.ErrNotPoll), errors.Is(err, db.ErrBadProfile),
-		errors.Is(err, db.ErrBadRetention):
+		errors.Is(err, db.ErrBadRetention), errors.Is(err, db.ErrBadPrefs):
 		msg = err.Error()
 	case errors.Is(err, db.ErrNotFound):
 		msg = what + ": not found"
@@ -951,6 +951,42 @@ func (c *Client) dispatchReadPump(packet Packet) {
 			StatusExpiresAt int64  `json:"statusExpiresAt,omitempty"`
 		}{"userStatus", c.Username, st.Emoji, st.Text, st.ExpiresAt}, nil)
 
+	case "getPrefs":
+		p, err := ch.Prefs(c.UserID)
+		if err != nil {
+			c.fail("Loading preferences", err)
+			return
+		}
+		c.sendDirect(prefsEvent{Type: "prefs", Data: p.Data, Version: p.Version})
+
+	case "setPrefs":
+		if !c.hub.limiter.allow(c.UserID, "prefs", 60, 20) {
+			c.sendError("saving preferences too quickly — slow down")
+			return
+		}
+		var in struct {
+			Data    string `json:"data"`
+			Version int64  `json:"version"`
+			RID     string `json:"rid"`
+		}
+		if !decode(&in) {
+			return
+		}
+		if len(in.RID) > 64 {
+			in.RID = ""
+		}
+		p, err := ch.SetPrefs(c.UserID, in.Data, in.Version)
+		if errors.Is(err, db.ErrPrefsConflict) {
+			c.sendDirect(prefsEvent{Type: "prefsConflict", Data: p.Data, Version: p.Version, RID: in.RID})
+			return
+		}
+		if err != nil {
+			c.fail("Saving preferences", err)
+			return
+		}
+		// Every tab of this user, this one included (it confirms by rid).
+		c.hub.SendUser(c.UserID, prefsEvent{Type: "prefs", Data: p.Data, Version: p.Version, RID: in.RID})
+
 	default:
 		if c.handleHuddlePacket(packet, decode) {
 			return
@@ -1185,4 +1221,12 @@ func PolicyEvent(s db.ServerSettings) any {
 		Type     string `json:"type"`
 		Settings policy `json:"settings"`
 	}{"settings", policyOf(s)}
+}
+
+// prefsEvent carries a user's sealed preferences (only ever to that user).
+type prefsEvent struct {
+	Type    string `json:"type"`
+	Data    string `json:"data"`
+	Version int64  `json:"version"`
+	RID     string `json:"rid,omitempty"`
 }

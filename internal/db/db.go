@@ -436,6 +436,16 @@ var migrations = []string{
 	// 26: how each session signed in (M-2): 'local' (password), 'oidc'
 	// (SSO) or 'passkey'. --oidc-trust-idp-mfa only applies to 'oidc'.
 	`ALTER TABLE sessions ADD COLUMN auth_method TEXT NOT NULL DEFAULT 'local';`,
+	// 27: per-user client preferences (sidebar sections and favourites,
+	// 1.3), sealed in the browser to the user's own identity key ("S1:…").
+	// The server sees only their size and when they change. version is a
+	// compare-and-swap counter so two devices can't overwrite each other.
+	`CREATE TABLE user_prefs (
+		user_id    INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+		data       TEXT    NOT NULL,
+		version    INTEGER NOT NULL,
+		updated_at INTEGER NOT NULL
+	 );`,
 }
 
 // LegacySuffix is appended to a pre-E2E-v2 database (and its uploads
