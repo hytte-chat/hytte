@@ -21,6 +21,8 @@ import (
 	"testing"
 	"time"
 
+	"os"
+
 	"github.com/chromedp/chromedp"
 	"github.com/chromedp/chromedp/kb"
 
@@ -220,6 +222,110 @@ func TestMediaAttachmentsPlayInline(t *testing.T) {
 	if err != nil || n != 2 {
 		t.Errorf("download buttons: %d, %v", n, err)
 	}
+	for _, b := range []*browser{alice, bob} {
+		if errs := b.errors(); len(errs) > 0 {
+			t.Errorf("%s: JavaScript errors: %v", b.name, errs)
+		}
+	}
+}
+
+// clickMsgAction clicks message action act on the message whose body contains
+// text (actions only show on hover, so it clicks from script).
+func (b *browser) clickMsgAction(t *testing.T, text, act string) {
+	t.Helper()
+	js := fmt.Sprintf(`(function () {
+		var card = Array.from(document.querySelectorAll(".msg")).find(function (c) {
+			var b = c.querySelector(".msg-body"); return b && b.textContent.indexOf(%q) >= 0;
+		});
+		var btn = card && card.querySelector('.msg-actions [data-act=%q]');
+		if (!btn) return false;
+		btn.click();
+		return true;
+	})()`, text, act)
+	b.waitJS(t, act+" on "+text, js)
+}
+
+// shot saves a screenshot to $HYTTE_SMOKE_SHOTS/<name>.png when that is set.
+func (b *browser) shot(t *testing.T, name string) {
+	t.Helper()
+	dir := os.Getenv("HYTTE_SMOKE_SHOTS")
+	if dir == "" {
+		return
+	}
+	if err := chromedp.Do(b.ctx, chromedp.EmulateViewport(1200, 800), chromedp.Sleep(300*time.Millisecond)); err != nil {
+		t.Logf("screenshot %s: %v", name, err)
+		return
+	}
+	buf, err := chromedp.Run(b.ctx, chromedp.CaptureScreenshot())
+	if err != nil {
+		t.Logf("screenshot %s: %v", name, err)
+		return
+	}
+	if err := os.WriteFile(filepath.Join(dir, name+".png"), buf, 0o644); err != nil {
+		t.Logf("screenshot %s: %v", name, err)
+	}
+}
+
+func (b *browser) setHash(t *testing.T, hash string) {
+	t.Helper()
+	if _, err := chromedp.Run(b.ctx, chromedp.Evaluate[string](fmt.Sprintf(`location.hash = %q`, hash))); err != nil {
+		t.Fatalf("%s: go to %s: %v", b.name, hash, err)
+	}
+}
+
+// Quote-replies show the real quoted message; forwards are re-encrypted
+// for another conversation and say who wrote them originally.
+func TestQuoteAndForward(t *testing.T) {
+	base := startServer(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+	alice := newBrowser(t, ctx, "alice")
+	bob := newBrowser(t, ctx, "bob")
+	alice.register(t, base, "alice")
+	bob.register(t, base, "bob")
+
+	original := "please review the cabin plan"
+	alice.post(t, original)
+	bob.waitText(t, original)
+
+	// Quote-reply.
+	bob.clickMsgAction(t, original, "quote")
+	bob.waitJS(t, "quote bar", `!document.querySelector("#composer-main .chat-quote").hidden`)
+	bob.shot(t, "quote-composer")
+	bob.post(t, "on it")
+	alice.waitJS(t, "quote rendered", fmt.Sprintf(`Array.from(document.querySelectorAll(".msg")).some(function (c) {
+		var q = c.querySelector(".msg-quote"), b = c.querySelector(".msg-body");
+		return q && !q.hidden && !q.disabled && q.textContent.indexOf(%q) >= 0 && b.textContent.indexOf("on it") >= 0;
+	})`, original))
+	alice.shot(t, "quote-rendered")
+	bob.waitJS(t, "quote bar cleared", `document.querySelector("#composer-main .chat-quote").hidden`)
+
+	// Forward into a DM with alice.
+	bob.do(t, "open DM", chromedp.Click(chromedp.CSS(`.side-person[data-user="alice"]`)))
+	bob.waitJS(t, "DM open", `location.hash.indexOf("#/d/") === 0`)
+	dm, err := chromedp.Run(bob.ctx, chromedp.Evaluate[string](`location.hash.slice(4)`))
+	if err != nil || dm == "" {
+		t.Fatalf("DM id: %q %v", dm, err)
+	}
+	bob.setHash(t, "#/c/general")
+	bob.waitText(t, original)
+	bob.clickMsgAction(t, original, "forward")
+	bob.do(t, "pick DM",
+		chromedp.WaitVisible(chromedp.CSS(`#dialog-body .fwd-list`)),
+		chromedp.Click(chromedp.CSS(`#dialog-body input[name=target][value="`+dm+`"]`)),
+		chromedp.SendKeys(chromedp.CSS(`#dialog-body textarea[name=comment]`), "FYI"),
+	)
+	bob.shot(t, "forward-dialog")
+	bob.do(t, "send forward", chromedp.Click(chromedp.CSS(`#dialog-ok`)))
+
+	alice.setHash(t, "#/d/"+dm)
+	alice.waitJS(t, "forward rendered", fmt.Sprintf(`Array.from(document.querySelectorAll(".msg .msg-fwd")).some(function (f) {
+		return f.querySelector(".msg-fwd-body").textContent.indexOf(%q) >= 0 &&
+			f.querySelector(".msg-fwd-head").textContent.indexOf("originally from") >= 0 &&
+			f.closest(".msg-body").textContent.indexOf("FYI") >= 0;
+	})`, original))
+	alice.shot(t, "forward-rendered")
+
 	for _, b := range []*browser{alice, bob} {
 		if errs := b.errors(); len(errs) > 0 {
 			t.Errorf("%s: JavaScript errors: %v", b.name, errs)

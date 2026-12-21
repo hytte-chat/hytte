@@ -4508,3 +4508,98 @@ body.density-cards .preview {
         padding: 8px 10px 10px;
     }
 }
+
+/* ── Quote-replies & forwarded messages (1.3) ─────────────────────────────── */
+.msg-quote {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+    max-width: 560px;
+    margin: 2px 0 4px;
+    padding: 4px 10px;
+    border: 0;
+    border-left: 3px solid var(--bg3);
+    border-radius: 0 var(--r) var(--r) 0;
+    background: var(--bg1);
+    color: var(--text2);
+    font: inherit;
+    font-size: 13px;
+    text-align: left;
+    cursor: pointer;
+}
+.msg-quote[hidden] { display: none; }
+.msg-quote:not(:disabled):hover { border-left-color: var(--accent); color: var(--text); }
+.msg-quote:disabled { cursor: default; }
+.msg-quote-loading { font-style: italic; font-size: 12px; }
+.msg-quote-head {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    color: var(--text);
+}
+.msg-quote-time,
+.msg-quote-note { color: var(--text2); font-size: 11px; }
+.msg-quote-note { font-style: italic; }
+.msg-quote-text {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+}
+.msg-quote-text.muted,
+.msg-quote-gone .msg-quote-text { font-style: italic; }
+
+.chat-quote {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 10px;
+    font-size: 12px;
+    color: var(--text2);
+    background: var(--bg1);
+    border-left: 3px solid var(--accent);
+    border-radius: 0 var(--r) var(--r) 0;
+}
+.chat-quote[hidden] { display: none; }
+.chat-quote-label { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+.chat-quote-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.msg-fwd {
+    margin-top: 4px;
+    max-width: 640px;
+    padding: 6px 12px;
+    border-left: 3px solid var(--bg3);
+    border-radius: 0 var(--r) var(--r) 0;
+    background: var(--bg1);
+}
+.msg-fwd-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-bottom: 2px;
+    font-size: 12px;
+    color: var(--text2);
+}
+.msg-fwd-handle { color: var(--text2); }
+
+.fwd-list {
+    display: flex;
+    flex-direction: column;
+    max-height: 240px;
+    overflow-y: auto;
+    margin: 6px 0 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--r);
+}
+.fwd-option {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 10px;
+    cursor: pointer;
+}
+.fwd-option[hidden] { display: none; }
+.fwd-option:hover { background: var(--bg1); }

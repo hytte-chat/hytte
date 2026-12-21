@@ -1102,6 +1102,10 @@ var PIN_SVG =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 01-1.11 1.79l-1.78.9A2 2 0 005 15.24V16a1 1 0 001 1h12a1 1 0 001-1v-.76a2 2 0 00-1.11-1.79l-1.78-.9A2 2 0 0115 10.76V7a1 1 0 011-1 2 2 0 000-4H8a2 2 0 000 4 1 1 0 011 1z"/></svg>';
 var BOOKMARK_SVG =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><path d="M19 21l-7-5-7 5V5a2 2 0 012-2h10a2 2 0 012 2z"/></svg>';
+var QUOTE_SVG =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><path d="M3 21c3 0 7-1 7-8V5H3v7h4c0 3-1 5-4 5z"/><path d="M14 21c3 0 7-1 7-8V5h-7v7h4c0 3-1 5-4 5z"/></svg>';
+var FORWARD_SVG =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><polyline points="15 17 20 12 15 7"/><path d="M4 18v-2a4 4 0 014-4h12"/></svg>';
 
 function canPinIn(ch) {
   return !!ch && (ch.kind !== "channel" || S.policy.pinning !== "admins" || S.admin);
@@ -1133,6 +1137,7 @@ function buildMessage(msg, ch, ctx) {
     '<span class="msg-edited"' + (msg.edited ? "" : " hidden") + ">(edited)</span>" +
     '<span class="msg-pinned-badge"' + (msg.pinned ? "" : " hidden") + ' title="Pinned in this conversation">' + PIN_SVG + " pinned</span>" +
     '<span class="msg-warn" hidden title="The signature doesn\'t match the sender: this message may not be from ' + esc(msg.author) + '">' + WARN_SVG + " unverified</span></div>" +
+    '<button type="button" class="msg-quote" data-act="jump-ref" hidden></button>' +
     '<div class="msg-body"></div>' +
     '<div class="msg-poll"></div>' +
     '<div class="msg-refs"></div>' +
@@ -1145,6 +1150,8 @@ function buildMessage(msg, ch, ctx) {
         '<button class="btn btn-sm btn-ghost" data-act="copy" title="Copy text">' + COPY_SVG + "</button>"
       : '<button class="btn btn-sm btn-ghost" data-act="react" title="Add reaction">' + REACT_SVG + "</button>" +
         (ctx === "channel" ? '<button class="btn btn-sm btn-ghost" data-act="reply" title="Reply in thread">' + REPLY_SVG + "</button>" : "") +
+        '<button class="btn btn-sm btn-ghost" data-act="quote" title="Quote reply">' + QUOTE_SVG + "</button>" +
+        '<button class="btn btn-sm btn-ghost" data-act="forward" title="Forward">' + FORWARD_SVG + "</button>" +
         '<button class="btn btn-sm btn-ghost" data-act="copy-link" title="Copy message link">' + LINK_SVG + "</button>" +
         (canPinIn(ch) ? '<button class="btn btn-sm btn-ghost' + (msg.pinned ? " active" : "") + '" data-act="pin" title="' + (msg.pinned ? "Unpin message" : "Pin message") + '">' + PIN_SVG + "</button>" : "") +
         '<button class="btn btn-sm btn-ghost' + (saved ? " active" : "") + '" data-act="bookmark" title="' + (saved ? "Remove from Saved" : "Save message") + '">' + BOOKMARK_SVG + "</button>" +
@@ -1215,6 +1222,8 @@ function openMessage(msg, ch) {
           prev: Array.isArray(p.p) ? p.p.slice(0, Media.MAX_PREVIEWS) : [],
           imgs: p.i && typeof p.i === "object" && !Array.isArray(p.i) ? p.i : {},
           poll: p.poll && typeof p.poll === "object" && !Array.isArray(p.poll) ? p.poll : null,
+          quote: window.HytteQuotes ? HytteQuotes.parseQuote(p.q) : null,
+          fwd: window.HytteQuotes ? HytteQuotes.parseForward(p.f) : null,
           verified: verified,
           uuid: r.uuid || "",
           seq: r.seq || 0,
@@ -1250,6 +1259,9 @@ function renderBody(bodyEl, ch) {
       bodyEl._att = null;
       bodyEl._prev = null;
       bodyEl._imgs = null;
+      bodyEl._quote = null;
+      bodyEl._fwd = null;
+      if (card) renderQuote(card, ch, null);
       if (warn) warn.hidden = true;
       renderLocked(bodyEl, r.error === "nokey"
         ? "🔒 Waiting for the key: a member who is online shares it automatically"
@@ -1262,6 +1274,8 @@ function renderBody(bodyEl, ch) {
     bodyEl._imgs = r.imgs;
     bodyEl._uuid = r.uuid;
     bodyEl._seq = r.seq;
+    bodyEl._quote = r.quote || null;
+    bodyEl._fwd = r.fwd || null;
     if (warn) warn.hidden = r.verified;
     bodyEl._poll = r.poll;
     if (r.poll && card && card._msg && card._msg.poll) {
@@ -1272,11 +1286,17 @@ function renderBody(bodyEl, ch) {
         var pb = card.querySelector(".msg-poll");
         if (pb) pb.innerHTML = "";
       }
-      renderMarkdown(bodyEl, r.text, r.imgs);
+      if (r.fwd) renderForward(bodyEl, r);
+      else renderMarkdown(bodyEl, r.text, r.imgs);
     }
-    renderFiles(bodyEl, r.att);
-    renderPreviews(bodyEl, r.prev);
-    if (card) renderRefs(card, r.text);
+    if (!r.fwd || (r.poll && card && card._msg && card._msg.poll)) {
+      renderFiles(bodyEl, r.att);
+      renderPreviews(bodyEl, r.prev);
+    }
+    if (card) {
+      renderRefs(card, r.fwd ? (r.fwd.c ? r.fwd.c + "\n" : "") + r.fwd.t : r.text);
+      renderQuote(card, ch, r.quote);
+    }
     return plain;
   });
 }
@@ -2391,6 +2411,7 @@ function makeComposer(slot, kind) {
     '<div class="composer">' +
     '<div class="chat-editing" hidden><span>Editing your message &middot; <b>Esc</b> to cancel</span>' +
     '<button type="button" class="btn btn-sm btn-ghost" data-act="cancel-edit">cancel</button></div>' +
+    '<div class="chat-quote" hidden></div>' +
     '<div class="chat-previews"></div>' +
     '<div class="chat-attachments"></div>' +
     '<div class="chat-input-wrap">' +
@@ -2424,6 +2445,8 @@ function makeComposer(slot, kind) {
     previewTimer: null,
     editBar: root.querySelector(".chat-editing"),
     editingId: null,
+    quoteBar: root.querySelector(".chat-quote"),
+    quote: null,
     pending: [],
     sending: false,
     sug: { matches: [], index: 0, start: -1 },
@@ -2741,7 +2764,9 @@ function composePayload(comp, text) {
   var inline = comp.pending.filter(function (a) { return a.markdown; }).map(function (a) { return a.markdown; });
   var t = inline.length ? (text ? text + "\n\n" : "") + inline.join("\n\n") : text;
   var files = comp.pending.filter(function (a) { return a.att; }).map(function (a) { return a.att; });
-  return { t: t, a: files };
+  var out = { t: t, a: files };
+  if (comp.quote && (t || files.length)) out.q = comp.quote;
+  return out;
 }
 
 // ── Files in messages ───────────────────────────────────────────────────────
@@ -3183,6 +3208,8 @@ function loadEdit(comp, id) {
   var raw = plainOf(id);
   if (raw == null) return;
   var origBody = document.querySelector('.msg[data-id="' + id + '"] .msg-body');
+  if (origBody && origBody._fwd) raw = origBody._fwd.c || "";
+  clearQuote(comp);
   comp.pending = [];
   renderAttachments(comp);
   resetPreviews(comp);
@@ -3233,6 +3260,12 @@ function handleComposerKey(comp, e) {
   if (e.key === "Escape" && comp.editingId !== null) {
     e.preventDefault();
     exitEdit(comp);
+    input.focus();
+    return;
+  }
+  if (e.key === "Escape" && comp.quote) {
+    e.preventDefault();
+    clearQuote(comp);
     input.focus();
     return;
   }
@@ -3397,7 +3430,9 @@ function send(comp) {
     return;
   }
   var payload = composePayload(comp, txt);
-  if (!payload.t && !payload.a.length) return;
+  var editBody = comp.editingId !== null ? document.querySelector('.msg[data-id="' + comp.editingId + '"] .msg-body') : null;
+  var editFwd = editBody && editBody._fwd;
+  if (!payload.t && !payload.a.length && !editFwd) return;
   var online = wsOnline() && S.helloSeen;
   if (!online && (comp.editingId !== null || (!comp.pending.length && giphyCommand(txt) !== null))) {
     toast("Not connected — try again in a moment", "error");
@@ -3413,6 +3448,7 @@ function send(comp) {
         input.value = "";
         clearComposerDraft(t.ch.id, t.parent);
         autosize(input);
+        clearQuote(comp);
         comp.pending = [];
         renderAttachments(comp);
         resetPreviews(comp);
@@ -3429,10 +3465,18 @@ function send(comp) {
     var orig = card && card._msg;
     var origBody = card && card.querySelector(".msg-body");
     comp.sending = true;
-    payloadExtras(comp, txt, { imgs: origBody && origBody._imgs })
-      .then(function (extra) {
+    var oldAtt = (origBody && origBody._att) || [];
+    var built = editFwd
+      ? Promise.resolve(editedForwardPayload(origBody, txt))
+      : payloadExtras(comp, txt, { imgs: origBody && origBody._imgs }).then(function (extra) {
+          var p = Object.assign({ t: txt, a: oldAtt }, extra);
+          if (origBody && origBody._quote) p.q = origBody._quote;
+          return p;
+        });
+    built
+      .then(function (p) {
         var meta = origBody && origBody._uuid ? { uuid: origBody._uuid, seq: (origBody._seq || 0) + 1 } : null;
-        return sealFor(t.ch, orig ? orig.parent || 0 : t.parent, Object.assign({ t: txt, a: (origBody && origBody._att) || [] }, extra), meta);
+        return sealFor(t.ch, orig ? orig.parent || 0 : t.parent, p, meta);
       })
       .then(function (content) {
         wsSend("editMessage", { id: id, content: content });
@@ -3483,7 +3527,9 @@ function send(comp) {
               giphyProxy = {};
               giphyProxy[norm] = chosen.fullProxyUrl || chosen.proxyUrl;
             }
-            return { t: chosen.markdown, a: [] };
+            var gp = { t: chosen.markdown, a: [] };
+            if (comp.quote) gp.q = comp.quote;
+            return gp;
           })
       : Promise.resolve(payload);
     ready
@@ -3498,6 +3544,7 @@ function send(comp) {
         input.value = "";
         clearComposerDraft(t.ch.id, t.parent);
         autosize(input);
+        clearQuote(comp);
         comp.pending = [];
         renderAttachments(comp);
         resetPreviews(comp);
@@ -6550,6 +6597,247 @@ function renderRefs(card, plainText) {
       });
     });
   });
+}
+
+// ── Quote-replies & forwarding (1.3) ──────────────────────────────────────────
+
+// quoteSnippet is the one-line preview of a decrypted message for a quote.
+function quoteSnippet(dec) {
+  if (!dec || dec.error) {
+    return { text: dec && dec.error === "nokey" ? "🔒 Encrypted message (key not on this device)" : "⚠ Message can't be decrypted", muted: true };
+  }
+  var text = dec.fwd ? (dec.fwd.c || dec.fwd.t) : dec.text;
+  var x = HytteQuotes.excerpt(HytteQuotes.restoreMentions(text), 240);
+  if (x) return { text: x, muted: false };
+  if (dec.att && dec.att.length) return { text: "📎 " + dec.att.length + (dec.att.length === 1 ? " attachment" : " attachments"), muted: true };
+  if (dec.poll) return { text: "📊 Poll", muted: true };
+  return { text: "(empty message)", muted: true };
+}
+
+function paintQuote(box, author, ts, snip, note) {
+  box.innerHTML = "";
+  var head = el("span", "msg-quote-head");
+  head.innerHTML = avatarHTML(author, "avatar-xs") + "<b>" + esc(displayName(author)) + "</b>";
+  if (ts) {
+    var t = el("span", "msg-quote-time", fmtDay(ts) + " " + fmtTime(ts));
+    t.title = fmtFull(ts);
+    head.appendChild(t);
+  }
+  if (note) head.appendChild(el("span", "msg-quote-note", note));
+  box.appendChild(head);
+  var body = el("span", "msg-quote-text" + (snip.muted ? " muted" : ""), snip.text);
+  box.appendChild(body);
+  paintAvatars(box);
+}
+
+// loadedMessage finds a message already rendered in channel chId.
+function loadedMessage(id, chId) {
+  var cards = cardsFor(id);
+  for (var i = 0; i < cards.length; i++) {
+    if (cards[i]._msg && Number(cards[i].dataset.channel) === chId) return cards[i]._msg;
+  }
+  return null;
+}
+
+// renderQuote shows what a reply quotes. The quoted message itself is shown
+// whenever it can be loaded, so a quote can't put words in someone's mouth;
+// the excerpt embedded by the quoter is only shown, marked as such, when the
+// original is gone.
+function renderQuote(card, ch, q) {
+  var box = card.querySelector(".msg-quote");
+  if (!box) return;
+  var seq = (box._seq || 0) + 1;
+  box._seq = seq;
+  if (!q || !window.HytteQuotes) {
+    box.hidden = true;
+    box.innerHTML = "";
+    return;
+  }
+  box.hidden = false;
+  box.disabled = true;
+  box.className = "msg-quote msg-quote-loading";
+  box.textContent = "Loading quoted message…";
+  var local = loadedMessage(q.id, ch.id);
+  (local ? Promise.resolve({ message: local }) : fetchRefMessage(q.id)).then(function (res) {
+    if (box._seq !== seq) return;
+    var real = res && !res.unavailable ? res.message : null;
+    var verdict = HytteQuotes.quoteVerdict(q, real, ch.id);
+    if (verdict === "real") {
+      return openMessage(real, ch).then(function (dec) {
+        if (box._seq !== seq) return;
+        box.className = "msg-quote";
+        box.disabled = false;
+        box.dataset.id = String(real.id);
+        box.dataset.channel = String(real.channel);
+        box.dataset.parent = String(real.parent || 0);
+        box.title = "Jump to the quoted message";
+        paintQuote(box, real.author, real.ts, quoteSnippet(dec), "");
+      });
+    }
+    box.className = "msg-quote msg-quote-gone";
+    box.disabled = true;
+    box.removeAttribute("title");
+    if (verdict === "foreign" || !q.x) {
+      paintQuote(box, q.a, q.ts, { text: "Quoted message is no longer available", muted: true }, "");
+      return;
+    }
+    paintQuote(box, q.a, q.ts, { text: q.x, muted: false }, "original deleted · as quoted by " + displayName(card.dataset.author));
+  });
+}
+
+function clearQuote(comp) {
+  comp.quote = null;
+  if (!comp.quoteBar) return;
+  comp.quoteBar.hidden = true;
+  comp.quoteBar.innerHTML = "";
+}
+
+function setQuote(comp, q, dec) {
+  comp.quote = q;
+  var snip = quoteSnippet(dec);
+  comp.quoteBar.innerHTML =
+    '<span class="chat-quote-label">' + QUOTE_SVG + " Replying to <b>" + esc(displayName(q.a)) + "</b></span>" +
+    '<span class="chat-quote-text">' + esc(snip.text) + "</span>" +
+    '<button type="button" class="btn btn-sm btn-ghost" data-act="cancel-quote" title="Remove quote (Esc)">×</button>';
+  comp.quoteBar.hidden = false;
+}
+
+function startQuote(card) {
+  var ch = S.channels.get(Number(card.dataset.channel));
+  var msg = card._msg;
+  if (!ch || !msg || !window.HytteQuotes) return;
+  var comp = card.dataset.ctx === "channel" ? COMPOSERS.main : COMPOSERS.thread;
+  if (!comp) return;
+  openMessage(msg, ch).then(function (dec) {
+    if (dec.error) return toast("This message can't be read on this device yet", "error");
+    var q = HytteQuotes.buildQuote(msg, {
+      text: dec.fwd ? (dec.fwd.c || dec.fwd.t) : HytteQuotes.restoreMentions(dec.text),
+      att: dec.att,
+    }, !(Number(ch.retentionSeconds) > 0));
+    if (!q) return;
+    if (comp.editingId !== null) exitEdit(comp);
+    setQuote(comp, q, dec);
+    comp.input.focus();
+  });
+}
+
+// editedForwardPayload rebuilds a forwarded message with a new comment,
+// keeping the forwarded text, files, images and previews as they were.
+function editedForwardPayload(body, comment) {
+  var p = HytteQuotes.editForward(body._fwd, comment);
+  p.a = body._att || [];
+  if (body._imgs && Object.keys(body._imgs).length) p.i = body._imgs;
+  if (body._prev && body._prev.length) p.p = body._prev;
+  return p;
+}
+
+function renderForward(bodyEl, r) {
+  var f = r.fwd;
+  if (f.c) renderMarkdown(bodyEl, f.c, r.imgs);
+  else bodyEl.innerHTML = "";
+  var box = el("div", "msg-fwd");
+  var head = el("div", "msg-fwd-head");
+  head.innerHTML = FORWARD_SVG + " <span>Forwarded · originally from <b>" + esc(displayName(f.a)) + "</b> " +
+    '<span class="msg-fwd-handle">@' + esc(f.a) + "</span>" +
+    (f.from ? " · " + esc(f.from) : "") +
+    (f.ts ? " · " + esc(fmtDay(f.ts) + " " + fmtTime(f.ts)) : "") + "</span>";
+  head.title = "The person who forwarded this says it came from @" + f.a +
+    ". The original signature stays in the source conversation and can't be checked here.";
+  box.appendChild(head);
+  var inner = el("div", "msg-fwd-body");
+  box.appendChild(inner);
+  bodyEl.appendChild(box);
+  if (f.t) renderMarkdown(inner, f.t, r.imgs);
+  renderFiles(inner, r.att);
+  renderPreviews(inner, r.prev);
+}
+
+// reuploadAttachments decrypts each file and uploads it again under a new
+// key, so a forward shares nothing (no key, no upload) with the original.
+function reuploadAttachments(att) {
+  return Promise.all((att || []).filter(validAttachment).map(function (a) {
+    return fetch(a.u, { credentials: "same-origin" })
+      .then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return r.arrayBuffer(); })
+      .then(function (buf) { return E2E.decryptFile(a.k, buf); })
+      .then(function (plain) {
+        return uploadEncrypted(new File([plain], String(a.n || "file").slice(0, 200), { type: typeof a.m === "string" ? a.m : "" }));
+      })
+      .then(function (n) {
+        if (a.voice && typeof a.voice === "object") n.voice = a.voice;
+        return n;
+      });
+  }));
+}
+
+// pickForwardTarget asks where to forward to. Resolves { ch, comment,
+// includeFrom } or null.
+function pickForwardTarget(src) {
+  var list = Array.from(S.channels.values()).sort(function (a, b) {
+    return (b.lastId || 0) - (a.lastId || 0) || channelLabel(a).localeCompare(channelLabel(b));
+  });
+  if (!list.length) return Promise.resolve(null);
+  var html =
+    '<label class="auth-field"><span>Forward to</span>' +
+    '<input id="fwd-filter" class="auth-input" type="search" placeholder="Find a conversation" autocomplete="off"></label>' +
+    '<div class="fwd-list" role="radiogroup" aria-label="Conversations">' +
+    list.map(function (c, i) {
+      return '<label class="fwd-option" data-label="' + esc(channelLabel(c).toLowerCase()) + '">' +
+        '<input type="radio" name="target" value="' + c.id + '"' + (i === 0 ? " checked" : "") + "> " +
+        esc(channelLabel(c)) + (c.id === src.id ? ' <span class="muted">(this conversation)</span>' : "") + "</label>";
+    }).join("") + "</div>" +
+    '<label class="auth-field"><span>Add a message (optional)</span>' +
+    '<textarea name="comment" class="auth-input" rows="2" maxlength="4000"></textarea></label>' +
+    '<label class="modal-check"><input type="checkbox" name="includeFrom" checked> Say where it came from (' + esc(channelLabel(src)) + ")</label>" +
+    '<p class="modal-note">The text is encrypted again for the new conversation and files are uploaded again. ' +
+    "Its members see who wrote it originally, as stated by you.</p>";
+  var p = dialog("Forward message", html, "Forward");
+  var filter = $("fwd-filter");
+  if (filter) {
+    filter.addEventListener("input", function () {
+      var q = filter.value.trim().toLowerCase();
+      var first = null;
+      document.querySelectorAll("#dialog-body .fwd-option").forEach(function (o) {
+        var show = !q || o.dataset.label.indexOf(q) >= 0;
+        o.hidden = !show;
+        if (show && !first) first = o;
+      });
+      var checked = document.querySelector("#dialog-body .fwd-option input:checked");
+      if (first && (!checked || checked.closest(".fwd-option").hidden)) first.querySelector("input").checked = true;
+    });
+    filter.addEventListener("keydown", function (e) { if (e.key === "Enter") { e.preventDefault(); $("dialog-ok").click(); } });
+    filter.focus();
+  }
+  return p.then(function (f) {
+    if (!f) return null;
+    var sel = f.querySelector('input[name="target"]:checked');
+    var ch = sel && S.channels.get(Number(sel.value));
+    if (!ch) return null;
+    return { ch: ch, comment: f.comment.value, includeFrom: f.includeFrom.checked };
+  });
+}
+
+function startForward(card) {
+  var ch = S.channels.get(Number(card.dataset.channel));
+  var msg = card._msg;
+  if (!ch || !msg || !window.HytteQuotes) return;
+  openMessage(msg, ch).then(function (dec) {
+    var why = HytteQuotes.forwardBlock(ch, dec);
+    if (why) return toast(why, "warn");
+    return pickForwardTarget(ch).then(function (sel) {
+      if (!sel) return;
+      if (!(wsOnline() && S.helloSeen)) return toast("Not connected — try again in a moment", "error");
+      if (dec.att && dec.att.length) toast("Encrypting and uploading files again…");
+      return reuploadAttachments(dec.att).then(function (att) {
+        var payload = HytteQuotes.buildForward({
+          author: msg.author, ts: msg.ts, text: dec.text, imgs: dec.imgs, prev: dec.prev, fwd: dec.fwd,
+        }, att, { comment: sel.comment, from: sel.includeFrom ? channelLabel(ch) : "" });
+        return sealFor(sel.ch, 0, payload);
+      }).then(function (content) {
+        wsSend("newMessage", { channel: sel.ch.id, parent: 0, content: content });
+        toast("Forwarded to " + channelLabel(sel.ch), "success");
+      });
+    });
+  }).catch(function (err) { toast("Forward failed: " + ((err && err.message) || "unknown error"), "error"); });
 }
 
 // ── Pinned Messages & Personal Bookmarks (Phase 1.2) ────────────────────────
@@ -9846,6 +10134,9 @@ var ACTIONS = {
   send: function (el) { var c = composerOf(el); if (c) send(c); },
   attach: function (el) { var c = composerOf(el); if (c) openAttach(c); },
   "cancel-edit": function (el) { var c = composerOf(el); if (c) { exitEdit(c); c.input.focus(); } },
+  "cancel-quote": function (el) { var c = composerOf(el); if (c) { clearQuote(c); c.input.focus(); } },
+  quote: function (el, card) { startQuote(card); },
+  forward: function (el, card) { startForward(card); },
   // Message actions
   react: function (el, card) { toggleReactionPicker(Number(card.dataset.id), el); },
   reply: function (el, card) { var ch = S.channels.get(Number(card.dataset.channel)); if (ch) go(ch, Number(card.dataset.id)); },
@@ -9853,6 +10144,7 @@ var ACTIONS = {
   copy: function (el, card) {
     var text = plainOf(Number(card.dataset.id));
     if (text === null) return toast("This message can't be read on this device yet", "error");
+    if (window.HytteQuotes) text = HytteQuotes.restoreMentions(text);
     copyText(text).then(function () { toast("Copied!", "success"); }, function () { toast("Copy failed", "error"); });
   },
   "copy-link": function (el, card) {
