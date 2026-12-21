@@ -8,6 +8,8 @@ automatically.
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-21
+
 ### Added
 - **Inline video and audio attachments (web):** Encrypted video (MP4, WebM, MOV) and audio (MP3, M4A, AAC, Ogg/Opus, WAV, FLAC, WebM) attachments get an in-chat player. Nothing is fetched until you press play; the file is then decrypted in the browser and played from a `blob:` URL, with a download button alongside.
 
