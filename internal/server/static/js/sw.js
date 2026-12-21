@@ -216,7 +216,9 @@ function handle(wake) {
       });
       if (verdict === "none") return quiet(ch, d.me, url); // muted meanwhile: still must show something
       if (verdict === "quiet" || text === null) return quiet(ch, d.me, url);
-      var body = NotifyRules.preview(text) || ((r.payload.a || []).length ? "[attachment]" : "(no text)");
+      var atts = Array.isArray(r.payload.a) ? r.payload.a : [];
+      var body = NotifyRules.preview(text) ||
+        (atts.length && atts[0] && atts[0].voice ? "🎤 Voice message" : atts.length ? "[attachment]" : "(no text)");
       if (r.verified === false) body = "⚠ " + body;
       return self.registration.showNotification(d.authorName + " · " + where(ch, d.me) + (msg.parent ? " (thread)" : ""), {
         body: body, tag: "hytte-" + msg.id, icon: ICON, timestamp: msg.ts,

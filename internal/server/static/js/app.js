@@ -1104,6 +1104,8 @@ var BOOKMARK_SVG =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><path d="M19 21l-7-5-7 5V5a2 2 0 012-2h10a2 2 0 012 2z"/></svg>';
 var QUOTE_SVG =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><path d="M3 21c3 0 7-1 7-8V5H3v7h4c0 3-1 5-4 5z"/><path d="M14 21c3 0 7-1 7-8V5h-7v7h4c0 3-1 5-4 5z"/></svg>';
+var MIC_SVG =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10v1a7 7 0 0014 0v-1"/><line x1="12" y1="18" x2="12" y2="22"/></svg>';
 var FORWARD_SVG =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><polyline points="15 17 20 12 15 7"/><path d="M4 18v-2a4 4 0 014-4h12"/></svg>';
 
@@ -2412,6 +2414,7 @@ function makeComposer(slot, kind) {
     '<div class="chat-editing" hidden><span>Editing your message &middot; <b>Esc</b> to cancel</span>' +
     '<button type="button" class="btn btn-sm btn-ghost" data-act="cancel-edit">cancel</button></div>' +
     '<div class="chat-quote" hidden></div>' +
+    '<div class="chat-voice" hidden></div>' +
     '<div class="chat-previews"></div>' +
     '<div class="chat-attachments"></div>' +
     '<div class="chat-input-wrap">' +
@@ -2420,6 +2423,9 @@ function makeComposer(slot, kind) {
     '<div class="composer-tools">' +
     '<button type="button" class="btn btn-sm btn-ghost" data-act="new-poll" title="Create encrypted poll (/poll)">' +
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg></button>' +
+    (metaFlag("chat-upload") && window.MediaRecorder && navigator.mediaDevices
+      ? '<button type="button" class="btn btn-sm btn-ghost" data-act="voice-record" title="Record a voice message">' + MIC_SVG + "</button>"
+      : "") +
     (metaFlag("chat-upload")
       ? '<button type="button" class="btn btn-sm btn-ghost" data-act="attach" title="Attach a file">' +
         '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16"><path d="M21.44 11.05l-9.19 9.19a6 6 0 01-8.49-8.49l9.19-9.19a4 4 0 015.66 5.66l-9.2 9.19a2 2 0 01-2.83-2.83l8.49-8.48"/></svg></button>'
@@ -2447,6 +2453,8 @@ function makeComposer(slot, kind) {
     editingId: null,
     quoteBar: root.querySelector(".chat-quote"),
     quote: null,
+    voiceBar: root.querySelector(".chat-voice"),
+    rec: null,
     pending: [],
     sending: false,
     sug: { matches: [], index: 0, start: -1 },
@@ -2864,6 +2872,11 @@ function renderFiles(bodyEl, att) {
     if (!validAttachment(a)) return;
     var name = String(a.n || "file").slice(0, 200);
     var kind = Media.attachmentKind(a.m);
+    var voice = kind === "audio" && a.voice && window.HytteVoice ? HytteVoice.parse(a.voice) : null;
+    if (voice && canPlay(kind, a.m)) {
+      box.appendChild(voicePlayer(a, voice, name));
+      return;
+    }
     if ((kind === "video" || kind === "audio") && canPlay(kind, a.m)) {
       box.appendChild(mediaPlayer(a, kind, name));
       return;
@@ -3260,6 +3273,12 @@ function handleComposerKey(comp, e) {
   if (e.key === "Escape" && comp.editingId !== null) {
     e.preventDefault();
     exitEdit(comp);
+    input.focus();
+    return;
+  }
+  if (e.key === "Escape" && comp.rec) {
+    e.preventDefault();
+    discardVoice(comp);
     input.focus();
     return;
   }
@@ -6599,6 +6618,276 @@ function renderRefs(card, plainText) {
   });
 }
 
+// ── Voice messages (1.3) ─────────────────────────────────────────────────────
+
+var playingVoice = null; // the Audio element playing now, one at a time
+
+// voicePlayer is the compact player for a voice message: play/pause, a
+// waveform that shows progress and seeks, speed and download. Nothing is
+// fetched until play (or a seek) is pressed.
+function voicePlayer(a, v, name) {
+  var wrap = el("div", "voice");
+  var play = el("button", "voice-play", "▶");
+  play.type = "button";
+  play.title = "Play voice message";
+  play.setAttribute("aria-label", "Play voice message");
+  var wave = el("div", "voice-wave");
+  wave.tabIndex = 0;
+  wave.setAttribute("role", "slider");
+  wave.setAttribute("aria-label", "Voice message position");
+  wave.setAttribute("aria-valuemin", "0");
+  wave.setAttribute("aria-valuemax", String(Math.round(v.d)));
+  wave.setAttribute("aria-valuenow", "0");
+  var bars = v.bars.map(function (b) {
+    var s = el("span", "voice-bar");
+    s.style.height = Math.max(10, Math.round((b / 255) * 100)) + "%";
+    wave.appendChild(s);
+    return s;
+  });
+  var time = el("span", "voice-time", HytteVoice.fmtDuration(v.d));
+  var speed = el("button", "voice-speed", "1×");
+  speed.type = "button";
+  speed.title = "Playback speed";
+  var save = el("button", "chat-media-save", "⤓");
+  save.type = "button";
+  save.title = "Download " + name;
+  save.setAttribute("aria-label", "Download " + name);
+  save.addEventListener("click", function () { saveFile(a, name); });
+  [play, wave, time, speed, save].forEach(function (n) { wrap.appendChild(n); });
+
+  var audio = null, loading = null, rate = 1;
+  function total() { return audio && isFinite(audio.duration) && audio.duration > 0 ? audio.duration : v.d; }
+  function paint() {
+    var t = audio ? audio.currentTime : 0;
+    var frac = Math.min(1, t / total());
+    var n = Math.round(frac * bars.length);
+    bars.forEach(function (b, i) { b.classList.toggle("played", i < n); });
+    time.textContent = t > 0 ? HytteVoice.fmtDuration(t) + " / " + HytteVoice.fmtDuration(total()) : HytteVoice.fmtDuration(v.d);
+    wave.setAttribute("aria-valuenow", String(Math.round(t)));
+  }
+  function setIcon(p) {
+    play.textContent = p ? "❚❚" : "▶";
+    play.title = p ? "Pause" : "Play voice message";
+    play.setAttribute("aria-label", play.title);
+  }
+  function ensure() {
+    if (audio) return Promise.resolve(audio);
+    if (loading) return loading;
+    play.disabled = true;
+    play.textContent = "…";
+    loading = fileURL(a).then(function (u) {
+      audio = new Audio(u);
+      audio.preload = "auto";
+      audio.playbackRate = rate;
+      audio.addEventListener("timeupdate", paint);
+      audio.addEventListener("play", function () {
+        if (playingVoice && playingVoice !== audio) playingVoice.pause();
+        playingVoice = audio;
+        setIcon(true);
+      });
+      audio.addEventListener("pause", function () { setIcon(false); });
+      audio.addEventListener("ended", function () { setIcon(false); audio.currentTime = 0; paint(); });
+      play.disabled = false;
+      setIcon(false);
+      return audio;
+    }, function (err) {
+      loading = null;
+      play.disabled = false;
+      play.textContent = "⚠";
+      play.title = "Voice message can't be decrypted";
+      throw err;
+    });
+    return loading;
+  }
+  function start(p) { var r = p.play(); if (r && r.catch) r.catch(function () {}); }
+  function seek(frac) {
+    ensure().then(function (p) {
+      p.currentTime = Math.max(0, Math.min(1, frac)) * total();
+      paint();
+      if (p.paused) start(p);
+    }, function () {});
+  }
+  play.addEventListener("click", function () {
+    ensure().then(function (p) { if (p.paused) start(p); else p.pause(); }, function () {});
+  });
+  wave.addEventListener("click", function (e) {
+    var r = wave.getBoundingClientRect();
+    if (r.width > 0) seek((e.clientX - r.left) / r.width);
+  });
+  wave.addEventListener("keydown", function (e) {
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+    e.preventDefault();
+    var t = audio ? audio.currentTime : 0;
+    seek((t + (e.key === "ArrowRight" ? 5 : -5)) / total());
+  });
+  speed.addEventListener("click", function () {
+    rate = rate === 1 ? 1.5 : rate === 1.5 ? 2 : 1;
+    speed.textContent = rate + "×";
+    if (audio) audio.playbackRate = rate;
+  });
+  return wrap;
+}
+
+function renderVoiceBar(comp) {
+  var r = comp.rec;
+  var bar = comp.voiceBar;
+  if (!r) {
+    bar.hidden = true;
+    bar.innerHTML = "";
+    return;
+  }
+  bar.hidden = false;
+  if (r.state === "recording") {
+    bar.innerHTML =
+      '<span class="voice-rec-dot" aria-hidden="true"></span>' +
+      '<span class="voice-rec-time">' + HytteVoice.fmtDuration(r.elapsed) + " / " + HytteVoice.fmtDuration(HytteVoice.MAX_SECONDS) + "</span>" +
+      '<span class="voice-rec-level"><span class="voice-rec-level-fill"></span></span>' +
+      '<span class="voice-rec-label">Recording… <b>Esc</b> to cancel</span>' +
+      '<button type="button" class="btn btn-sm btn-ghost" data-act="voice-discard">Cancel</button>' +
+      '<button type="button" class="btn btn-sm btn-accent" data-act="voice-stop">Stop</button>';
+    return;
+  }
+  bar.innerHTML =
+    '<button type="button" class="btn btn-sm btn-ghost voice-preview-btn" data-act="voice-preview" title="Listen">' + (r.previewing ? "❚❚" : "▶") + "</button>" +
+    '<span class="voice-rec-label">' + MIC_SVG + " Voice message · " + HytteVoice.fmtDuration(r.elapsed) + "</span>" +
+    '<button type="button" class="btn btn-sm btn-ghost btn-danger-ghost" data-act="voice-discard">Delete</button>' +
+    '<button type="button" class="btn btn-sm btn-accent" data-act="voice-send"' + (r.sending ? " disabled" : "") + ">" +
+    (r.sending ? "Sending…" : "Send") + "</button>";
+}
+
+function stopVoiceTracks(r) {
+  if (r.tick) clearInterval(r.tick);
+  r.tick = null;
+  if (r.stream) r.stream.getTracks().forEach(function (t) { t.stop(); });
+  if (r.ctx && r.ctx.state !== "closed") r.ctx.close().catch(function () {});
+}
+
+function startVoice(comp) {
+  if (comp.rec || !window.HytteVoice) return;
+  if (comp.editingId !== null) exitEdit(comp);
+  var target = composerTarget(comp);
+  if (!target) return;
+  var mime = HytteVoice.pickMime(function (m) { return MediaRecorder.isTypeSupported(m); });
+  var r = { state: "starting", target: target, chunks: [], levels: [], elapsed: 0, mime: mime };
+  comp.rec = r;
+  navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } }).then(function (stream) {
+    if (comp.rec !== r) { stream.getTracks().forEach(function (t) { t.stop(); }); return; }
+    r.stream = stream;
+    var opts = { audioBitsPerSecond: HytteVoice.BITRATE };
+    if (mime) opts.mimeType = mime;
+    r.recorder = new MediaRecorder(stream, opts);
+    r.mime = r.recorder.mimeType || mime || "audio/webm";
+    r.recorder.ondataavailable = function (e) { if (e.data && e.data.size) r.chunks.push(e.data); };
+    r.recorder.onstop = function () {
+      stopVoiceTracks(r);
+      if (comp.rec !== r) return;
+      r.blob = new Blob(r.chunks, { type: HytteVoice.baseMime(r.mime) });
+      r.state = "review";
+      renderVoiceBar(comp);
+    };
+    try {
+      var AC = window.AudioContext || window.webkitAudioContext;
+      r.ctx = new AC();
+      r.analyser = r.ctx.createAnalyser();
+      r.analyser.fftSize = 1024;
+      r.ctx.createMediaStreamSource(stream).connect(r.analyser);
+    } catch (_) { r.analyser = null; }
+    var buf = r.analyser ? new Float32Array(r.analyser.fftSize) : null;
+    r.started = performance.now();
+    r.recorder.start(1000);
+    r.state = "recording";
+    renderVoiceBar(comp);
+    r.tick = setInterval(function () {
+      r.elapsed = (performance.now() - r.started) / 1000;
+      var level = 0;
+      if (r.analyser) {
+        r.analyser.getFloatTimeDomainData(buf);
+        var sum = 0;
+        for (var i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
+        level = Math.min(1, Math.sqrt(sum / buf.length) * 4);
+      }
+      r.levels.push(level);
+      var t = comp.voiceBar.querySelector(".voice-rec-time");
+      if (t) t.textContent = HytteVoice.fmtDuration(r.elapsed) + " / " + HytteVoice.fmtDuration(HytteVoice.MAX_SECONDS);
+      var fill = comp.voiceBar.querySelector(".voice-rec-level-fill");
+      if (fill) fill.style.width = Math.round(level * 100) + "%";
+      if (r.elapsed >= HytteVoice.MAX_SECONDS) stopVoice(comp);
+    }, 50);
+  }).catch(function (err) {
+    if (comp.rec === r) comp.rec = null;
+    renderVoiceBar(comp);
+    toast(err && err.name === "NotAllowedError"
+      ? "Microphone access was denied: allow it in the browser to record"
+      : "Can't record: " + ((err && err.message) || "no microphone"), "error");
+  });
+}
+
+function stopVoice(comp) {
+  var r = comp.rec;
+  if (!r || r.state !== "recording") return;
+  r.elapsed = (performance.now() - r.started) / 1000;
+  r.state = "stopping";
+  if (r.tick) clearInterval(r.tick);
+  r.tick = null;
+  try { r.recorder.stop(); } catch (_) { stopVoiceTracks(r); }
+}
+
+function discardVoice(comp) {
+  var r = comp.rec;
+  if (!r) return;
+  comp.rec = null;
+  if (r.recorder && r.recorder.state !== "inactive") {
+    try { r.recorder.stop(); } catch (_) { /* already stopped */ }
+  }
+  stopVoiceTracks(r);
+  if (r.preview) { r.preview.pause(); URL.revokeObjectURL(r.preview.src); }
+  renderVoiceBar(comp);
+}
+
+function toggleVoicePreview(comp) {
+  var r = comp.rec;
+  if (!r || !r.blob) return;
+  if (!r.preview) {
+    r.preview = new Audio(URL.createObjectURL(r.blob));
+    r.preview.addEventListener("ended", function () { r.previewing = false; renderVoiceBar(comp); });
+  }
+  if (r.previewing) { r.preview.pause(); r.previewing = false; }
+  else {
+    var p = r.preview.play();
+    if (p && p.catch) p.catch(function () {});
+    r.previewing = true;
+  }
+  renderVoiceBar(comp);
+}
+
+function sendVoice(comp) {
+  var r = comp.rec;
+  if (!r || r.state !== "review" || r.sending) return;
+  if (r.elapsed < HytteVoice.MIN_SECONDS || !r.blob || !r.blob.size) {
+    toast("That recording is too short", "warn");
+    return;
+  }
+  if (!(wsOnline() && S.helloSeen)) return toast("Not connected — try again in a moment", "error");
+  if (r.preview) { r.preview.pause(); r.previewing = false; }
+  r.sending = true;
+  renderVoiceBar(comp);
+  var file = new File([r.blob], HytteVoice.fileName(new Date(), r.mime), { type: HytteVoice.baseMime(r.mime) });
+  uploadEncrypted(file).then(function (att) {
+    att.voice = HytteVoice.meta(r.elapsed, r.levels);
+    var payload = { t: "", a: [att] };
+    if (comp.quote) payload.q = comp.quote;
+    return sealFor(r.target.ch, r.target.parent, payload);
+  }).then(function (content) {
+    wsSend("newMessage", { channel: r.target.ch.id, parent: r.target.parent, content: content });
+    clearQuote(comp);
+    discardVoice(comp);
+  }).catch(function (err) {
+    r.sending = false;
+    renderVoiceBar(comp);
+    toast("Voice message not sent: " + ((err && err.message) || "upload failed"), "error");
+  });
+}
+
 // ── Quote-replies & forwarding (1.3) ──────────────────────────────────────────
 
 // quoteSnippet is the one-line preview of a decrypted message for a quote.
@@ -6609,6 +6898,8 @@ function quoteSnippet(dec) {
   var text = dec.fwd ? (dec.fwd.c || dec.fwd.t) : dec.text;
   var x = HytteQuotes.excerpt(HytteQuotes.restoreMentions(text), 240);
   if (x) return { text: x, muted: false };
+  var v = dec.att && dec.att[0] && dec.att[0].voice && window.HytteVoice ? HytteVoice.parse(dec.att[0].voice) : null;
+  if (v) return { text: "🎤 Voice message (" + HytteVoice.fmtDuration(v.d) + ")", muted: true };
   if (dec.att && dec.att.length) return { text: "📎 " + dec.att.length + (dec.att.length === 1 ? " attachment" : " attachments"), muted: true };
   if (dec.poll) return { text: "📊 Poll", muted: true };
   return { text: "(empty message)", muted: true };
@@ -10134,6 +10425,11 @@ var ACTIONS = {
   send: function (el) { var c = composerOf(el); if (c) send(c); },
   attach: function (el) { var c = composerOf(el); if (c) openAttach(c); },
   "cancel-edit": function (el) { var c = composerOf(el); if (c) { exitEdit(c); c.input.focus(); } },
+  "voice-record": function (el) { var c = composerOf(el); if (c) startVoice(c); },
+  "voice-stop": function (el) { var c = composerOf(el); if (c) stopVoice(c); },
+  "voice-discard": function (el) { var c = composerOf(el); if (c) { discardVoice(c); c.input.focus(); } },
+  "voice-preview": function (el) { var c = composerOf(el); if (c) toggleVoicePreview(c); },
+  "voice-send": function (el) { var c = composerOf(el); if (c) sendVoice(c); },
   "cancel-quote": function (el) { var c = composerOf(el); if (c) { clearQuote(c); c.input.focus(); } },
   quote: function (el, card) { startQuote(card); },
   forward: function (el, card) { startForward(card); },

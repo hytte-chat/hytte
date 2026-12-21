@@ -11,6 +11,7 @@ automatically.
 ### Added
 - **Quote-replies (web):** **Quote reply** on any message puts it above your reply. Readers see the quoted message itself, loaded from the conversation, so a quote can't misrepresent what someone wrote; the excerpt the sender embedded is only shown, marked as such, when the original was deleted. In conversations with disappearing messages no excerpt is embedded.
 - **Forwarding (web):** **Forward** sends a message, with an optional comment, to another conversation. The text is encrypted again and files are decrypted and uploaded again under new keys, so the copy shares nothing with the original. The copy says who wrote it originally, as stated by the forwarder (the original signature can't be checked in another conversation). Mentions in a forward don't notify anyone again. Messages in conversations with disappearing messages, polls and messages whose sender couldn't be verified can't be forwarded.
+- **Voice messages (web):** The microphone button in the composer records up to 5 minutes (Opus, or AAC in Safari), lets you listen before sending, and sends the recording as an encrypted attachment. Readers get a compact player with waveform, seeking (also with the arrow keys), 1×/1.5×/2× speed and download; nothing is fetched until play. Push notifications say "🎤 Voice message".
 
 ## [1.2.0] - 2026-12-21
 

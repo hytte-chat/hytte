@@ -68,9 +68,10 @@ type browser struct {
 	errs []string
 }
 
-func newBrowser(t *testing.T, parent context.Context, name string) *browser {
+func newBrowser(t *testing.T, parent context.Context, name string, extra ...chromedp.ExecAllocatorOption) *browser {
 	t.Helper()
 	opts := append(chromedp.DefaultExecAllocatorOptions[:], chromedp.UserDataDir(t.TempDir()), chromedp.NoSandbox)
+	opts = append(opts, extra...)
 	alloc, cancel := chromedp.NewExecAllocator(parent, opts...)
 	t.Cleanup(cancel)
 	ctx, cancel2 := chromedp.NewContext(alloc)
@@ -325,6 +326,47 @@ func TestQuoteAndForward(t *testing.T) {
 			f.closest(".msg-body").textContent.indexOf("FYI") >= 0;
 	})`, original))
 	alice.shot(t, "forward-rendered")
+
+	for _, b := range []*browser{alice, bob} {
+		if errs := b.errors(); len(errs) > 0 {
+			t.Errorf("%s: JavaScript errors: %v", b.name, errs)
+		}
+	}
+}
+
+// Voice messages: alice records from Chrome's fake microphone, listens,
+// sends; bob's browser shows the waveform player and plays it.
+func TestVoiceMessage(t *testing.T) {
+	base := startServer(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+	fakeMic := []chromedp.ExecAllocatorOption{
+		chromedp.Flag("use-fake-ui-for-media-stream", true),
+		chromedp.Flag("use-fake-device-for-media-stream", true),
+		chromedp.Flag("autoplay-policy", "no-user-gesture-required"),
+	}
+	alice := newBrowser(t, ctx, "alice", fakeMic...)
+	bob := newBrowser(t, ctx, "bob", fakeMic...)
+	alice.register(t, base, "alice")
+	bob.register(t, base, "bob")
+	alice.post(t, "key warm-up")
+	bob.waitText(t, "key warm-up")
+
+	alice.do(t, "record", chromedp.Click(chromedp.CSS(`#composer-main [data-act=voice-record]`)))
+	alice.waitJS(t, "recording", `!!document.querySelector("#composer-main .chat-voice .voice-rec-dot")`)
+	alice.shot(t, "voice-recording")
+	alice.do(t, "talk", chromedp.Sleep(2500*time.Millisecond))
+	alice.do(t, "stop", chromedp.Click(chromedp.CSS(`#composer-main [data-act=voice-stop]`)))
+	alice.waitJS(t, "review", `!!document.querySelector("#composer-main [data-act=voice-send]")`)
+	alice.do(t, "send", chromedp.Click(chromedp.CSS(`#composer-main [data-act=voice-send]`)))
+	alice.waitJS(t, "bar closed", `document.querySelector("#composer-main .chat-voice").hidden`)
+
+	bob.waitJS(t, "player", `document.querySelectorAll(".msg .voice .voice-bar").length === 64`)
+	bob.waitJS(t, "duration", `/^0:0[2-3]$/.test(document.querySelector(".msg .voice .voice-time").textContent)`)
+	bob.do(t, "play", chromedp.Click(chromedp.CSS(`.msg .voice .voice-play`)))
+	bob.waitJS(t, "playing", `document.querySelector(".msg .voice .voice-time").textContent.indexOf("/") > 0 &&
+		document.querySelectorAll(".msg .voice .voice-bar.played").length > 0`)
+	bob.shot(t, "voice-player")
 
 	for _, b := range []*browser{alice, bob} {
 		if errs := b.errors(); len(errs) > 0 {
