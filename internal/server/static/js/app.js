@@ -1200,18 +1200,14 @@ function openMessage(msg, ch) {
     // The signature counts only if the signing key belongs to the author
     // the server names.
     var owner = S.keyOwner.get(env.k);
-    var signPub = owner && owner.name === msg.author ? owner.sign : null;
+    var signPub = owner && owner.name === msg.author && keyTrusted(env.k) ? owner.sign : null;
     return E2E.decryptMessage({ content: msg.content, key: key, channel: ch.id, parent: msg.parent || 0, signPub: signPub })
       .then(function (r) {
         var p = r.payload || {};
         var verified = r.verified;
         if (r.uuid) {
-          var prev = S.seenUUIDs.get(r.uuid);
-          if (prev && (prev.id !== msg.id || r.seq < prev.seq)) {
-            verified = false;
-          } else if (!prev || r.seq >= prev.seq) {
-            S.seenUUIDs.set(r.uuid, { id: msg.id, seq: r.seq });
-          }
+          if (!Pins.checkSeen(S.seenUUIDs, r.uuid, msg.id, r.seq || 0)) verified = false;
+          else saveSeenSoon();
         }
         return {
           text: typeof p.t === "string" ? p.t : "",
@@ -2752,10 +2748,65 @@ function composePayload(comp, text) {
 
 var fileURLs = new Map(); // upload url -> Promise<blob: URL>
 
-// safeMime lets only raster images render inline; anything else (SVG and
-// HTML included) is a download, so a file can never run script here.
+// safeMime lets only raster images, video and audio render inline
+// (Media.attachmentKind); anything else (SVG and HTML included) is a
+// download, so a file can never run script here.
 function safeMime(m) {
-  return /^image\/(png|jpeg|gif|webp|avif|bmp)$/.test(m || "") ? m : "application/octet-stream";
+  return Media.attachmentKind(m) ? String(m).toLowerCase().split(";")[0].trim() : "application/octet-stream";
+}
+
+// canPlay: whether this browser can play type m (quicktime, flac etc. vary).
+function canPlay(kind, m) {
+  try { return document.createElement(kind).canPlayType(safeMime(m)) !== ""; } catch (e) { return false; }
+}
+
+function saveFile(a, name) {
+  fileURL(a).then(function (u) {
+    var l = document.createElement("a");
+    l.href = u;
+    l.download = name;
+    l.click();
+  }, function (err) { toast("Download failed: " + err.message, "error"); });
+}
+
+// mediaPlayer shows a video or audio attachment as a card that loads (fetch
+// and decrypt) only when pressed, then turns into the browser's player.
+// Nothing is downloaded just by scrolling past it.
+function mediaPlayer(a, kind, name) {
+  var wrap = el("div", "chat-media chat-media-" + kind);
+  var start = el("button", "chat-media-start");
+  start.type = "button";
+  start.title = "Play " + name;
+  start.appendChild(el("span", "chat-media-icon", kind === "video" ? "▶" : "♪"));
+  start.appendChild(el("span", "chat-media-name", name + (a.s ? " · " + fmtSize(a.s) : "")));
+  var save = el("button", "chat-media-save", "⤓");
+  save.type = "button";
+  save.title = "Download " + name;
+  save.setAttribute("aria-label", "Download " + name);
+  save.addEventListener("click", function () { saveFile(a, name); });
+  start.addEventListener("click", function () {
+    start.disabled = true;
+    start.querySelector(".chat-media-icon").textContent = "…";
+    fileURL(a).then(function (u) {
+      var p = document.createElement(kind);
+      p.className = "chat-" + kind;
+      p.controls = true;
+      p.preload = "metadata";
+      if (kind === "video") p.playsInline = true;
+      p.src = u;
+      p.title = name;
+      wrap.replaceChild(p, start);
+      var pr = p.play();
+      if (pr && pr.catch) pr.catch(function () {});
+    }, function () {
+      start.disabled = false;
+      start.querySelector(".chat-media-icon").textContent = "⚠";
+      start.title = name + " (can't be decrypted)";
+    });
+  });
+  wrap.appendChild(start);
+  wrap.appendChild(save);
+  return wrap;
 }
 
 function validAttachment(a) {
@@ -2787,7 +2838,12 @@ function renderFiles(bodyEl, att) {
   att.forEach(function (a) {
     if (!validAttachment(a)) return;
     var name = String(a.n || "file").slice(0, 200);
-    if (safeMime(a.m) !== "application/octet-stream") {
+    var kind = Media.attachmentKind(a.m);
+    if ((kind === "video" || kind === "audio") && canPlay(kind, a.m)) {
+      box.appendChild(mediaPlayer(a, kind, name));
+      return;
+    }
+    if (kind === "image") {
       var img = document.createElement("img");
       img.className = "chat-img";
       img.alt = name;
@@ -2801,14 +2857,7 @@ function renderFiles(bodyEl, att) {
     b.type = "button";
     b.className = "chat-file";
     b.textContent = "📎 " + name + (a.s ? " · " + fmtSize(a.s) : "");
-    b.addEventListener("click", function () {
-      fileURL(a).then(function (u) {
-        var l = document.createElement("a");
-        l.href = u;
-        l.download = name;
-        l.click();
-      }, function (err) { toast("Download failed: " + err.message, "error"); });
-    });
+    b.addEventListener("click", function () { saveFile(a, name); });
     box.appendChild(b);
   });
   if (box.children.length) bodyEl.appendChild(box);
@@ -3573,11 +3622,26 @@ var rejectedShares = new Set();
 function keyFor(chId, epoch) {
   var id = chId + ":" + epoch;
   if (S.keyCache.has(id)) return S.keyCache.get(id);
+  // Trust decisions need this device's pins (H-2/H-3): wait for them.
+  if (!S.pinsReady) return pinsLoaded().then(function () { return keyFor(chId, epoch); });
   var row = S.wrapped.has(chId) && S.wrapped.get(chId).get(epoch);
   var sender = row && S.keyOwner.get(row.sender);
   if (!row || !sender || !S.ident) return Promise.resolve(null);
+  // Only unwrap shares from a pinned, approved key; the current epoch only
+  // from a current member (or ourselves).
+  if (!keyTrusted(row.sender) || (sender.name !== S.me && keyChanged(sender.name))) return Promise.resolve(null);
+  var chNow = S.channels.get(chId);
+  if (chNow && epoch === chNow.epoch && sender.name !== S.me && !isChannelMember(chNow, sender.name)) return Promise.resolve(null);
   var p = E2E.unwrapChannelKey(S.ident.dh, sender.dh, row.wrapped,
     { channel: chId, epoch: epoch, sender: row.sender, recipient: row.recipient })
+    .then(function (raw) {
+      // M-5: a share must match the epoch's published key commitment.
+      if (!row.commit) return raw;
+      return E2E.channelKeyCommit(raw, chId, epoch).then(function (c) {
+        if (c !== row.commit) throw new Error("key share does not match the epoch's commitment");
+        return raw;
+      });
+    })
     .then(E2E.channelKey)
     .catch(function () {
       var rk = chId + ":" + epoch + ":" + row.sender;
@@ -3613,6 +3677,8 @@ function memberRecipients(ch, includeChanged) {
   names.forEach(function (n) {
     if (!includeChanged && n !== S.me && keyChanged(n)) return;
     var k = currentKeyOf(n);
+    // H-1: a bot still waiting for a member's approval gets no new epochs.
+    if (k && botNeedsApproval(ch, n) && hasKeyRequest(ch.id, k.id) && !approvedBots.has(ch.id + ":" + n)) return;
     if (k) out.push({ name: n, id: k.id, dh: k.dh });
   });
   return out;
@@ -3627,10 +3693,12 @@ function rotate(ch) {
   rotating.add(ch.id);
   var from = ch.epoch, epoch = from + 1;
   var raw = E2E.newChannelKey();
-  return Promise.all(memberRecipients(ch).map(function (r) {
-    return E2E.wrapChannelKey(S.ident.dh, r.dh, raw, { channel: ch.id, epoch: epoch, sender: S.ident.keyId, recipient: r.id })
-      .then(function (w) { return { epoch: epoch, recipient: r.id, wrapped: w }; });
-  })).then(function (keys) {
+  return E2E.channelKeyCommit(raw, ch.id, epoch).then(function (commit) {
+    return Promise.all(memberRecipients(ch).map(function (r) {
+      return E2E.wrapChannelKey(S.ident.dh, r.dh, raw, { channel: ch.id, epoch: epoch, sender: S.ident.keyId, recipient: r.id })
+        .then(function (w) { return { epoch: epoch, recipient: r.id, wrapped: w, commit: commit }; });
+    }));
+  }).then(function (keys) {
     wsSend("rotateKey", { channel: ch.id, from: from, keys: keys });
   }).then(function () {
     setTimeout(function () { rotating.delete(ch.id); }, 3000);
@@ -3718,6 +3786,10 @@ function scheduleFulfil() {
     if (sharing.has(id) || !ch || !owner || !cur || cur.id !== r.key || !S.wrapped.has(r.channel)) return;
     if (!isChannelMember(ch, owner.name)) return;
     if (owner.name !== S.me && keyChanged(owner.name)) return;
+    if (!keyTrusted(r.key)) return;
+    // H-1: a bot in a private conversation needs a member's explicit
+    // approval (renderKeyApprovalBanner); never share with it automatically.
+    if (botNeedsApproval(ch, owner.name)) return;
     sharing.add(id);
     setTimeout(function () {
       var still = S.requests.some(function (x) { return x.channel === r.channel && x.key === r.key; });
@@ -3729,9 +3801,16 @@ function scheduleFulfil() {
   });
 }
 
-function shareHistoryFor(chId, keyId, owner) {
+// shareHistoryFor wraps this device's keys of a conversation for keyId.
+// Bots get only the current epoch unless a member explicitly chose to share
+// the full history (H-1).
+function shareHistoryFor(chId, keyId, owner, fullHistory) {
   if (!S.ident || !S.wrapped.has(chId)) return Promise.resolve();
   var epochs = Array.from(S.wrapped.get(chId).keys());
+  if (isBotUser(owner.name) && !fullHistory) {
+    var chB = S.channels.get(chId);
+    epochs = chB && epochs.indexOf(chB.epoch) >= 0 ? [chB.epoch] : [];
+  }
   return Promise.all(epochs.map(function (e) {
     return keyFor(chId, e).then(function (k) {
       if (!k) return null;
@@ -3745,12 +3824,45 @@ function shareHistoryFor(chId, keyId, owner) {
 }
 
 function acceptChangedPin(name) {
-  var p = S.pins[name];
-  if (p) {
-    delete p.changed;
-    S.pins[name] = p;
-    Keystore.savePins(S.me, S.pins);
-  }
+  var keys = S.userKeys.get(name) || [];
+  if (!keys.length) return;
+  S.pins[name] = Pins.approve(S.pins[name], keys);
+  Keystore.savePins(S.me, S.pins);
+}
+
+// keyTrusted: identity key id is pinned on this device with exactly the
+// bytes the server now reports, and approved (H-2/H-3).
+function keyTrusted(id) {
+  var owner = S.keyOwner.get(id);
+  return !!(owner && S.pinsReady && Pins.trusted(S.pins[owner.name], id, owner));
+}
+
+// botNeedsApproval: bots in private conversations only get keys after a
+// member explicitly approves them (H-1).
+function botNeedsApproval(ch, name) {
+  return !!(ch && ch.kind !== "channel" && name !== S.me && isBotUser(name));
+}
+
+// Bots a member approved in this session ("Share new messages only").
+var approvedBots = new Set();
+function hasKeyRequest(chId, keyId) {
+  return S.requests.some(function (r) { return r.channel === chId && r.key === keyId; });
+}
+
+// The replay guard survives reloads: stored per user in IndexedDB.
+var seenSaveTimer = 0;
+function saveSeenSoon() {
+  if (seenSaveTimer || !S.me) return;
+  seenSaveTimer = setTimeout(function () {
+    seenSaveTimer = 0;
+    Keystore.saveSeen(S.me, Array.from(S.seenUUIDs.entries()));
+  }, 2000);
+}
+
+var pinsWaiters = [];
+function pinsLoaded() {
+  if (S.pinsReady) return Promise.resolve();
+  return new Promise(function (resolve) { pinsWaiters.push(resolve); });
 }
 
 function renderKeyApprovalBanner() {
@@ -3765,16 +3877,20 @@ function renderKeyApprovalBanner() {
     var owner = S.keyOwner.get(r.key);
     var cur = owner && currentKeyOf(owner.name);
     if (!owner || !cur || cur.id !== r.key || owner.name === S.me) return;
-    if (!isChannelMember(ch, owner.name) || !keyChanged(owner.name)) return;
+    var bot = botNeedsApproval(ch, owner.name) && !keyChanged(owner.name);
+    if (!isChannelMember(ch, owner.name) || (!keyChanged(owner.name) && !bot)) return;
     if (seen.has(owner.name)) return;
     seen.add(owner.name);
-    pending.push({ channel: r.channel, key: r.key, name: owner.name });
+    pending.push({ channel: r.channel, key: r.key, name: owner.name, bot: bot });
   });
   if (!pending.length) { el.hidden = true; return; }
   var p = pending[0];
   var shown = displayName(p.name);
+  var why = p.bot
+    ? "is a bot that was added to this private conversation. It can't read anything until a member approves it."
+    : "'s security key changed. Keys are not shared automatically until you approve.";
   el.innerHTML =
-    '<span>' + WARN_SVG + ' <b>' + esc(shown) + '</b> (@' + esc(p.name) + ")'s security key changed. Keys are not shared automatically until you approve." +
+    '<span>' + WARN_SVG + ' <b>' + esc(shown) + '</b> (@' + esc(p.name) + ")" + (p.bot ? " " : "") + esc(why) +
     (pending.length > 1 ? " (+" + (pending.length - 1) + " more)" : "") + '</span>' +
     '<span class="security-banner-actions">' +
     '<button type="button" class="btn btn-sm" data-act="verify-user" data-user="' + esc(p.name) + '">Compare safety number</button>' +
@@ -3827,24 +3943,33 @@ function onUser(ev) {
 // account, or someone is impersonating them).
 function checkPins() {
   if (!S.me) return Promise.resolve();
-  return Keystore.pins(S.me).then(function (pins) {
+  // Messages decrypt only after the pins load (keyFor waits for them), so
+  // the stored replay guard is merged in first.
+  var seenP = S.seenLoaded ? Promise.resolve() : Keystore.seen(S.me).then(function (stored) {
+    Pins.mergeSeen(S.seenUUIDs, stored);
+    S.seenLoaded = true;
+  });
+  return seenP.then(function () { return Keystore.pins(S.me); }).then(function (pins) {
     var changed = [];
+    // H-2/H-3: pin every key's bytes; a new key at any position or swapped
+    // bytes under a pinned ID is a change that needs approval.
     S.userKeys.forEach(function (keys, name) {
-      if (!keys.length || name === S.me) return;
-      var cur = keys[keys.length - 1].id;
-      var p = pins[name];
-      if (!p) {
-        pins[name] = { keys: keys.map(function (k) { return k.id; }), verified: 0 };
-      } else if (p.keys.indexOf(cur) < 0) {
-        p.keys.push(cur);
-        p.verified = 0;
-        p.changed = cur;
-        changed.push(name);
+      if (!keys.length) return;
+      var r = Pins.observe(pins[name], keys);
+      var cur = keys[keys.length - 1];
+      if (r.changed && name === S.me && S.ident && cur.id === S.ident.keyId && !(r.pin.keys && r.pin.keys[cur.id])) {
+        // Our own new identity (reset on this or another device): the
+        // private key for this ID is the one this browser holds. Never
+        // auto-approves swapped bytes under an already-pinned ID.
+        r.pin = Pins.approve(r.pin, keys);
       }
+      pins[name] = r.pin;
+      if (r.newlyChanged && name !== S.me) changed.push(name);
     });
     S.pins = pins;
     S.pinsReady = true;
     Keystore.savePins(S.me, pins);
+    pinsWaiters.splice(0).forEach(function (f) { f(); });
     changed.forEach(function (n) {
       toast(n + "'s security key changed. Compare safety numbers to be sure it's really them.", "warn");
     });
@@ -3860,20 +3985,14 @@ function keyChanged(name) {
 }
 
 function isVerified(name) {
-  var p = name && S.pins[name];
-  var k = name && currentKeyOf(name);
-  return !!(p && k && p.verified === k.id);
+  return !!(name && Pins.isVerified(S.pins[name], S.userKeys.get(name) || []));
 }
 
 function toggleVerifyPin(name) {
   var them = currentKeyOf(name);
   if (!them) return false;
   var verified = isVerified(name);
-  var p = S.pins[name] || { keys: [], verified: 0 };
-  if (p.keys.indexOf(them.id) < 0) p.keys.push(them.id);
-  p.verified = verified ? 0 : them.id;
-  delete p.changed;
-  S.pins[name] = p;
+  S.pins[name] = Pins.setVerified(S.pins[name], S.userKeys.get(name) || [], !verified);
   Keystore.savePins(S.me, S.pins);
   renderHeader();
   renderSidebar();
@@ -5478,7 +5597,7 @@ function verifyAdminReports(reports) {
     keyFor(r.channelId, env.e).then(function (key) {
       if (!key) return;
       var owner = S.keyOwner.get(env.k);
-      var signPub = owner && owner.name === r.author ? owner.sign : null;
+      var signPub = owner && owner.name === r.author && keyTrusted(env.k) ? owner.sign : null;
       return E2E.decryptMessage({ content: r.envelope, key: key, channel: r.channelId, parent: r.parentId || 0, signPub: signPub });
     }).then(function (dec) {
       if (!dec || !dec.payload) return;
@@ -7964,7 +8083,7 @@ function openSSOManageModal() {
       var html =
         '<p class="modal-note">Link your account to this server\'s single sign-on provider (Keycloak, Authentik, Authelia, Pocket ID, etc.) while keeping your existing end-to-end encryption keys and chat history.</p>' +
         (rows || '<p class="modal-note">No SSO identities linked to your account yet.</p>') +
-        (st.configured ? '<div class="modal-actions" style="justify-content:flex-start;margin-top:12px"><a class="btn btn-accent" href="/auth/oidc/link">Link ' + esc(st.buttonLabel || "SSO") + "</a></div>" : '<p class="modal-note">Single sign-on is not currently enabled on this server.</p>');
+        (st.configured ? '<div class="modal-actions" style="justify-content:flex-start;margin-top:12px"><button type="button" class="btn btn-accent" data-act="sso-link">Link ' + esc(st.buttonLabel || "SSO") + "</button></div>" : '<p class="modal-note">Single sign-on is not currently enabled on this server.</p>');
       dialog("Single sign-on (SSO)", html, null, "Close", true);
     }).catch(function (err) { toast(err.message || "Could not load SSO status", "error"); });
 }
@@ -8255,7 +8374,7 @@ function adminInviteCreate() {
     '<input class="auth-input" type="number" name="maxUses" min="0" max="10000" value="10"></label>' +
     '<label class="auth-field"><span>Expires after</span>' +
     '<select class="auth-input" name="ttlHours">' +
-    '<option value="24">24 hours</option><option value="168" selected>7 days</option><option value="720">30 days</option><option value="0">Never</option>' +
+    '<option value="24">24 hours</option><option value="168" selected>7 days</option><option value="720">30 days</option><option value="never">Never</option>' +
     "</select></label>";
   dialog("New reusable invite link", html, "Create link").then(function (f) {
     if (!f) return openAdmin("users");
@@ -8263,6 +8382,7 @@ function adminInviteCreate() {
       label: f.label.value.trim(),
       maxUses: Number(f.maxUses.value) || 0,
       ttlHours: Number(f.ttlHours.value) || 0,
+      neverExpire: f.ttlHours.value === "never",
     }).then(function (res) {
       var link = (res && res.link) || "";
       copyText(link).catch(function () {});
@@ -8287,7 +8407,11 @@ function adminInviteRevoke(id) {
 
 // ── Admin → Bots (Phase 5.2) ──
 function botChannelPicker(selected) {
-  var chans = ((lastAdminState && lastAdminState.channels) || []).filter(function (c) { return !c.archived; });
+  // H-1: only private channels this admin is a member of can be offered
+  // (the server refuses the others and keeps the bot's memberships there).
+  var chans = ((lastAdminState && lastAdminState.channels) || []).filter(function (c) {
+    return !c.archived && (c.kind !== "private" || S.channels.has(c.id));
+  });
   if (!chans.length) return '<p class="modal-note">No channels yet.</p>';
   var sel = new Set(selected || []);
   return '<div class="bot-channel-pick">' + chans.map(function (c) {
@@ -9604,11 +9728,22 @@ var ACTIONS = {
       }).catch(function (err) { toast(err.message, "error"); });
   },
   "sso-manage": openSSOManageModal,
+  // L-1: linking and unlinking SSO need the password, and linking signs out
+  // every other device.
+  "sso-link": function () {
+    askPassword("Link single sign-on", "Confirm with your password. Your other devices will be signed out once the link is done.", "Continue")
+      .then(function (u) {
+        if (!u) return;
+        return apiPost("/auth/oidc/link", { auth: u.auth }).then(function (res) {
+          location.assign(res.redirectUrl);
+        });
+      }).catch(function (err) { toast(err.message, "error"); });
+  },
   "sso-unlink": function (el) {
-    confirmDialog("Unlink SSO account?", "You can still sign in with your password or link SSO again later.", "Unlink")
-      .then(function (ok) {
-        if (!ok) return;
-        return apiPost("/auth/oidc/unlink", { issuer: el.dataset.issuer, subject: el.dataset.subject }).then(function () {
+    askPassword("Unlink SSO account?", "You can still sign in with your password or link SSO again later.", "Unlink")
+      .then(function (u) {
+        if (!u) return;
+        return apiPost("/auth/oidc/unlink", { issuer: el.dataset.issuer, subject: el.dataset.subject, auth: u.auth }).then(function () {
           toast("SSO account unlinked", "success");
           openSSOManageModal();
         });
@@ -9641,6 +9776,7 @@ var ACTIONS = {
       "Share new messages").then(function (ok) {
       if (!ok) return;
       acceptChangedPin(name);
+      if (isBotUser(name)) approvedBots.add(chId + ":" + name);
       renderHeader();
       renderSidebar();
       return rotate(ch).then(function () { toast("New epoch shared with @" + name, "success"); });
@@ -9657,7 +9793,7 @@ var ACTIONS = {
       acceptChangedPin(name);
       renderHeader();
       renderSidebar();
-      return shareHistoryFor(chId, keyId, owner).then(function () { toast("History keys shared with @" + name, "success"); });
+      return shareHistoryFor(chId, keyId, owner, true).then(function () { toast("History keys shared with @" + name, "success"); });
     }).catch(function (err) { toast(err.message || "Could not share keys", "error"); });
   },
   "dismiss-setup-notice": function () {

@@ -726,3 +726,38 @@ func TestProfile(t *testing.T) {
 		t.Fatalf("User = %+v, %v", u, err)
 	}
 }
+
+func TestTopicSanitizesControlChars(t *testing.T) {
+	d := openTest(t)
+	a := mkUser(t, d, "alice")
+
+	// SetTopic strips ESC, BEL, C1, bidi overrides, and collapses newlines.
+	raw := "Standup 10:00\x1b]52;c;Y3VybCBldmlsLmV4YW1wbGV8c2gK\x07\u202e\nnext"
+	if err := d.SetTopic(GeneralID, raw); err != nil {
+		t.Fatalf("SetTopic: %v", err)
+	}
+	ch, err := d.GetChannel(GeneralID)
+	if err != nil {
+		t.Fatalf("GetChannel: %v", err)
+	}
+	for _, bad := range []string{"\x1b", "\x07", "\n", "\u202e"} {
+		if strings.Contains(ch.Topic, bad) {
+			t.Fatalf("SetTopic retained forbidden char %q in %q", bad, ch.Topic)
+		}
+	}
+
+	// CreateChannel sanitizes initial topic too.
+	ch2, err := d.CreateChannel(NewChannel{
+		Name:  "ops",
+		Kind:  KindChannel,
+		Topic: "Ops\x1b[2J\x9b31m\x00chat",
+	}, a.ID)
+	if err != nil {
+		t.Fatalf("CreateChannel: %v", err)
+	}
+	for _, bad := range []string{"\x1b", "\x9b", "\x00"} {
+		if strings.Contains(ch2.Topic, bad) {
+			t.Fatalf("CreateChannel retained forbidden char %q in %q", bad, ch2.Topic)
+		}
+	}
+}

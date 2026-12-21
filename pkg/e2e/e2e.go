@@ -95,6 +95,18 @@ func randomBytes(n int) ([]byte, error) {
 	return b, nil
 }
 
+// ChannelKeyCommit is a public commitment to one epoch's raw channel key
+// (M-5). The rotating member publishes it with the epoch; recipients check
+// every later share against it, so a member answering a key request first
+// with a different key can't cut the newcomer off or read what they send.
+func ChannelKeyCommit(raw []byte, channel int64, epoch int) (string, error) {
+	b, err := HKDFBits(raw, fmt.Sprintf("hytte/chkey-commit/v1|%d|%d", channel, epoch), 32)
+	if err != nil {
+		return "", err
+	}
+	return base64.StdEncoding.EncodeToString(b), nil
+}
+
 // HKDFBits derives nBytes from ikm with SHA-256, empty salt, and info string.
 func HKDFBits(ikm []byte, info string, nBytes int) ([]byte, error) {
 	if nBytes <= 0 {

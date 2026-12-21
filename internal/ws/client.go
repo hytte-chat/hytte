@@ -107,7 +107,7 @@ func (c *Client) fail(what string, err error) {
 		errors.Is(err, db.ErrInvalidChannelName), errors.Is(err, db.ErrChannelExists),
 		errors.Is(err, db.ErrGroupSize), errors.Is(err, db.ErrBadKeys),
 		errors.Is(err, chat.ErrAdminsOnly), errors.Is(err, db.ErrBadReport),
-		errors.Is(err, chat.ErrTooLarge), errors.Is(err, db.ErrPollClosed),
+		errors.Is(err, chat.ErrTooLarge), errors.Is(err, db.ErrPollClosed), errors.Is(err, chat.ErrTooMany), errors.Is(err, chat.ErrBotVote),
 		errors.Is(err, db.ErrNotPoll), errors.Is(err, db.ErrBadProfile),
 		errors.Is(err, db.ErrBadRetention):
 		msg = err.Error()
@@ -382,6 +382,10 @@ func (c *Client) dispatchReadPump(packet Packet) {
 		c.sendDirect(openEvent(cha.ID))
 
 	case "openDM":
+		if !c.hub.limiter.allow(c.UserID, "membership", 30, 10) {
+			c.sendError("too many changes too quickly — slow down")
+			return
+		}
 		var in struct {
 			Users []string `json:"users"`
 		}
@@ -400,6 +404,10 @@ func (c *Client) dispatchReadPump(packet Packet) {
 		c.sendDirect(openEvent(cha.ID))
 
 	case "invite":
+		if !c.hub.limiter.allow(c.UserID, "membership", 30, 10) {
+			c.sendError("too many changes too quickly — slow down")
+			return
+		}
 		var in struct {
 			Channel int64    `json:"channel"`
 			Users   []string `json:"users"`
@@ -416,6 +424,10 @@ func (c *Client) dispatchReadPump(packet Packet) {
 		c.hub.KeysChanged(cha)
 
 	case "leave":
+		if !c.hub.limiter.allow(c.UserID, "membership", 30, 10) {
+			c.sendError("too many changes too quickly — slow down")
+			return
+		}
 		var id int64
 		if !decode(&id) {
 			return
@@ -434,6 +446,10 @@ func (c *Client) dispatchReadPump(packet Packet) {
 		}
 
 	case "setTopic":
+		if !c.hub.limiter.allow(c.UserID, "chanSettings", 20, 10) {
+			c.sendError("too many changes too quickly — slow down")
+			return
+		}
 		var in struct {
 			Channel int64  `json:"channel"`
 			Topic   string `json:"topic"`
@@ -449,6 +465,10 @@ func (c *Client) dispatchReadPump(packet Packet) {
 		c.hub.send(channelEvent(cha), audience(cha))
 
 	case "setRetention":
+		if !c.hub.limiter.allow(c.UserID, "chanSettings", 20, 10) {
+			c.sendError("too many changes too quickly — slow down")
+			return
+		}
 		var in struct {
 			Channel int64 `json:"channel"`
 			Seconds int64 `json:"seconds"`
@@ -464,6 +484,10 @@ func (c *Client) dispatchReadPump(packet Packet) {
 		c.hub.send(channelEvent(cha), audience(cha))
 
 	case "rotateKey":
+		if !c.hub.limiter.allow(c.UserID, "keys", 240, 100) {
+			c.sendError("too many changes too quickly — slow down")
+			return
+		}
 		// A new key epoch: the first key of a channel, or a new one after a
 		// member left. Only the first rotation from an epoch wins.
 		var in struct {
@@ -483,6 +507,10 @@ func (c *Client) dispatchReadPump(packet Packet) {
 		c.hub.KeysChanged(cha)
 
 	case "shareKeys":
+		if !c.hub.limiter.allow(c.UserID, "keys", 240, 100) {
+			c.sendError("too many changes too quickly — slow down")
+			return
+		}
 		// Channel keys this member wrapped for others who asked for them.
 		var in struct {
 			Channel int64           `json:"channel"`
@@ -501,6 +529,10 @@ func (c *Client) dispatchReadPump(packet Packet) {
 		}
 
 	case "rejectKeyShare":
+		if !c.hub.limiter.allow(c.UserID, "keys", 240, 100) {
+			c.sendError("too many changes too quickly — slow down")
+			return
+		}
 		// Recipient could not unwrap a poisoned/corrupt key share (HYT-05b).
 		var in struct {
 			Channel int64 `json:"channel"`

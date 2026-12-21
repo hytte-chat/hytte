@@ -346,6 +346,17 @@ if (!E2E.supported || !window.isSecureContext) {
   return;
 }
 
+// M-1: single sign-on passed, but this account has its own 2FA. The SSO
+// callback left the MFA challenge in an HttpOnly cookie; fetch it and ask for
+// the second factor like after a password. The app unlocks the keys after.
+if (/(?:^|[?&])sso_mfa=1(?:&|$)/.test(location.search)) {
+  history.replaceState(null, "", location.pathname);
+  post("/auth/oidc/mfa", {})
+    .then(function (res) { return secondFactor(res); })
+    .then(enter)
+    .catch(function (err) { showError(err.message || "Single sign-on failed"); });
+}
+
 var loginForm = bind("login-form", login, "Unlocking…");
 var pk = $("passkey-login");
 if (pk && loginForm) {

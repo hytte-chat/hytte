@@ -461,12 +461,18 @@ func (h *Hub) KeysChanged(ch chat.Channel) {
 			Keys    []db.WrappedKey `json:"keys"`
 		}{"channelKeys", ch.ID, keys}, map[int64]bool{uid: true})
 	}
-	h.pushKeyRequests()
+	// Only ch's members can fulfil (or have) requests that changed with it,
+	// so only they get a refreshed list (L-6: not every online user).
+	h.pushKeyRequests(ch.HasMember)
 }
 
-// pushKeyRequests sends every online user the key requests they can fulfil.
-func (h *Hub) pushKeyRequests() {
+// pushKeyRequests sends online users (those passing only, if set) the key
+// requests they can fulfil.
+func (h *Hub) pushKeyRequests(only func(int64) bool) {
 	for _, uid := range h.online() {
+		if only != nil && !only(uid) {
+			continue
+		}
 		reqs, err := h.chat.KeyRequests(uid)
 		if err != nil {
 			log.Printf("Loading key requests: %v", err)
@@ -484,7 +490,20 @@ func (h *Hub) pushKeyRequests() {
 // the new identity). Safe to call from any goroutine.
 func (h *Hub) UserChanged(userID int64) {
 	h.announceUser(userID)
-	h.pushKeyRequests()
+	// L-9: a new identity marks the user's keyed channels for rotation;
+	// tell members so their clients start the next epoch.
+	if chs, err := h.chat.Channels(userID); err == nil {
+		for _, ch := range chs {
+			if !ch.Rotate {
+				continue
+			}
+			// Re-load without the user's per-user state (unread counts).
+			if full, err := h.chat.ChannelByID(ch.ID); err == nil {
+				h.send(channelEvent(full), audience(full))
+			}
+		}
+	}
+	h.pushKeyRequests(nil)
 }
 
 // ProfileChanged announces a user's updated profile/avatar to everyone and

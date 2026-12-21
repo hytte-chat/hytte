@@ -19,6 +19,7 @@
 importScripts(
   "/static/js/e2e.js?v=__V__",
   "/static/js/keystore.js?v=__V__",
+  "/static/js/pins.js?v=__V__",
   "/static/js/notify-rules.js?v=__V__"
 );
 
@@ -116,23 +117,42 @@ function hashFor(ch, thread) {
   return thread ? h + "/t/" + thread : h;
 }
 
+// pinnedOwner returns d.owners[id] only if its bytes are pinned and
+// approved on this device (H-2/H-3, L-12); the server supplies d.owners.
+function pinnedOwner(d, pins, id) {
+  var o = d.owners && d.owners[id];
+  if (!o || !o.user) return null;
+  var pin = pins[o.user] || pins[String(o.user).toLowerCase()];
+  return Pins.trusted(pin, id, o) && !(pin && pin.changed && o.user !== d.me) ? o : null;
+}
+
 // open decrypts the message; null if this device can't.
 function open(d) {
-  return Keystore.peek(d.me).then(function (id) {
+  return Promise.all([Keystore.peek(d.me), Keystore.pins(d.me)]).then(function (r) {
+    var id = r[0], pins = r[1] || {};
     if (!id) return null;
     var env = E2E.parseEnvelope(d.message.content);
     if (!env) return null;
     var row = (d.keys || []).filter(function (k) { return k.epoch === env.e && k.recipient === id.keyId; })[0];
-    var sender = row && d.owners[row.sender];
+    var sender = row && pinnedOwner(d, pins, row.sender);
     if (!row || !sender) return null;
     return E2E.unwrapChannelKey(id.dh, sender.dh, row.wrapped,
       { channel: d.channel.id, epoch: env.e, sender: row.sender, recipient: row.recipient })
+      .then(function (raw) {
+        if (!row.commit) return raw;
+        return E2E.channelKeyCommit(raw, d.channel.id, env.e).then(function (c) {
+          if (c !== row.commit) throw new Error("commitment mismatch");
+          return raw;
+        });
+      })
       .then(E2E.channelKey)
       .then(function (key) {
-        var signer = d.owners[env.k];
+        // L-12: the signature counts only for a pinned key of the named author.
+        var signer = pinnedOwner(d, pins, env.k);
+        var signPub = signer && signer.user === d.message.author ? signer.sign : null;
         return E2E.decryptMessage({
           content: d.message.content, key: key, channel: d.channel.id,
-          parent: d.message.parent || 0, signPub: signer ? signer.sign : null,
+          parent: d.message.parent || 0, signPub: signPub,
         });
       })
       .then(function (r) {

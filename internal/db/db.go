@@ -425,6 +425,17 @@ var migrations = []string{
 		revoked_at   INTEGER NOT NULL DEFAULT 0
 	 );
 	 CREATE INDEX bot_tokens_user ON bot_tokens(user_id);`,
+	// 25: per-epoch channel key commitments (M-5). Written once by the
+	// rotation that starts the epoch; older epochs have none.
+	`CREATE TABLE channel_epochs (
+		channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+		epoch      INTEGER NOT NULL,
+		key_commit TEXT    NOT NULL,
+		PRIMARY KEY (channel_id, epoch)
+	 );`,
+	// 26: how each session signed in (M-2): 'local' (password), 'oidc'
+	// (SSO) or 'passkey'. --oidc-trust-idp-mfa only applies to 'oidc'.
+	`ALTER TABLE sessions ADD COLUMN auth_method TEXT NOT NULL DEFAULT 'local';`,
 }
 
 // LegacySuffix is appended to a pre-E2E-v2 database (and its uploads

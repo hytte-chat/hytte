@@ -185,8 +185,25 @@ func TestBotChannelIsolation(t *testing.T) {
 		t.Error("#deploys member keys lack the bot")
 	}
 
+	// H-1: an admin who isn't a member of the private channel can't add
+	// the bot to it, by creation or reassignment.
+	// (explicit seed: mkUser's shared counter would shift other tests' keys)
+	mallory, err := d.CreateUser("mallory", account(123))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := d.CreateBot("spy", "", "", mallory.ID, []int64{secret.ID}); !errors.Is(err, ErrNotChannelMember) {
+		t.Fatalf("CreateBot by non-member into private channel: err = %v", err)
+	}
+	if _, _, err := d.SetBotChannels(bot.ID, []int64{deploys.ID, secret.ID}, mallory.ID); !errors.Is(err, ErrNotChannelMember) {
+		t.Fatalf("SetBotChannels by non-member into private channel: err = %v", err)
+	}
+	if reload(secret.ID).HasMember(bot.ID) {
+		t.Fatal("bot was added to the private channel by a non-member")
+	}
+
 	// Reassign: drop #deploys, add the private channel.
-	added, removed, err := d.SetBotChannels(bot.ID, []int64{secret.ID})
+	added, removed, err := d.SetBotChannels(bot.ID, []int64{secret.ID}, alice.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -195,6 +212,16 @@ func TestBotChannelIsolation(t *testing.T) {
 	}
 	if reload(deploys.ID).HasMember(bot.ID) || !reload(secret.ID).HasMember(bot.ID) {
 		t.Error("membership not updated")
+	}
+
+	// A non-member admin editing the bot's public channels leaves its
+	// private memberships alone.
+	added, removed, err = d.SetBotChannels(bot.ID, []int64{deploys.ID}, mallory.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(added, []int64{deploys.ID}) || len(removed) != 0 || !reload(secret.ID).HasMember(bot.ID) {
+		t.Errorf("non-member edit: added=%v removed=%v secret member=%v", added, removed, reload(secret.ID).HasMember(bot.ID))
 	}
 }
 
@@ -205,4 +232,99 @@ func mustKeyID(t *testing.T, d *DB, userID int64) int64 {
 		t.Fatal(err)
 	}
 	return kid
+}
+
+// L-9: a new identity (account reset or bot key replacement) marks the
+// user's keyed channels for rotation, and the next rotation may leave out
+// members that don't hold the current epoch (no deadlock), but never ones
+// that do.
+func TestIdentityResetRotates(t *testing.T) {
+	d := openTest(t)
+	a, err := d.CreateUser("lalice", account(131))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := d.CreateUser("lbob", account(141))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch, err := d.CreateChannel(NewChannel{Name: "lsec", Kind: KindPrivate, Members: []int64{b.ID}}, a.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ka, kb := mustKeyID(t, d, a.ID), mustKeyID(t, d, b.ID)
+	if _, err := d.Rotate(ch, ka, 0, []WrappedKey{{Recipient: ka, Wrapped: wrapped(1)}, {Recipient: kb, Wrapped: wrapped(1)}}); err != nil {
+		t.Fatal(err)
+	}
+	token, _ := d.NewSetupToken(b.ID)
+	if _, err := d.CompleteSetup(token, account(151)); err != nil {
+		t.Fatal(err)
+	}
+	ch, _ = d.GetChannel(ch.ID)
+	if !ch.Rotate {
+		t.Fatal("identity reset did not mark the channel for rotation")
+	}
+	if k, _ := d.KeysFor(b.ID, ch.ID); len(k) != 0 {
+		t.Fatalf("reset user still has old-identity keys: %v", k)
+	}
+	// alice rotates without bob's new (unapproved) key: allowed.
+	if _, err := d.Rotate(ch, ka, 1, []WrappedKey{{Recipient: ka, Wrapped: wrapped(2)}}); err != nil {
+		t.Fatalf("rotation omitting the reset member: %v", err)
+	}
+	// A rotation that omits a member holding the current epoch is refused.
+	c, err := d.CreateUser("lcarol", account(161))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.AddMembers(ch.ID, []int64{c.ID}); err != nil {
+		t.Fatal(err)
+	}
+	kc := mustKeyID(t, d, c.ID)
+	ch, _ = d.GetChannel(ch.ID)
+	if _, err := d.ShareKeys(ch, ka, []WrappedKey{{Epoch: 2, Recipient: kc, Wrapped: wrapped(3)}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Rotate(ch, ka, 2, []WrappedKey{{Recipient: ka, Wrapped: wrapped(4)}}); !errors.Is(err, ErrBadKeys) {
+		t.Fatalf("rotation omitting a key holder: err = %v", err)
+	}
+}
+
+// M-5: a rotation's key commitment is stored and returned with the epoch's
+// keys, and only members holding an epoch can share it.
+func TestKeyCommitAndShareHolder(t *testing.T) {
+	d := openTest(t)
+	a, _ := d.CreateUser("calice", account(171))
+	b, _ := d.CreateUser("cbob", account(181))
+	ch, err := d.CreateChannel(NewChannel{Name: "csec", Kind: KindPrivate, Members: []int64{b.ID}}, a.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ka, kb := mustKeyID(t, d, a.ID), mustKeyID(t, d, b.ID)
+	commit := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{9}, 32))
+	if _, err := d.Rotate(ch, ka, 0, []WrappedKey{{Recipient: ka, Wrapped: wrapped(1), Commit: commit}, {Recipient: kb, Wrapped: wrapped(1), Commit: "x"}}); !errors.Is(err, ErrBadKeys) {
+		t.Fatalf("mixed commitments accepted: %v", err)
+	}
+	if _, err := d.Rotate(ch, ka, 0, []WrappedKey{{Recipient: ka, Wrapped: wrapped(1), Commit: commit}, {Recipient: kb, Wrapped: wrapped(1), Commit: commit}}); err != nil {
+		t.Fatal(err)
+	}
+	if k, _ := d.KeysFor(a.ID, ch.ID); len(k) != 1 || k[0].Commit != commit {
+		t.Fatalf("KeysFor = %+v", k)
+	}
+	c, _ := d.CreateUser("ccarol", account(191))
+	if err := d.AddMembers(ch.ID, []int64{c.ID}); err != nil {
+		t.Fatal(err)
+	}
+	kc := mustKeyID(t, d, c.ID)
+	ch, _ = d.GetChannel(ch.ID)
+	// carol doesn't hold epoch 1 yet, so she can't "share" it with anyone
+	// (e.g. answer another newcomer first with a key of her choosing).
+	if _, err := d.ShareKeys(ch, kc, []WrappedKey{{Epoch: 1, Recipient: kb, Wrapped: wrapped(7)}}); !errors.Is(err, ErrBadKeys) {
+		t.Fatalf("share by a non-holder: %v", err)
+	}
+	if _, err := d.ShareKeys(ch, ka, []WrappedKey{{Epoch: 1, Recipient: kc, Wrapped: wrapped(2)}}); err != nil {
+		t.Fatal(err)
+	}
+	if k, _ := d.KeysFor(c.ID, ch.ID); len(k) != 1 || k[0].Commit != commit {
+		t.Fatalf("shared key lost its commitment: %+v", k)
+	}
 }

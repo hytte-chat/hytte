@@ -390,3 +390,18 @@ func TestPayloadWireShape(t *testing.T) {
 		t.Fatalf("payload JSON\n got %s\nwant %s", b, want)
 	}
 }
+
+// M-5: the key commitment is a fixed, cross-language function (the same
+// vector is asserted in internal/server/jstest/pins.test.mjs).
+func TestChannelKeyCommitVector(t *testing.T) {
+	c, err := ChannelKeyCommit(bytes.Repeat([]byte{7}, 32), 42, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c != "FPg0DhFE7FheKhXcNyKuqKRTfSEWxPaPk5++iSWLqKs=" {
+		t.Fatalf("commit = %s", c)
+	}
+	if o, _ := ChannelKeyCommit(bytes.Repeat([]byte{7}, 32), 42, 4); o == c {
+		t.Fatal("commit not bound to the epoch")
+	}
+}

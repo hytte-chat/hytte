@@ -244,7 +244,7 @@ func TestReports(t *testing.T) {
 		t.Errorf("resolve twice: %v", err)
 	}
 	got, err := d.GetReport(r.ID)
-	if err != nil || got.MessageID != 0 || got.Resolution != "removed" || got.ResolvedBy != "alice" || got.Content != "buy now" {
+	if err != nil || got.MessageID != 0 || got.Resolution != "removed" || got.ResolvedBy != "alice" || got.Content != "" { // L-13: scrubbed on resolve
 		t.Errorf("resolved report = %+v, %v", got, err)
 	}
 	list, _ := d.Reports(10)

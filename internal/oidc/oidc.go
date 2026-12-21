@@ -22,10 +22,13 @@ import (
 	"hash"
 	"io"
 	"math/big"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -189,10 +192,18 @@ type cachedJWKS struct {
 	exp  time.Time
 }
 
-// NewClient creates an OIDC Client with sensible timeouts.
+// NewClient creates an OIDC Client with sensible timeouts. The default
+// HTTP client never connects to link-local (cloud metadata such as
+// 169.254.169.254), unspecified or multicast addresses, even after DNS
+// resolution or a redirect. Private and loopback addresses stay allowed:
+// identity providers often run on the LAN or the same host.
 func NewClient(hc *http.Client) *Client {
 	if hc == nil {
-		hc = &http.Client{Timeout: 10 * time.Second}
+		dialer := &net.Dialer{Timeout: 10 * time.Second, Control: guardDial}
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.Proxy = nil
+		tr.DialContext = dialer.DialContext
+		hc = &http.Client{Timeout: 10 * time.Second, Transport: tr}
 	}
 	return &Client{
 		HTTP:      hc,
@@ -242,6 +253,11 @@ func (c *Client) Discover(ctx context.Context, issuer string, forceRefresh bool)
 	}
 	if doc.AuthorizationEndpoint == "" || doc.TokenEndpoint == "" || doc.JWKSURI == "" {
 		return Discovery{}, fmt.Errorf("%w: missing required endpoints", ErrDiscovery)
+	}
+	for _, e := range []string{doc.AuthorizationEndpoint, doc.TokenEndpoint, doc.JWKSURI} {
+		if err := validateEndpoint(e); err != nil {
+			return Discovery{}, fmt.Errorf("%w: %v", ErrDiscovery, err)
+		}
 	}
 	c.mu.Lock()
 	c.discCache[issuer] = cachedDisc{doc: doc, exp: time.Now().Add(cacheTTL)}
@@ -643,4 +659,41 @@ func numClaim(v any) (int64, bool) {
 func strClaim(v any) string {
 	s, _ := v.(string)
 	return strings.TrimSpace(s)
+}
+
+// blockedIP reports addresses hytte never contacts for SSO.
+func blockedIP(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	return !ip.IsValid() || ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() || ip.IsInterfaceLocalMulticast()
+}
+
+func guardDial(_, address string, _ syscall.RawConn) error {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return err
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil || blockedIP(ip) {
+		return fmt.Errorf("address %s not allowed", host)
+	}
+	return nil
+}
+
+// validateEndpoint checks a discovered endpoint like the issuer: https
+// (http only on localhost) and no link-local / metadata IP literal.
+func validateEndpoint(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || u.User != nil {
+		return fmt.Errorf("invalid endpoint URL %q", raw)
+	}
+	host := strings.ToLower(u.Hostname())
+	local := host == "localhost" || host == "127.0.0.1" || host == "::1"
+	if u.Scheme != "https" && !(u.Scheme == "http" && local) {
+		return fmt.Errorf("endpoint %q must use https://", raw)
+	}
+	if ip, err := netip.ParseAddr(host); err == nil && blockedIP(ip) {
+		return fmt.Errorf("endpoint %q points to a disallowed address", raw)
+	}
+	return nil
 }

@@ -230,7 +230,7 @@ func (c *Client) UpdateTo(ctx context.Context, current, targetPath string, out i
 		return nil
 	}
 
-	asset, err := findAsset(rel.Assets, c.assetPrefix(), c.goos(), c.goarch())
+	asset, err := findAsset(rel.Assets, c.assetPrefix(), rel.TagName, c.goos(), c.goarch())
 	if err != nil {
 		return err
 	}
@@ -427,9 +427,21 @@ func (c *Client) download(ctx context.Context, rawURL, current string, timeout t
 	return data, nil
 }
 
-// findAsset matches the GoReleaser archive name template:
-// <prefix><version>_<os>_<arch>[v7].tar.gz (or .zip on Windows).
-func findAsset(assets []Asset, prefix, goos, goarch string) (Asset, error) {
+// findAsset finds the archive named exactly by the GoReleaser template
+// <prefix><version>_<os>_<arch>[v7].tar.gz (or .zip on Windows) for the
+// release's tag. The name, with project and version, is what the signed
+// checksums.txt vouches for, so an old signed build (rollback) or another
+// project's build can't be passed off as this release (M-6).
+func findAsset(assets []Asset, prefix, tag, goos, goarch string) (Asset, error) {
+	if _, ok := parseSemver(tag); !ok {
+		return Asset{}, fmt.Errorf("release tag %q is not a version", tag)
+	}
+	version := strings.TrimPrefix(strings.TrimSpace(tag), "v")
+	for _, r := range version {
+		if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r == '.' || r == '-' || r == '+') {
+			return Asset{}, fmt.Errorf("release tag %q is not a version", tag)
+		}
+	}
 	arch := goarch
 	if arch == "arm" {
 		arch = "armv7"
@@ -438,13 +450,13 @@ func findAsset(assets []Asset, prefix, goos, goarch string) (Asset, error) {
 	if goos == "windows" {
 		ext = ".zip"
 	}
-	suffix := fmt.Sprintf("_%s_%s%s", goos, arch, ext)
+	want := fmt.Sprintf("%s%s_%s_%s%s", prefix, version, goos, arch, ext)
 	for _, a := range assets {
-		if strings.HasPrefix(a.Name, prefix) && strings.HasSuffix(a.Name, suffix) {
+		if a.Name == want {
 			return a, nil
 		}
 	}
-	return Asset{}, fmt.Errorf("no release asset found for %s/%s", goos, arch)
+	return Asset{}, fmt.Errorf("no release asset %s for %s/%s", want, goos, arch)
 }
 
 func extractTarGz(archive []byte, binName string) ([]byte, error) {

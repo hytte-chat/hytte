@@ -567,7 +567,10 @@ func (d *DB) ResolveReport(id int64, by, resolution string) error {
 	if resolution != "removed" && resolution != "dismissed" {
 		return ErrBadProfile
 	}
-	res, err := d.sql.Exec(`UPDATE reports SET resolved_at = ?, resolved_by = ?, resolution = ? WHERE id = ? AND resolved_at IS NULL`,
+	// L-13: a resolved report keeps who/why/what was decided, not the
+	// reported message's text or ciphertext.
+	res, err := d.sql.Exec(`UPDATE reports SET resolved_at = ?, resolved_by = ?, resolution = ?, content = '', envelope = ''
+		WHERE id = ? AND resolved_at IS NULL`,
 		time.Now().Unix(), by, resolution, id)
 	if err != nil {
 		return err
@@ -576,6 +579,18 @@ func (d *DB) ResolveReport(id int64, by, resolution string) error {
 		return ErrNotFound
 	}
 	return nil
+}
+
+// ResolvedReportTTL is how long resolved reports stay in the admin panel.
+const ResolvedReportTTL = 90 * 24 * time.Hour
+
+// PruneResolvedReports deletes reports resolved before now - ttl.
+func (d *DB) PruneResolvedReports(now time.Time, ttl time.Duration) (int64, error) {
+	res, err := d.sql.Exec(`DELETE FROM reports WHERE resolved_at IS NOT NULL AND resolved_at < ?`, now.Add(-ttl).Unix())
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 // OpenReportCount counts unresolved reports (the admin menu badge).

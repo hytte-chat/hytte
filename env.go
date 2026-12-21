@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -217,6 +219,23 @@ func parseEnvBool(s string) (bool, error) {
 // applyEnv fills cfg and leDomains from process environment variables and the
 // loaded env file for any flag not explicitly provided on the command line.
 // Precedence: CLI flags > process environment > env file > defaults.
+// parsePrefixes parses a comma/space separated list of CIDRs or single IPs.
+func parsePrefixes(s string) ([]netip.Prefix, error) {
+	var out []netip.Prefix
+	for _, f := range splitList(s) {
+		if p, err := netip.ParsePrefix(f); err == nil {
+			out = append(out, p.Masked())
+			continue
+		}
+		ip, err := netip.ParseAddr(f)
+		if err != nil {
+			return nil, fmt.Errorf("%q is not an IP address or CIDR", f)
+		}
+		out = append(out, netip.PrefixFrom(ip, ip.BitLen()))
+	}
+	return out, nil
+}
+
 func applyEnv(cfg *server.Config, leDomains *string, setFlags map[string]bool, env envSource) error {
 	isSet := func(names ...string) bool {
 		for _, n := range names {
@@ -309,6 +328,15 @@ func applyEnv(cfg *server.Config, leDomains *string, setFlags map[string]bool, e
 	setStr(&cfg.TunnelToken, []string{"tunnel-token"}, "HYTTE_TUNNEL_TOKEN")
 	if _, err := setBool(&cfg.TrustProxy, []string{"trust-proxy"}, "HYTTE_TRUST_PROXY"); err != nil {
 		return err
+	}
+	var proxies string
+	setStr(&proxies, []string{"trusted-proxies"}, "HYTTE_TRUSTED_PROXIES")
+	if proxies != "" {
+		ps, err := parsePrefixes(proxies)
+		if err != nil {
+			return fmt.Errorf("HYTTE_TRUSTED_PROXIES: %w", err)
+		}
+		cfg.TrustedProxies = ps
 	}
 
 	if _, err := setBool(&cfg.PersistImages, []string{"i", "persist-images"}, "HYTTE_PERSIST_IMAGES"); err != nil {
@@ -458,4 +486,45 @@ func applyEnv(cfg *server.Config, leDomains *string, setFlags map[string]bool, e
 	}
 
 	return nil
+}
+
+// securityEnvKeys change who can reach or sign in to the server. When an env
+// file sets them, startup says so loudly: a file someone else dropped into
+// ~/.config/hytte must not silently open the server up.
+var securityEnvKeys = []string{
+	"HYTTE_TUNNEL", "HYTTE_TUNNEL_TOKEN", "HYTTE_BIND", "HYTTE_DOMAIN",
+	"HYTTE_OPEN_REGISTRATION", "HYTTE_REQUIRE_MFA", "HYTTE_TRUST_PROXY", "HYTTE_TRUSTED_PROXIES",
+	"HYTTE_ALLOW_LOCAL_LOGIN", "HYTTE_OIDC_ENABLED", "HYTTE_OIDC_ISSUER", "HYTTE_OIDC_AUTO_REGISTER",
+	"HYTTE_OIDC_TRUST_IDP_MFA", "HYTTE_OIDC_ADMIN_CLAIM", "HYTTE_OIDC_ADMIN_VALUE",
+	"HYTTE_TURN_ENABLE", "HYTTE_METRICS_BIND", "HYTTE_DATA_DIR", "HYTTE_DB",
+}
+
+// envSummary lists which security-relevant settings came from the env file,
+// with values (none of these is a secret; a tunnel token is only named).
+func envSummary(file map[string]string) []string {
+	var out []string
+	for _, k := range securityEnvKeys {
+		v, ok := file[k]
+		if !ok || strings.TrimSpace(v) == "" {
+			continue
+		}
+		if _, set := os.LookupEnv(k); set {
+			continue // the process environment wins; not from the file
+		}
+		if k == "HYTTE_TUNNEL_TOKEN" {
+			v = "(set)"
+		}
+		out = append(out, k+"="+v)
+	}
+	return out
+}
+
+func logEnvFile(path string, file map[string]string) {
+	if path == "" {
+		return
+	}
+	log.Printf("Loaded environment from %s (%d settings; --no-env-file to skip it)", path, len(file))
+	for _, kv := range envSummary(file) {
+		log.Printf("  env file sets %s", kv)
+	}
 }

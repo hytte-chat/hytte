@@ -52,6 +52,8 @@ func main() {
 	flag.BoolVar(&cfg.Tunnel, "tunnel", false, "")
 	flag.StringVar(&cfg.TunnelToken, "tunnel-token", "", "")
 	flag.BoolVar(&cfg.TrustProxy, "trust-proxy", false, "")
+	var trustedProxies string
+	flag.StringVar(&trustedProxies, "trusted-proxies", "", "")
 
 	flag.BoolVar(&cfg.PersistImages, "i", false, "")
 	flag.BoolVar(&cfg.PersistImages, "persist-images", false, "")
@@ -121,6 +123,8 @@ func main() {
 
 	flag.StringVar(&envFile, "env-file", "", "")
 	flag.BoolVar(&allowInsecureEnv, "allow-insecure-env", false, "")
+	var noEnvFile bool
+	flag.BoolVar(&noEnvFile, "no-env-file", false, "")
 	flag.BoolVar(&showVersion, "v", false, "")
 	flag.BoolVar(&showVersion, "version", false, "")
 	flag.BoolVar(&doUpdate, "update", false, "")
@@ -164,9 +168,15 @@ func main() {
 	// Placed after --update so binary replacement preserves executable permissions.
 	restrictUmask()
 
-	envExplicit := setFlags["env-file"]
+	if noEnvFile && setFlags["env-file"] {
+		log.Fatal("--no-env-file and --env-file cannot be used together")
+	}
+	envExplicit := setFlags["env-file"] || noEnvFile
+	if noEnvFile {
+		envFile = ""
+	}
 	if !envExplicit {
-		if v, ok := os.LookupEnv("HYTTE_ENV_FILE"); ok {
+		if v, ok := os.LookupEnv("HYTTE_ENV_FILE"); ok && !noEnvFile {
 			envFile = v
 			envExplicit = true
 		}
@@ -177,6 +187,16 @@ func main() {
 	}
 	if err := applyEnv(&cfg, &leDomains, setFlags, envSource{file: fileEnv}); err != nil {
 		log.Fatal(err)
+	}
+	if setFlags["trusted-proxies"] {
+		ps, err := parsePrefixes(trustedProxies)
+		if err != nil {
+			log.Fatalf("--trusted-proxies: %v", err)
+		}
+		cfg.TrustedProxies = ps
+	}
+	if len(cfg.TrustedProxies) > 0 && !cfg.TrustProxy {
+		log.Fatal("--trusted-proxies needs --trust-proxy")
 	}
 	if setFlags["stun-urls"] {
 		cfg.Huddle.STUNURLs = splitList(stunURLs)
@@ -219,6 +239,19 @@ func main() {
 		cfg.Tunnel = true
 		if cfg.Domain == "" {
 			log.Fatal("--tunnel-token / HYTTE_TUNNEL_TOKEN requires --domain (e.g. --domain chat.example.com)")
+		}
+	}
+
+	// L-3: a tunnel reaches hytte over loopback, so don't also listen on
+	// every interface unless asked to: a direct connection would bypass the
+	// tunnel (and Cloudflare's client IP header). The embedded TURN server
+	// still needs the public interfaces.
+	if cfg.Tunnel && !setFlags["b"] && !setFlags["bind"] {
+		if _, ok := (envSource{file: fileEnv}).get("HYTTE_BIND"); !ok {
+			if cfg.Huddle.TURNBind == "" {
+				cfg.Huddle.TURNBind = cfg.Bind
+			}
+			cfg.Bind = "127.0.0.1"
 		}
 	}
 
@@ -293,9 +326,7 @@ func main() {
 	ver := buildVersion()
 	cfg.Version = ver
 	banner.Print(os.Stdout, ver, cfg)
-	if loadedEnvPath != "" {
-		log.Printf("Loaded environment from %s", loadedEnvPath)
-	}
+	logEnvFile(loadedEnvPath, fileEnv)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -323,7 +354,10 @@ Server options:
                            cloudflared is installed (fast), else localhost.run (slow)
       --tunnel-token       Named Cloudflare tunnel token (implies --tunnel, needs --domain;
                            env: HYTTE_TUNNEL_TOKEN, kept out of ps)
-      --trust-proxy        Trust CF-Connecting-IP / X-Forwarded-For for client IP rate limiting
+      --trust-proxy        Behind a reverse proxy: believe its CF-Connecting-IP / X-Forwarded-For /
+                           X-Forwarded-Proto headers, but only from loopback and private networks
+      --trusted-proxies    With --trust-proxy: the proxies' IPs/CIDRs instead of private networks
+                           (comma-separated; loopback is always trusted; env: HYTTE_TRUSTED_PROXIES)
 
 Chat options:
   -i, --persist-images     Upload pasted images (encrypted) instead of inlining them
@@ -400,6 +434,7 @@ Misc options:
       --env-file           Env file to load                          (default: ~/.config/hytte/env,
                            or $XDG_CONFIG_HOME/hytte/env; env: HYTTE_ENV_FILE)
       --allow-insecure-env Allow loading an env file with mode broader than 0600 or another owner
+      --no-env-file        Don't load any env file (only flags and the process environment)
       --update             Update hytte to the latest release in place and exit
   -v, --version            Print the version and exit
   -h, --help               Show this help

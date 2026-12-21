@@ -43,7 +43,7 @@ func TestMFAGateAllowsKeysForEnrolment(t *testing.T) {
 	}
 
 	a := &authHandlers{db: database, settings: &settingsStore{db: database}, mfa: newMFAStore()}
-	if !a.mfaMissing(u.ID) {
+	if !a.mfaMissing(sess) {
 		t.Fatal("precondition: alice should be MFA-missing with require-MFA on")
 	}
 

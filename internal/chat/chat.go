@@ -36,6 +36,11 @@ var (
 	ErrAdminsOnly = errors.New("only admins can do that on this server")
 	// ErrTooLarge caps encrypted message envelopes (HYT-08a).
 	ErrTooLarge = errors.New("message exceeds maximum size (256 KiB)")
+	// ErrTooMany: a request names more users or keys than any real one
+	// needs (L-6). Checked before touching the database.
+	ErrTooMany = errors.New("too many users or keys in one request")
+	// ErrBotVote: bot accounts can't vote in polls.
+	ErrBotVote = errors.New("bots can't vote in polls")
 )
 
 const maxEnvelopeBytes = 256 << 10
@@ -138,7 +143,9 @@ func (c *Chat) checkContent(userID int64, ch Channel, content string) error {
 		return ErrTooLarge
 	}
 	e, ok := ParseEnvelope(content)
-	if !ok {
+	// Legacy v2 envelopes (no UUID/seq replay protection) are still read,
+	// but nothing new may be written with them.
+	if !ok || e.V != 3 {
 		return ErrNotEncrypted
 	}
 	kid, err := c.db.CurrentKeyID(userID)
@@ -316,7 +323,16 @@ func (c *Chat) Follow(userID int64, id int, on bool) (Message, Channel, error) {
 // initial members of a private channel besides the creator. It starts
 // without a key: the creator's browser makes epoch 1 right away (the key
 // wrapping is bound to the channel ID, which exists only now).
+// Request size caps (L-6).
+const (
+	maxNamesPerRequest = 200
+	maxKeysPerRequest  = 2000
+)
+
 func (c *Chat) CreateChannel(userID int64, nc db.NewChannel, memberNames []string) (Channel, error) {
+	if len(memberNames) > maxNamesPerRequest {
+		return Channel{}, ErrTooMany
+	}
 	if err := c.adminsOnly(userID, func(s db.ServerSettings) bool { return s.ChannelCreation == "admins" }); err != nil {
 		return Channel{}, err
 	}
@@ -334,6 +350,9 @@ func (c *Chat) CreateChannel(userID int64, nc db.NewChannel, memberNames []strin
 // Like a new channel, a new conversation gets its first key from the
 // creator's browser.
 func (c *Chat) OpenDM(userID int64, names []string) (Channel, bool, error) {
+	if len(names) >= db.MaxGroup {
+		return Channel{}, false, db.ErrGroupSize
+	}
 	ids, err := c.db.UserIDs(names)
 	if err != nil {
 		return Channel{}, false, err
@@ -344,6 +363,9 @@ func (c *Chat) OpenDM(userID int64, names []string) (Channel, bool, error) {
 // Rotate starts a new key epoch (from+1) in a channel userID is a member of:
 // the first key of a channel, or a new one after someone left.
 func (c *Chat) Rotate(userID, channelID int64, from int, keys []db.WrappedKey) (Channel, error) {
+	if len(keys) > maxKeysPerRequest {
+		return Channel{}, ErrTooMany
+	}
 	ch, err := c.Channel(channelID, userID)
 	if err != nil {
 		return Channel{}, err
@@ -364,6 +386,9 @@ func (c *Chat) Rotate(userID, channelID int64, from int, keys []db.WrappedKey) (
 // ShareKeys stores channel keys userID wrapped for other members (fulfilling
 // key requests) and returns the ones that were new, for their recipients.
 func (c *Chat) ShareKeys(userID, channelID int64, keys []db.WrappedKey) (Channel, []db.WrappedKey, error) {
+	if len(keys) > maxKeysPerRequest {
+		return Channel{}, nil, ErrTooMany
+	}
 	ch, err := c.Channel(channelID, userID)
 	if err != nil {
 		return Channel{}, nil, err
@@ -394,6 +419,9 @@ func (c *Chat) RejectKeyShare(userID, channelID int64, epoch int, senderKey int6
 // Invite adds users to a private channel userID is a member of. It returns
 // the updated channel and the IDs that were added.
 func (c *Chat) Invite(userID, channelID int64, names []string) (Channel, error) {
+	if len(names) > maxNamesPerRequest {
+		return Channel{}, ErrTooMany
+	}
 	ch, err := c.Channel(channelID, userID)
 	if err != nil {
 		return Channel{}, err
@@ -704,6 +732,14 @@ func (c *Chat) CreatePoll(userID, channelID int64, parent int, content string, m
 func (c *Chat) VotePoll(userID int64, messageID int, tag string) (pubState, userState *db.PollState, ch Channel, err error) {
 	if !validB64(tag, 16, 16) {
 		return nil, nil, Channel{}, ErrBadReaction
+	}
+	// Polls are for people: a bot (often scripted, and one person may run
+	// several) must not add votes.
+	if isBot, err := c.db.IsBot(userID); err != nil || isBot {
+		if err == nil {
+			err = ErrBotVote
+		}
+		return nil, nil, Channel{}, err
 	}
 	_, ch, err = c.message(messageID, userID)
 	if err != nil {

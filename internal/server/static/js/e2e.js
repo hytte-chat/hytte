@@ -250,6 +250,12 @@ function prfWrapKey(prfOutput) {
 
 function newChannelKey() { return random(32); }
 
+// channelKeyCommit(raw, channel, epoch) -> base64: a public commitment to one
+// epoch's key (M-5), matching e2e.ChannelKeyCommit in Go.
+function channelKeyCommit(raw, channel, epoch) {
+  return hkdfBits(raw, "hytte/chkey-commit/v1|" + channel + "|" + epoch, 256).then(b64);
+}
+
 // channelKey(raw) -> { raw, aes, react } ready to use
 function channelKey(raw) {
   return Promise.all([
@@ -486,6 +492,7 @@ var api = {
   openBytes: open,
   newChannelKey: newChannelKey,
   channelKey: channelKey,
+  channelKeyCommit: channelKeyCommit,
   wrapChannelKey: wrapChannelKey,
   unwrapChannelKey: unwrapChannelKey,
   encryptMessage: encryptMessage,

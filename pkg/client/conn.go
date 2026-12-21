@@ -70,6 +70,7 @@ func (c *Client) Run(ctx context.Context) error {
 	if c.Identity() == nil {
 		return ErrNoIdentity
 	}
+	defer c.FlushSeen()
 	backoff := time.Second
 	for {
 		start := time.Now()
@@ -412,6 +413,12 @@ func (c *Client) dispatch(typ string, data []byte) {
 		case "chatThread":
 			cb = h.Thread
 		}
+		if (typ == "chatMessage" || typ == "chatEdit") && m.Err == nil && !m.Verified {
+			c.logf("hytte: message %d in channel %d claims to be from @%s but its signature doesn't verify", m.ID, m.Channel, m.Author)
+			if c.cfg.RequireVerified {
+				cb = nil
+			}
+		}
 		if cb != nil {
 			cb(m)
 		}
@@ -477,8 +484,11 @@ func (c *Client) onHello(ev helloEvent) {
 	}
 	st := newState()
 	// Keep unwrapped keys and seen UUIDs across reconnects.
-	st.keys, st.seen, st.rejected = c.st.keys, c.st.seen, c.st.rejected
+	st.keys, st.seen, st.seenClock, st.rejected = c.st.keys, c.st.seen, c.st.seenClock, c.st.rejected
 	st.me, st.meKey, st.pageSize = ev.Me, ev.MeKey, ev.PageSize
+	if id != nil {
+		st.selfDH, st.selfSign = id.PubDH, id.PubSign
+	}
 	if id != nil && ev.MeKey != id.KeyID {
 		c.logf("hytte: server identity key %d differs from the local key %d; messages can't be decrypted until keys match", ev.MeKey, id.KeyID)
 	}

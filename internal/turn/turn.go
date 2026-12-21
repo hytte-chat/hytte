@@ -13,18 +13,25 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+
+	"hyttechat.com/hytte/internal/netguard"
 
 	"github.com/pion/logging"
 	pionturn "github.com/pion/turn/v4"
 )
 
 const (
-	DefaultPort          = 3478
-	DefaultRealm         = "hytte"
-	DefaultCredentialTTL = 12 * time.Hour
+	DefaultPort  = 3478
+	DefaultRealm = "hytte"
+	// DefaultCredentialTTL bounds how long leaked huddle TURN credentials
+	// work (M-3). pion re-checks the expiry on every allocation refresh, so
+	// it also caps a relayed call's length: keep it above any normal call.
+	DefaultCredentialTTL = 4 * time.Hour
 )
 
 // GenerateCredential produces a draft-uberti-behave-turn-rest-00 time-limited
@@ -157,6 +164,8 @@ func Start(cfg Config) (*Server, error) {
 		}
 	}
 
+	guard := newPermissionGuard(publicIP)
+
 	lf := logging.NewDefaultLoggerFactory()
 	lf.DefaultLogLevel = logging.LogLevelWarn
 
@@ -170,14 +179,14 @@ func Start(cfg Config) (*Server, error) {
 			{
 				PacketConn:            udpConn,
 				RelayAddressGenerator: relayGen,
-				PermissionHandler:     safePermissionHandler,
+				PermissionHandler:     guard.allow,
 			},
 		},
 		ListenerConfigs: []pionturn.ListenerConfig{
 			{
 				Listener:              tcpLn,
 				RelayAddressGenerator: relayGen,
-				PermissionHandler:     safePermissionHandler,
+				PermissionHandler:     guard.allow,
 			},
 		},
 	})
@@ -244,18 +253,81 @@ func resolvePublicIP(explicit, domain, bind string) (net.IP, error) {
 	return nil, errors.New("--turn-enable requires --turn-public-ip (or a resolvable --domain) so peers know the server's reachable relay IP")
 }
 
-// safePermissionHandler prevents the embedded TURN server from being abused as
-// an SSRF bounce into host loopback, link-local cloud metadata (169.254.169.254),
-// unspecified addresses, or multicast ranges. Loopback-to-loopback is permitted
-// so local development and automated tests work cleanly.
-func safePermissionHandler(clientAddr net.Addr, peerIP net.IP) bool {
-	if peerIP == nil || peerIP.IsUnspecified() || peerIP.IsMulticast() || peerIP.IsLinkLocalUnicast() || peerIP.IsLinkLocalMulticast() {
+// permissionGuard decides which peers the embedded TURN server relays to,
+// so it can't be used as an SSRF bounce into the host or its networks (M-3):
+//
+//   - never: unspecified, multicast, link-local (cloud metadata
+//     169.254.169.254) or any other address of this host;
+//   - loopback only for loopback clients (local development and tests);
+//   - the advertised relay IP itself, so two relayed peers can reach each
+//     other's allocations;
+//   - otherwise only public unicast addresses (netguard.PublicIP). When the
+//     server itself advertises a private address (a LAN-only deployment)
+//     private-range peers are allowed too, since that is where clients are.
+type permissionGuard struct {
+	relay netip.Addr
+	lan   bool
+
+	mu      sync.Mutex
+	self    map[netip.Addr]bool
+	selfAt  time.Time
+	listIPs func() ([]net.Addr, error)
+}
+
+func newPermissionGuard(relay net.IP) *permissionGuard {
+	g := &permissionGuard{listIPs: net.InterfaceAddrs}
+	if a, ok := netip.AddrFromSlice(relay); ok {
+		g.relay = a.Unmap()
+		g.lan = !netguard.PublicIP(g.relay) && !g.relay.IsLoopback()
+	}
+	return g
+}
+
+// selfIPs returns this host's interface addresses, refreshed every minute.
+func (g *permissionGuard) selfIPs() map[netip.Addr]bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.self != nil && time.Since(g.selfAt) < time.Minute {
+		return g.self
+	}
+	m := map[netip.Addr]bool{}
+	if addrs, err := g.listIPs(); err == nil {
+		for _, a := range addrs {
+			if p, err := netip.ParsePrefix(a.String()); err == nil {
+				m[p.Addr().Unmap()] = true
+			} else if ip, err := netip.ParseAddr(a.String()); err == nil {
+				m[ip.Unmap()] = true
+			}
+		}
+	}
+	g.self, g.selfAt = m, time.Now()
+	return m
+}
+
+var cgnat = netip.MustParsePrefix("100.64.0.0/10")
+
+func (g *permissionGuard) allow(clientAddr net.Addr, peerIP net.IP) bool {
+	peer, ok := netip.AddrFromSlice(peerIP)
+	if !ok {
 		return false
 	}
-	if peerIP.IsLoopback() {
+	peer = peer.Unmap()
+	switch {
+	case !peer.IsValid(), peer.IsUnspecified(), peer.IsMulticast(), peer.IsLinkLocalUnicast(),
+		peer.IsLinkLocalMulticast(), peer.IsInterfaceLocalMulticast():
+		return false
+	case peer.IsLoopback():
 		return clientIsLoopback(clientAddr)
+	case g.relay.IsValid() && peer == g.relay:
+		return true
+	case g.selfIPs()[peer]:
+		return false
+	case netguard.PublicIP(peer):
+		return true
+	case g.lan && (peer.IsPrivate() || cgnat.Contains(peer)):
+		return true
 	}
-	return true
+	return false
 }
 
 func clientIsLoopback(addr net.Addr) bool {

@@ -127,7 +127,9 @@ func TestPhase3OIDCIdentities(t *testing.T) {
 	}
 }
 
-func TestPhase3RetentionPreservesPins(t *testing.T) {
+// L-13: pins no longer keep messages past the channel retention, and
+// reports keep no copy of expired messages.
+func TestPhase3RetentionIncludesPins(t *testing.T) {
 	d := openTest(t)
 	alice := mkUser(t, d, "alice")
 
@@ -171,20 +173,34 @@ func TestPhase3RetentionPreservesPins(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	openRep, err := d.AddReport("alice", oldMsg, ch, "spam", "old text")
+	if err != nil {
+		t.Fatal(err)
+	}
+	doneRep, err := d.AddReport("alice", pinnedOld, ch, "spam", "pinned text")
+	if err != nil {
+		t.Fatal(err)
+	}
 	pruned, err := d.PruneExpiredMessages(now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(pruned) != 1 || pruned[0].DeletedMsgs != 1 || len(pruned[0].DeletedUploads) != 1 {
+	if len(pruned) != 1 || pruned[0].DeletedMsgs != 2 || len(pruned[0].DeletedUploads) != 1 {
 		t.Fatalf("unexpected pruned result: %+v", pruned)
 	}
-	// Old unpinned message is gone; pinned old message and fresh message remain.
 	if _, err := d.GetMessage(oldMsg.ID); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("old unpinned msg should be deleted, err=%v", err)
 	}
-	if _, err := d.GetMessage(pinnedOld.ID); err != nil {
-		t.Fatalf("pinned old msg should survive: %v", err)
+	if _, err := d.GetMessage(pinnedOld.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("pinned old msg survived retention: %v", err)
 	}
+	if n, _ := d.PinCount(ch.ID); n != 0 {
+		t.Fatalf("pins left: %d", n)
+	}
+	if r, _ := d.GetReport(openRep.ID); r.Envelope != "" || r.Content != "old text" {
+		t.Fatalf("open report = %+v, want envelope scrubbed, text kept", r)
+	}
+	_ = doneRep
 	if _, err := d.GetMessage(freshMsg.ID); err != nil {
 		t.Fatalf("fresh msg should survive: %v", err)
 	}
@@ -247,5 +263,33 @@ func TestPhase3InviteLinksAndStorageStats(t *testing.T) {
 	prunedNames, err := d.PruneOldUploads(time.Now().Add(-30 * 24 * time.Hour).Unix())
 	if err != nil || len(prunedNames) != 1 || prunedNames[0] != "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" {
 		t.Fatalf("PruneOldUploads = (%v, %v)", prunedNames, err)
+	}
+}
+
+// L-13: resolving scrubs the reported text; resolved reports expire.
+func TestResolvedReportsScrubbedAndPruned(t *testing.T) {
+	d := openTest(t)
+	alice := mkUser(t, d, "alice")
+	ch, err := d.CreateChannel(NewChannel{Name: "r", Kind: KindChannel}, alice.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, _ := d.AddMessage(ch.ID, 0, alice.ID, "E2:x")
+	rep, err := d.AddReport("alice", m, ch, "spam", "secret words")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.ResolveReport(rep.ID, "admin", "dismissed"); err != nil {
+		t.Fatal(err)
+	}
+	r, _ := d.GetReport(rep.ID)
+	if r.Content != "" || r.Envelope != "" || r.Resolution != "dismissed" || r.Reason != "spam" {
+		t.Fatalf("resolved report = %+v", r)
+	}
+	if n, _ := d.PruneResolvedReports(time.Now(), ResolvedReportTTL); n != 0 {
+		t.Fatalf("fresh resolved report pruned")
+	}
+	if n, _ := d.PruneResolvedReports(time.Now().Add(ResolvedReportTTL+time.Hour), ResolvedReportTTL); n != 1 {
+		t.Fatalf("old resolved report not pruned: %d", n)
 	}
 }

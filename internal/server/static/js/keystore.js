@@ -74,7 +74,7 @@ function load(user) {
 // forget wipes the identity from memory and this device (logout).
 function forget(user) {
   memory = null;
-  return del(idKey(user));
+  return Promise.all([del(idKey(user)), del("seen:" + String(user).toLowerCase())]).then(function () {});
 }
 
 // Pins: { [username]: { keys: [keyId, ...], verified: keyId|0 } }
@@ -94,5 +94,14 @@ function peek(user) {
   }).catch(function () { return null; });
 }
 
-root.Keystore = { save: save, load: load, forget: forget, pins: pins, savePins: savePins, peek: peek };
+// Seen envelope UUIDs (replay guard), as [[uuid, {id, seq}], ...].
+function seenKey(user) { return "seen:" + String(user).toLowerCase(); }
+function seen(user) {
+  return get(seenKey(user)).then(function (s) { return Array.isArray(s) ? s : []; }).catch(function () { return []; });
+}
+function saveSeen(user, entries) {
+  return put(seenKey(user), entries).catch(function () {});
+}
+
+root.Keystore = { save: save, load: load, forget: forget, pins: pins, savePins: savePins, peek: peek, seen: seen, saveSeen: saveSeen };
 })(typeof self !== "undefined" ? self : this);

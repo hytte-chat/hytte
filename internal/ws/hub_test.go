@@ -160,7 +160,16 @@ func wrappedKey(epoch int, recipient int64) map[string]any {
 }
 
 // envelope is a message envelope as the browser makes it (contents opaque).
+var envSeq int
+
 func envelope(epoch int, key int64) string {
+	envSeq++
+	j := fmt.Sprintf(`{"v":3,"e":%d,"k":%d,"u":"test-%d","q":0,"iv":"aXY=","ct":"Y3Q=","sig":"c2ln"}`, epoch, key, envSeq)
+	return "E2:" + base64.StdEncoding.EncodeToString([]byte(j))
+}
+
+// envelopeV2 is a legacy envelope, which may no longer be written.
+func envelopeV2(epoch int, key int64) string {
 	j := fmt.Sprintf(`{"v":2,"e":%d,"k":%d,"iv":"aXY=","ct":"Y3Q=","sig":"c2ln"}`, epoch, key)
 	return "E2:" + base64.StdEncoding.EncodeToString([]byte(j))
 }
@@ -296,14 +305,15 @@ func TestMessagesMustBeEnvelopes(t *testing.T) {
 	for _, content := range []string{
 		"oops, plaintext",
 		"ENC:old-passphrase-format",
-		envelope(1, kb), // bob's key
-		envelope(2, ka), // an epoch that doesn't exist
+		envelope(1, kb),   // bob's key
+		envelope(2, ka),   // an epoch that doesn't exist
+		envelopeV2(1, ka), // legacy v2: readable, but no longer writable
 	} {
 		send(alice, "newMessage", map[string]any{"channel": db.GeneralID, "content": content})
 	}
 	send(alice, "newMessage", map[string]any{"channel": db.GeneralID, "content": envelope(1, ka)})
 	evs = events(alice)
-	if len(evs["chatError"]) != 4 || len(evs["chatMessage"]) != 1 {
+	if len(evs["chatError"]) != 5 || len(evs["chatMessage"]) != 1 {
 		t.Fatalf("got %v", evs)
 	}
 	id := int(evs["chatMessage"][0]["id"].(float64))

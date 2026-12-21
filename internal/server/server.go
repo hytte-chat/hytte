@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"embed"
@@ -13,6 +14,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -109,6 +111,9 @@ type Config struct {
 	Tunnel           bool
 	TunnelToken      string
 	TrustProxy       bool
+	// TrustedProxies replaces DefaultTrustedProxies for --trust-proxy
+	// (--trusted-proxies). Loopback is always trusted.
+	TrustedProxies []netip.Prefix
 
 	TLS         bool
 	CertFile    string
@@ -241,6 +246,46 @@ func Run(cfg Config) error {
 	}
 }
 
+// linkBuilders returns how hytte builds absolute links (L-4). publicURL
+// prefers the configured origin (--domain, then the live tunnel host) over
+// the request's Host header, which the client picks. emailURL is for links
+// mailed to an address the requester may not own: it is never built from
+// the Host header, so a verification mail can't be made to point at an
+// attacker's site, and is "" when hytte has no fixed public address.
+func linkBuilders(domain string, tunnelHost *atomic.Value, secure func(*http.Request) bool) (publicURL, emailURL func(*http.Request, string) string) {
+	canonicalHost := func() (host string, https bool) {
+		if domain != "" {
+			return domain, false
+		}
+		if tunnelHost != nil {
+			if h, _ := tunnelHost.Load().(string); h != "" {
+				return h, true
+			}
+		}
+		return "", false
+	}
+	publicURL = func(r *http.Request, tail string) string {
+		scheme := "http"
+		if secure(r) {
+			scheme = "https"
+		}
+		host, https := canonicalHost()
+		if host == "" {
+			host = r.Host
+		} else if https {
+			scheme = "https"
+		}
+		return scheme + "://" + host + tail
+	}
+	emailURL = func(r *http.Request, tail string) string {
+		if h, _ := canonicalHost(); h == "" {
+			return ""
+		}
+		return publicURL(r, tail)
+	}
+	return publicURL, emailURL
+}
+
 func runServerOnce(cfg Config, tunnelHost *atomic.Value, tunnelStarted *bool) (*restoreRequest, error) {
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return nil, fmt.Errorf("creating data directory: %w", err)
@@ -325,7 +370,20 @@ func runServerOnce(cfg Config, tunnelHost *atomic.Value, tunnelStarted *bool) (*
 		disconnectUser:    hub.DisconnectUser,
 		disconnectSession: hub.DisconnectSession,
 		userChanged:       hub.UserChanged,
+		securityAlert:     notify.securityAlert,
+		roleChanged: func(userID int64, admin bool) {
+			hub.UserChanged(userID)
+			hub.SendUser(userID, roleEvent(admin))
+		},
 	}
+
+	switch {
+	case len(cfg.TrustedProxies) > 0:
+		auth.limiter.proxies = cfg.TrustedProxies
+	case cfg.TrustProxy:
+		auth.limiter.proxies = DefaultTrustedProxies
+	}
+	// --tunnel alone: cloudflared / ssh run on this host, so only loopback.
 
 	auth.httpsHost = func(host string) bool {
 		h, _ := tunnelHost.Load().(string)
@@ -354,21 +412,11 @@ func runServerOnce(cfg Config, tunnelHost *atomic.Value, tunnelStarted *bool) (*
 	auth.brand = brand
 
 	mailer := newMailStore(database, cfg.SMTP, cfg.Domain)
-	publicURL := func(r *http.Request, tail string) string {
-		scheme := "http"
-		if auth.secure(r) {
-			scheme = "https"
-		}
-		host := r.Host
-		if cfg.Domain != "" {
-			host = cfg.Domain
-		}
-		return scheme + "://" + host + tail
-	}
+	publicURL, emailURL := linkBuilders(cfg.Domain, tunnelHost, auth.secure)
 	auth.publicURL = publicURL
 	mediaRoutes(mux, auth, unfurlSvc)
 	profileRoutes(mux, auth, database, mailer, avatarDir, hub.ProfileChanged, func(r *http.Request, token string) string {
-		return publicURL(r, "/auth/verify-email#"+token)
+		return emailURL(r, "/auth/verify-email#"+token)
 	})
 	emojiRoutes(mux, auth, database, emojiDir, hub.BroadcastCustomEmoji)
 	botRoutes(mux, auth, database, hub.UserChanged)
@@ -382,7 +430,7 @@ func runServerOnce(cfg Config, tunnelHost *atomic.Value, tunnelStarted *bool) (*
 		}
 		var err error
 		embeddedTURN, err = turn.Start(turn.Config{
-			Bind:     cfg.Bind,
+			Bind:     cmp.Or(cfg.Huddle.TURNBind, cfg.Bind),
 			Port:     cfg.Huddle.TURNPort,
 			PublicIP: cfg.Huddle.TURNPublicIP,
 			Domain:   cfg.Domain,
@@ -464,6 +512,9 @@ func runServerOnce(cfg Config, tunnelHost *atomic.Value, tunnelStarted *bool) (*
 	go func() {
 		defer bgWG.Done()
 		sweep := func() {
+			if _, err := database.PruneResolvedReports(time.Now(), db.ResolvedReportTTL); err != nil {
+				log.Printf("Pruning resolved reports failed: %v", err)
+			}
 			pruned, err := database.PruneExpiredMessages(time.Now())
 			if err != nil {
 				log.Printf("Retention sweep failed: %v", err)
@@ -516,7 +567,8 @@ func runServerOnce(cfg Config, tunnelHost *atomic.Value, tunnelStarted *bool) (*
 	mux.HandleFunc("POST /auth/invite/info", auth.inviteInfo)
 	mux.HandleFunc("POST /auth/invite/register", auth.inviteRegister)
 	mux.HandleFunc("GET /auth/oidc/login", auth.oidcLogin)
-	mux.HandleFunc("GET /auth/oidc/link", auth.oidcLink)
+	mux.HandleFunc("POST /auth/oidc/link", auth.oidcLink)
+	mux.HandleFunc("POST /auth/oidc/mfa", auth.oidcMFA)
 	mux.HandleFunc("GET /auth/oidc/callback", auth.oidcCallback)
 	mux.HandleFunc("GET /auth/oidc/status", auth.requireAuth(auth.oidcStatus, false))
 	mux.HandleFunc("POST /auth/oidc/unlink", auth.oidcUnlink)
@@ -729,7 +781,7 @@ func runServerOnce(cfg Config, tunnelHost *atomic.Value, tunnelStarted *bool) (*
 			V:                 static.version,
 			AppVersion:        cfg.Version,
 			MaxUpload:         cfg.MaxUpload,
-			MFARequired:       auth.mfaMissing(s.ID),
+			MFARequired:       auth.mfaMissing(s),
 			NeedsE2ESetup:     needsKeys,
 			SetupNoticeAt:     noticeAt,
 			SetupNoticeBy:     noticeBy,
