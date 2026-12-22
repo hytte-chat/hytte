@@ -6844,6 +6844,12 @@ function pickSection(chId) {
   });
 }
 
+function newSection() {
+  if (prefsView().sections.length - 1 >= HyttePrefs.MAX_SECTIONS) return toast("You have the most sections there can be", "warn");
+  dialog("New section", '<label class="auth-field"><span>Name</span><input class="auth-input" name="name" maxlength="40" placeholder="e.g. Projects"></label>', "Create")
+    .then(function (f) { if (f && f.name.value.trim()) changePrefs({ op: "addSection", id: newSectionID(), name: f.name.value.trim() }); });
+}
+
 function renameSection(id) {
   var sec = prefsView().sections.filter(function (s) { return s.id === id; })[0];
   if (!sec) return;
@@ -6880,7 +6886,7 @@ function showSideMenu(x, y, items, data) {
   if (first) first.focus();
 }
 
-function openSectionMenu(id, anchor) {
+function openSectionMenu(id, anchor, x, y) {
   var st = prefsView();
   var i = st.sections.map(function (s) { return s.id; }).indexOf(id);
   if (i <= 0) return;
@@ -6891,14 +6897,26 @@ function openSectionMenu(id, anchor) {
   }));
   if (i > 1) items.push(["sec-up", "Move up"]);
   if (i < st.sections.length - 1) items.push(["sec-down", "Move down"]);
+  items.push(["sec-new", "New section…"]);
   items.push(["sec-delete", "Delete section", "danger"]);
-  var r = anchor.getBoundingClientRect();
-  showSideMenu(r.left, r.bottom + 2, items, { sec: id });
+  if (x === undefined) { var r = anchor.getBoundingClientRect(); x = r.left; y = r.bottom + 2; }
+  showSideMenu(x, y, items, { sec: id });
 }
 
 document.addEventListener("contextmenu", function (e) {
-  var a = e.target.closest && e.target.closest(".side-conv");
-  if (!a || !window.HyttePrefs) return;
+  if (!window.HyttePrefs || !e.target.closest) return;
+  var a = e.target.closest(".side-conv");
+  if (!a) {
+    // Elsewhere in the conversation list: a custom section gets its own
+    // menu, anything else offers a new section.
+    if (!e.target.closest("#side-convs")) return;
+    e.preventDefault();
+    var secEl = e.target.closest(".side-section");
+    var key = secEl ? secEl.dataset.sec : "";
+    if (key && key !== HyttePrefs.FAV && key !== "channels" && key !== "dms") openSectionMenu(key, secEl, e.clientX, e.clientY);
+    else showSideMenu(e.clientX, e.clientY, [["sec-new", "New section…"]], {});
+    return;
+  }
   e.preventDefault();
   var id = Number(a.dataset.ch);
   var where = HyttePrefs.sectionOf(prefsView(), id);
@@ -10781,14 +10799,16 @@ var ACTIONS = {
     var id = Number(m.dataset.ch);
     var what = el.dataset.what;
     closeMenus();
-    if (!id) return;
-    if (what === "fav") toggleFav(id);
-    else if (what === "move") pickSection(id);
-    else if (what === "unplace") changePrefs({ op: "place", ch: id, to: "" });
+    // Section items carry a section id, not a conversation.
+    if (what === "sec-new") newSection();
     else if (what === "sec-rename") renameSection(m.dataset.sec);
     else if (what === "sec-delete") deleteSection(m.dataset.sec);
     else if (what === "sec-up" || what === "sec-down") moveSectionBy(m.dataset.sec, what === "sec-up" ? -1 : 1);
     else if (what.indexOf("sec-sort-") === 0) changePrefs({ op: "sort", id: m.dataset.sec, sort: what.slice(9) });
+    if (what.indexOf("sec-") === 0 || !id) return;
+    if (what === "fav") toggleFav(id);
+    else if (what === "move") pickSection(id);
+    else if (what === "unplace") changePrefs({ op: "place", ch: id, to: "" });
   },
   "voice-record": function (el) { var c = composerOf(el); if (c) startVoice(c); },
   "voice-stop": function (el) { var c = composerOf(el); if (c) stopVoice(c); },

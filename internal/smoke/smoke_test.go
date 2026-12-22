@@ -484,3 +484,66 @@ func TestSidebarSectionsSync(t *testing.T) {
 		}
 	}
 }
+
+// TestSidebarSectionMenu covers the section menu itself: right-click on the
+// conversation list offers "New section…", and the section menu's sort,
+// move and delete items take effect (BUGS.md, 1.3 Phase 3 retest).
+func TestSidebarSectionMenu(t *testing.T) {
+	base := startServer(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	alice := newBrowser(t, ctx, "alice")
+	alice.register(t, base, "alice")
+
+	order := `Array.from(document.querySelectorAll("#side-convs .side-section")).map(function (s) { return s.dataset.sec === "fav" || s.dataset.sec === "channels" || s.dataset.sec === "dms" ? s.dataset.sec : s.querySelector(".side-toggle").textContent.trim(); }).join(",")`
+	rightClick := func(sel string) string {
+		return fmt.Sprintf(`(function () {
+			var el = document.querySelector(%q);
+			if (!el) return false;
+			var r = el.getBoundingClientRect();
+			el.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: r.left + 5, clientY: r.top + 5 }));
+			return !document.getElementById("side-ctx-menu").hidden;
+		})()`, sel)
+	}
+	menuItem := func(what string) string {
+		return fmt.Sprintf(`(function () { var b = document.querySelector('#side-ctx-menu [data-what="%s"]'); if (!b) return false; b.click(); return true; })()`, what)
+	}
+	newSection := func(name string) {
+		alice.waitJS(t, "right-click channels header", rightClick(`[data-sec="channels"] .side-head`))
+		alice.waitJS(t, "new section item", menuItem("sec-new"))
+		alice.do(t, "name "+name,
+			chromedp.WaitVisible(chromedp.CSS(`#dialog-body input[name=name]`)),
+			chromedp.SendKeys(chromedp.CSS(`#dialog-body input[name=name]`), name),
+			chromedp.Click(chromedp.CSS(`#dialog-ok`)),
+		)
+	}
+	newSection("Alpha")
+	alice.waitJS(t, "Alpha created", order+` === "fav,Alpha,channels,dms"`)
+	newSection("Beta")
+	alice.waitJS(t, "Beta created", order+` === "fav,Alpha,Beta,channels,dms"`)
+
+	// Move Beta up from its ⋯ button.
+	alice.do(t, "open Beta menu", chromedp.Click(chromedp.CSS(`.side-section:nth-child(3) .side-sec-menu`)))
+	alice.waitJS(t, "move up", menuItem("sec-up"))
+	alice.waitJS(t, "Beta moved up", order+` === "fav,Beta,Alpha,channels,dms"`)
+
+	// Sort from the right-click menu on a section header.
+	alice.waitJS(t, "right-click Alpha", rightClick(`.side-section:nth-child(3) .side-head`))
+	alice.waitJS(t, "sort A-Z", menuItem("sec-sort-alpha"))
+	alice.waitJS(t, "sorted", `!document.querySelector(".side-section:nth-child(3)").dataset.manual`)
+
+	// Delete Alpha, with confirmation.
+	alice.waitJS(t, "right-click Alpha again", rightClick(`.side-section:nth-child(3) .side-head`))
+	alice.waitJS(t, "delete", menuItem("sec-delete"))
+	alice.do(t, "confirm", chromedp.WaitVisible(chromedp.CSS(`#dialog-ok`)), chromedp.Click(chromedp.CSS(`#dialog-ok`)))
+	alice.waitJS(t, "Alpha deleted", order+` === "fav,Beta,channels,dms"`)
+
+	// Kept after a reload (saved to the server).
+	alice.do(t, "wait for save", chromedp.Sleep(time.Second))
+	alice.do(t, "reload", chromedp.Reload(), chromedp.WaitVisible(chromedp.CSS(`#composer-main textarea`)))
+	alice.waitJS(t, "kept after reload", order+` === "fav,Beta,channels,dms"`)
+
+	if errs := alice.errors(); len(errs) > 0 {
+		t.Errorf("JavaScript errors: %v", errs)
+	}
+}
