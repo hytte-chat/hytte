@@ -121,6 +121,13 @@ type Client struct {
 	seq      int
 	stopping bool
 
+	// Sidebar layout (prefs.go): newest sealed version seen; prefsSave
+	// serializes UpdateSidebar.
+	prefsData    string
+	prefsVersion int64
+	prefsKnown   bool
+	prefsSave    sync.Mutex
+
 	seenTimer *time.Timer
 	seenWrite sync.Mutex
 }

@@ -311,9 +311,69 @@ func TestGoClientEndToEnd(t *testing.T) {
 	if err != nil || len(list) != 1 || list[0].ID != soon.ID || list[0].Text != "check the list" {
 		t.Fatalf("list scheduled: %+v %v", list, err)
 	}
+	// Edit and reschedule (1.3): the text is encrypted again, the time moves.
+	edited, err := ci.EditScheduled(ctx, list[0], "check the new list")
+	if err != nil || edited.ID != soon.ID {
+		t.Fatalf("edit scheduled: %+v %v", edited, err)
+	}
+	at := time.Now().Add(3 * time.Hour).Truncate(time.Millisecond)
+	if err := ci.RescheduleMessage(ctx, soon.ID, at); err != nil {
+		t.Fatal(err)
+	}
+	list, err = ci.ListScheduled(ctx)
+	if err != nil || len(list) != 1 || list[0].Text != "check the new list" || !list[0].SendAt.Equal(at) || !list[0].Editable {
+		t.Fatalf("after edit/reschedule: %+v %v", list, err)
+	}
+	if _, err := ci.EditScheduled(ctx, &client.Scheduled{ID: soon.ID}, "x"); err != client.ErrNotEditable {
+		t.Fatalf("edit without opening it: %v", err)
+	}
 	if err := ci.CancelScheduled(ctx, soon.ID); err != nil {
 		t.Fatal(err)
 	}
+
+	// Sidebar layout (1.3) from two devices of one account: a save that
+	// loses the race is replayed on the other device's version.
+	ctx2, stop2 := context.WithCancel(ctx)
+	defer stop2()
+	ac2, err := client.New(client.Config{Server: base, Session: ac.Session()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go ac2.Run(ctx2)
+	if err := ac2.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	work := client.NewSectionID()
+	if _, err := ac.UpdateSidebar(ctx, client.AddSection(work, "Work"), client.PlaceChannel(deploys.ID, work)); err != nil {
+		t.Fatal(err)
+	}
+	// Both devices save at once; every change must survive.
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for i := 0; i < 4; i++ {
+		for k, dev := range []*client.Client{ac, ac2} {
+			wg.Add(1)
+			go func(dev *client.Client, ch int64) {
+				defer wg.Done()
+				_, err := dev.UpdateSidebar(ctx, client.PlaceChannel(ch, client.FavouritesSection))
+				errs <- err
+			}(dev, int64(100+i*2+k))
+		}
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, dev := range []*client.Client{ac, ac2} {
+		p, err := dev.SidebarPrefs(ctx)
+		if err != nil || p.SectionOf(deploys.ID) != work || len(p.Favourites()) != 8 {
+			t.Fatalf("merged layout: %+v %v", p, err)
+		}
+	}
+	stop2()
 
 	// Quote-replies, forwards and voice messages (1.3) survive the round trip.
 	if _, err := ac.SendQuote(ctx, deploys.ID, 0, "nice", sent); err != nil {

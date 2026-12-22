@@ -123,3 +123,11 @@ test("layout skips conversations that are gone", () => {
   const st = P.apply(P.defaults(), { op: "place", ch: 99, to: P.FAV });
   assert.deepEqual(P.layout(st, convs).sections[0].items, []);
 });
+
+// Shared with the Go SDK (pkg/client/prefs_test.go), so both clients
+// apply sidebar operations alike.
+test("operations match the Go SDK's cases", () => {
+  const cases = JSON.parse(require("node:fs").readFileSync(new URL("../../../pkg/client/testdata/sidebar_ops.json", import.meta.url), "utf8"));
+  assert.ok(cases.length >= 4);
+  for (const c of cases) assert.deepEqual(P.applyAll(c.start, c.ops), c.want, c.name);
+});

@@ -460,7 +460,7 @@ func (c *Client) dispatch(typ string, data []byte) {
 			h.PollUpdate(ev.Channel, ev.ID, ev.Poll)
 		}
 
-	case "history", "historyAfter", "message", "messageContext", "pins", "bookmarks", "scheduledList", "prefs":
+	case "history", "historyAfter", "message", "messageContext", "pins", "bookmarks", "scheduledList":
 		var ev struct {
 			Tag string `json:"tag"`
 		}
@@ -472,6 +472,9 @@ func (c *Client) dispatch(typ string, data []byte) {
 			c.resolveLocked(typ, data)
 		}
 		c.mu.Unlock()
+
+	case "prefs", "prefsConflict":
+		c.onPrefsEvent(typ, data)
 		if typ == "prefs" && h.Prefs != nil {
 			var ev struct {
 				Data string `json:"data"`

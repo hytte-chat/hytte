@@ -1,0 +1,405 @@
+[
+ {
+  "name": "place: favourite, section, between sections, at an index, back out",
+  "start": null,
+  "ops": [
+   {
+    "op": "addSection",
+    "id": "work",
+    "name": "Work"
+   },
+   {
+    "op": "place",
+    "ch": 5,
+    "to": "fav"
+   },
+   {
+    "op": "place",
+    "ch": 6,
+    "to": "work"
+   },
+   {
+    "op": "place",
+    "ch": 7,
+    "to": "work"
+   },
+   {
+    "op": "place",
+    "ch": 5,
+    "to": "work",
+    "index": 0
+   },
+   {
+    "op": "place",
+    "ch": 8,
+    "to": "work",
+    "index": 99
+   },
+   {
+    "op": "place",
+    "ch": 7,
+    "to": ""
+   },
+   {
+    "op": "place",
+    "ch": 9,
+    "to": "nope"
+   },
+   {
+    "op": "place",
+    "ch": -3,
+    "to": "fav"
+   }
+  ],
+  "want": {
+   "v": 1,
+   "sections": [
+    {
+     "id": "fav",
+     "name": "Favourites",
+     "ids": [],
+     "sort": "manual",
+     "c": false
+    },
+    {
+     "id": "work",
+     "name": "Work",
+     "ids": [
+      5,
+      6,
+      8
+     ],
+     "sort": "manual",
+     "c": false
+    }
+   ],
+   "c": {
+    "channels": false,
+    "dms": false
+   }
+  }
+ },
+ {
+  "name": "sections: add, invalid adds, rename, delete",
+  "start": {
+   "v": 1,
+   "sections": [
+    {
+     "id": "fav",
+     "ids": [
+      1
+     ]
+    },
+    {
+     "id": "a1",
+     "name": "Old",
+     "ids": [
+      2,
+      3
+     ]
+    }
+   ]
+  },
+  "ops": [
+   {
+    "op": "addSection",
+    "id": "b2",
+    "name": "  Two \u0007  words  "
+   },
+   {
+    "op": "addSection",
+    "id": "fav",
+    "name": "x"
+   },
+   {
+    "op": "addSection",
+    "id": "BAD",
+    "name": "x"
+   },
+   {
+    "op": "addSection",
+    "id": "c3",
+    "name": "   "
+   },
+   {
+    "op": "addSection",
+    "id": "a1",
+    "name": "dup"
+   },
+   {
+    "op": "renameSection",
+    "id": "a1",
+    "name": "Projects with a really very long name that is clipped"
+   },
+   {
+    "op": "renameSection",
+    "id": "fav",
+    "name": "Stars"
+   },
+   {
+    "op": "renameSection",
+    "id": "b2",
+    "name": "\t"
+   },
+   {
+    "op": "deleteSection",
+    "id": "fav"
+   },
+   {
+    "op": "addSection",
+    "id": "d4",
+    "name": "Gone"
+   },
+   {
+    "op": "place",
+    "ch": 4,
+    "to": "d4"
+   },
+   {
+    "op": "deleteSection",
+    "id": "d4"
+   }
+  ],
+  "want": {
+   "v": 1,
+   "sections": [
+    {
+     "id": "fav",
+     "name": "Favourites",
+     "ids": [
+      1
+     ],
+     "sort": "manual",
+     "c": false
+    },
+    {
+     "id": "a1",
+     "name": "Projects with a really very long name th",
+     "ids": [
+      2,
+      3
+     ],
+     "sort": "manual",
+     "c": false
+    },
+    {
+     "id": "b2",
+     "name": "Two words",
+     "ids": [],
+     "sort": "manual",
+     "c": false
+    }
+   ],
+   "c": {
+    "channels": false,
+    "dms": false
+   }
+  }
+ },
+ {
+  "name": "moveSection, sort, collapse",
+  "start": {
+   "v": 1,
+   "sections": [
+    {
+     "id": "fav",
+     "ids": []
+    },
+    {
+     "id": "a",
+     "name": "A",
+     "ids": []
+    },
+    {
+     "id": "b",
+     "name": "B",
+     "ids": []
+    },
+    {
+     "id": "c",
+     "name": "C",
+     "ids": []
+    }
+   ]
+  },
+  "ops": [
+   {
+    "op": "moveSection",
+    "id": "c",
+    "index": 1
+   },
+   {
+    "op": "moveSection",
+    "id": "a",
+    "index": 99
+   },
+   {
+    "op": "moveSection",
+    "id": "b",
+    "index": -5
+   },
+   {
+    "op": "moveSection",
+    "id": "fav",
+    "index": 2
+   },
+   {
+    "op": "moveSection",
+    "id": "b"
+   },
+   {
+    "op": "sort",
+    "id": "a",
+    "sort": "alpha"
+   },
+   {
+    "op": "sort",
+    "id": "fav",
+    "sort": "recent"
+   },
+   {
+    "op": "sort",
+    "id": "c",
+    "sort": "random"
+   },
+   {
+    "op": "collapse",
+    "key": "dms",
+    "on": true
+   },
+   {
+    "op": "collapse",
+    "key": "b",
+    "on": true
+   },
+   {
+    "op": "collapse",
+    "key": "zz",
+    "on": true
+   }
+  ],
+  "want": {
+   "v": 1,
+   "sections": [
+    {
+     "id": "fav",
+     "name": "Favourites",
+     "ids": [],
+     "sort": "recent",
+     "c": false
+    },
+    {
+     "id": "b",
+     "name": "B",
+     "ids": [],
+     "sort": "manual",
+     "c": true
+    },
+    {
+     "id": "c",
+     "name": "C",
+     "ids": [],
+     "sort": "manual",
+     "c": false
+    },
+    {
+     "id": "a",
+     "name": "A",
+     "ids": [],
+     "sort": "alpha",
+     "c": false
+    }
+   ],
+   "c": {
+    "channels": false,
+    "dms": true
+   }
+  }
+ },
+ {
+  "name": "normalize: duplicates, bad ids and sorts, missing favourites",
+  "start": {
+   "v": 1,
+   "sections": [
+    {
+     "id": "s1",
+     "name": "Work",
+     "ids": [
+      3,
+      4,
+      3,
+      0,
+      -2
+     ],
+     "sort": "weird",
+     "c": true
+    },
+    {
+     "id": "s1",
+     "name": "Again",
+     "ids": [
+      9
+     ]
+    },
+    {
+     "id": "Bad!",
+     "name": "x",
+     "ids": [
+      10
+     ]
+    },
+    {
+     "id": "s2",
+     "name": "",
+     "ids": [
+      4,
+      11
+     ]
+    }
+   ],
+   "c": {
+    "channels": true
+   }
+  },
+  "ops": [
+   {
+    "op": "unknown"
+   }
+  ],
+  "want": {
+   "v": 1,
+   "sections": [
+    {
+     "id": "fav",
+     "name": "Favourites",
+     "ids": [],
+     "sort": "manual",
+     "c": false
+    },
+    {
+     "id": "s1",
+     "name": "Work",
+     "ids": [
+      3,
+      4
+     ],
+     "sort": "manual",
+     "c": true
+    },
+    {
+     "id": "s2",
+     "name": "Section",
+     "ids": [
+      11
+     ],
+     "sort": "manual",
+     "c": false
+    }
+   ],
+   "c": {
+    "channels": true,
+    "dms": false
+   }
+  }
+ }
+]

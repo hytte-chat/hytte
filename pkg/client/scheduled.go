@@ -23,6 +23,11 @@ type Scheduled struct {
 	Error  string
 	// Text is the message's text, when this device can open it.
 	Text string
+	// Editable reports whether EditScheduled can change it (this device
+	// opened it, and it's not waiting to be re-encrypted).
+	Editable bool
+
+	payload *e2e.MessagePayload
 }
 
 type wireScheduled struct {
@@ -52,6 +57,42 @@ func (c *Client) SchedulePayload(ctx context.Context, channel int64, parent int,
 	if err != nil {
 		return nil, err
 	}
+	return c.awaitScheduled(ctx, content, "scheduleMessage", map[string]any{
+		"channel": channel, "parent": parent, "content": content, "sendAt": at.UnixMilli(),
+	})
+}
+
+// EditScheduled replaces the text of a scheduled message from
+// ListScheduled (other parts of it, such as files or a quote, are kept).
+func (c *Client) EditScheduled(ctx context.Context, s *Scheduled, text string) (*Scheduled, error) {
+	if s == nil || !s.Editable || s.payload == nil {
+		return nil, ErrNotEditable
+	}
+	p := *s.payload
+	p.Text = text
+	content, err := c.seal(ctx, s.Channel, s.Parent, p)
+	if err != nil {
+		return nil, err
+	}
+	return c.awaitScheduled(ctx, content, "editScheduled", map[string]any{"id": s.ID, "content": content})
+}
+
+// ErrNotEditable means a scheduled message can't be edited from this
+// device (it couldn't be opened here, or is being re-encrypted).
+var ErrNotEditable = errors.New("client: this scheduled message can't be edited here")
+
+// RescheduleMessage changes when a scheduled message is sent; a time now
+// or in the past sends it right away.
+func (c *Client) RescheduleMessage(ctx context.Context, id int64, at time.Time) error {
+	if now := time.Now(); at.Before(now) {
+		at = now
+	}
+	return c.send(ctx, "rescheduleMessage", map[string]any{"id": id, "sendAt": at.UnixMilli()})
+}
+
+// awaitScheduled sends a packet carrying content and waits for the server's
+// scheduledItem with that content.
+func (c *Client) awaitScheduled(ctx context.Context, content, typ string, fields map[string]any) (*Scheduled, error) {
 	res := make(chan sendResult, 1)
 	c.mu.Lock()
 	c.sends[content] = res
@@ -61,9 +102,7 @@ func (c *Client) SchedulePayload(ctx context.Context, channel int64, parent int,
 		delete(c.sends, content)
 		c.mu.Unlock()
 	}()
-	if err := c.send(ctx, "scheduleMessage", map[string]any{
-		"channel": channel, "parent": parent, "content": content, "sendAt": at.UnixMilli(),
-	}); err != nil {
+	if err := c.send(ctx, typ, fields); err != nil {
 		return nil, err
 	}
 	select {
@@ -140,6 +179,8 @@ func (c *Client) ListScheduled(ctx context.Context) ([]*Scheduled, error) {
 	for _, w := range ev.Items {
 		s := w.public()
 		if p, err := c.openScheduled(w); err == nil {
+			s.payload = p
+			s.Editable = w.Status != "reencrypt"
 			s.Text = p.Text
 			if s.Text == "" && len(p.Attachments) > 0 {
 				s.Text = "📎 " + p.Attachments[0].Name
