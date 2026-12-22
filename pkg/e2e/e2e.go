@@ -680,6 +680,7 @@ type MessagePayload struct {
 	Previews    []json.RawMessage     `json:"p,omitempty"`
 	Images      map[string]Attachment `json:"i,omitempty"`
 	Poll        *PollPayload          `json:"poll,omitempty"`
+	UI          *UI                   `json:"ui,omitempty"`
 }
 
 // Envelope is the parsed metadata of an "E2:<base64>" wire message.

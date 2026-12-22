@@ -490,6 +490,16 @@ var migrations = []string{
 	 CREATE TRIGGER users_rename_not_group BEFORE UPDATE OF username ON users
 	 WHEN EXISTS (SELECT 1 FROM user_groups WHERE handle = NEW.username)
 	 BEGIN SELECT RAISE(ABORT, 'UNIQUE constraint failed: users.username (group)'); END;`,
+	// 30: bot slash commands (1.3). Public metadata, like a bot's name: the
+	// invocations themselves are sealed to the bot and never stored.
+	`CREATE TABLE bot_commands (
+		bot_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		name TEXT NOT NULL,
+		description TEXT NOT NULL DEFAULT '',
+		usage TEXT NOT NULL DEFAULT '',
+		position INTEGER NOT NULL DEFAULT 0,
+		PRIMARY KEY (bot_id, name)
+	)`,
 }
 
 // LegacySuffix is appended to a pre-E2E-v2 database (and its uploads

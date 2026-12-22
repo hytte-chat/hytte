@@ -74,6 +74,9 @@ type goldenVectors struct {
 	} `json:"file"`
 	SafetyNumber string        `json:"safetyNumber"`
 	FromGo       *goGenVectors `json:"fromGo,omitempty"`
+	// Sealed notes (1.3, sealto.go): SealedFromJS is alice -> bob, made by
+	// e2e.js; SealedFromGo is bob -> alice, made by TestSealedNoteVectors.
+	SealTo *sealToVectors `json:"sealTo,omitempty"`
 }
 
 type goGenVectors struct {

@@ -83,3 +83,37 @@ test("Go pkg/e2e ciphertexts, PKCS#8 bundles, channel keys, envelopes, and files
   );
   assert.equal(sn, g.carolSafetyAlice);
 });
+
+test("sealed notes (1.3): Go and WebCrypto open and verify each other's, and refuse misuse", async () => {
+  const v = JSON.parse(fs.readFileSync(vectorsPath, "utf8"));
+  const st = v.sealTo;
+  assert.ok(st && st.sealedFromGo && st.sealedFromJS, "vectors.json must contain sealTo");
+  const alice = await E2E.importIdentity({ dh: E2E.unb64(v.alice.privDH), sign: E2E.unb64(v.alice.privSign) });
+  const bob = await E2E.importIdentity({ dh: E2E.unb64(v.bob.privDH), sign: E2E.unb64(v.bob.privSign) });
+
+  // Go (bob) -> JS (alice)
+  const fromGo = await E2E.openSealed(alice.dh, v.alice.keyId, st.context, st.sealedFromGo);
+  assert.equal(fromGo.body, st.body);
+  assert.equal(fromGo.senderKey, v.bob.keyId);
+  assert.equal(await fromGo.verify(v.bob.pubSign), true);
+  assert.equal(await fromGo.verify(v.alice.pubSign), false);
+
+  // The JS vector still opens here (bob), and a fresh JS note round-trips.
+  const fromJS = await E2E.openSealed(bob.dh, v.bob.keyId, st.context, st.sealedFromJS);
+  assert.equal(await fromJS.verify(v.alice.pubSign), true);
+  const fresh = await E2E.sealTo({ sign: bob.sign, keyId: v.bob.keyId }, v.alice.pubDH, v.alice.keyId, "bot-ephemeral", "only you");
+  const opened = await E2E.openSealed(alice.dh, v.alice.keyId, "bot-ephemeral", fresh);
+  assert.equal(opened.body, "only you");
+  assert.equal(await opened.verify(v.bob.pubSign), true);
+
+  // Wrong context, wrong recipient key id, tampering, garbage: rejected.
+  await assert.rejects(E2E.openSealed(alice.dh, v.alice.keyId, "bot-interaction", st.sealedFromGo));
+  await assert.rejects(E2E.openSealed(bob.dh, v.bob.keyId, st.context, st.sealedFromGo), /another key/);
+  const parts = st.sealedFromGo.split(":");
+  const raw = E2E.unb64(parts[2]);
+  raw[raw.length - 1] ^= 1;
+  await assert.rejects(E2E.openSealed(alice.dh, v.alice.keyId, st.context, "T1:" + parts[1] + ":" + E2E.b64(raw)));
+  for (const bad of ["", "T1:", "S1:1:AAAA", "T1:1:%%%", null, 42]) {
+    await assert.rejects(E2E.openSealed(alice.dh, v.alice.keyId, st.context, bad));
+  }
+});

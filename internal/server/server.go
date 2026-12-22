@@ -419,7 +419,7 @@ func runServerOnce(cfg Config, tunnelHost *atomic.Value, tunnelStarted *bool) (*
 		return emailURL(r, "/auth/verify-email#"+token)
 	})
 	emojiRoutes(mux, auth, database, emojiDir, hub.BroadcastCustomEmoji)
-	botRoutes(mux, auth, database, hub.UserChanged)
+	botRoutes(mux, auth, database, hub.UserChanged, hub.BotCommandsChanged)
 	notifyRoutes(mux, &notifyHandlers{auth: auth, db: database, chat: ch, vapid: vapid, changed: hub.SendUser})
 
 	var embeddedTURN *turn.Server

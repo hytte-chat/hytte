@@ -26,13 +26,24 @@ import (
 	"github.com/chromedp/chromedp"
 	"github.com/chromedp/chromedp/kb"
 
+	"hyttechat.com/hytte/internal/db"
 	"hyttechat.com/hytte/internal/server"
+	"hyttechat.com/hytte/pkg/client"
+	"hyttechat.com/hytte/pkg/e2e"
 )
 
 const password = "correct horse battery"
 
 func startServer(t *testing.T) string {
 	t.Helper()
+	base, _ := startServerDir(t)
+	return base
+}
+
+// startServerDir also returns the data directory (for seeding the database).
+func startServerDir(t *testing.T) (string, string) {
+	t.Helper()
+	dir := t.TempDir()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -40,7 +51,7 @@ func startServer(t *testing.T) string {
 	port := ln.Addr().(*net.TCPAddr).Port
 	ln.Close()
 	cfg := server.Config{
-		Port: port, Bind: "127.0.0.1", DataDir: t.TempDir(), MaxUpload: 10 << 20,
+		Port: port, Bind: "127.0.0.1", DataDir: dir, MaxUpload: 10 << 20,
 		OpenRegistration: true, RegistrationFlag: true,
 	}
 	go func() {
@@ -52,12 +63,12 @@ func startServer(t *testing.T) string {
 	for i := 0; i < 100; i++ {
 		if c, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port)); err == nil {
 			c.Close()
-			return base
+			return base, dir
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
 	t.Fatal("server didn't start")
-	return ""
+	return "", ""
 }
 
 // browser is one Chrome with its own profile (cookies, IndexedDB).
@@ -716,5 +727,117 @@ func TestUserGroups(t *testing.T) {
 		if errs := b.errors(); len(errs) > 0 {
 			t.Errorf("%s: JavaScript errors: %v", b.name, errs)
 		}
+	}
+}
+
+// TestBotCommandsAndButtons: a bot (pkg/client) registers /deploy; alice
+// finds it in the composer, runs it, sees the bot's ephemeral reply (bob
+// doesn't), and clicks Approve on the bot's message, which the bot updates.
+func TestBotCommandsAndButtons(t *testing.T) {
+	base, dir := startServerDir(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+	alice := newBrowser(t, ctx, "alice")
+	bob := newBrowser(t, ctx, "bob")
+	alice.register(t, base, "alice")
+	bob.register(t, base, "bob")
+	alice.post(t, "hello")
+	bob.waitText(t, "hello")
+
+	// Seed the bot as the admin would, then run it with the Go SDK.
+	d, err := db.Open(filepath.Join(dir, "hytte.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin, err := d.UserByName("alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, tok, _, err := d.CreateBot("deploybot", "Deploy bot", "smoke", admin.ID, []int64{db.GeneralID})
+	d.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _ := e2e.GenerateIdentity()
+	bot, err := client.New(client.Config{Server: base, BotToken: tok, Identity: id})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bot.RegisterBotKeys(ctx, id, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bot.RegisterCommands(ctx, []client.BotCommand{{Name: "deploy", Description: "Deploy a build", Usage: "<env>"}}); err != nil {
+		t.Fatal(err)
+	}
+	bot.Handle(client.Handlers{
+		Command: func(x *client.CommandCtx) {
+			if err := x.Respond(ctx, "Deploying **"+x.Args+"**…", true); err != nil {
+				t.Errorf("ephemeral: %v", err)
+			}
+			ui := &e2e.UI{Buttons: []e2e.UIButton{
+				{ID: "approve", Label: "Approve", Style: "primary"},
+				{ID: "deny", Label: "Deny", Style: "danger", Confirm: "Cancel this deploy?"},
+			}}
+			if _, err := x.Reply(ctx, e2e.MessagePayload{Text: "Deploy " + x.Args + " for @" + x.Invoker + ": waiting for approval", UI: ui}); err != nil {
+				t.Errorf("reply: %v", err)
+			}
+		},
+		Interaction: func(x *client.InteractionCtx) {
+			if err := x.Update(ctx, "✅ "+x.Action+"d by @"+x.Invoker, nil); err != nil {
+				t.Errorf("update: %v", err)
+			}
+		},
+	})
+	go bot.Run(ctx)
+	if err := bot.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// The browsers learn about the bot on reload; alice's shares #general's key with it.
+	for _, b := range []*browser{alice, bob} {
+		b.do(t, "reload", chromedp.Navigate(base+"/"), chromedp.WaitVisible(chromedp.CSS(`#composer-main textarea`)))
+	}
+	// The command is offered once the bot holds the key: retype until then.
+	alice.waitJS(t, "command suggestion", `(function () {
+		var ta = document.querySelector("#composer-main textarea");
+		ta.focus(); ta.value = "/dep"; ta.setSelectionRange(4, 4);
+		ta.dispatchEvent(new Event("input", { bubbles: true }));
+		return Array.from(document.querySelectorAll("#composer-main .chat-suggest-item")).some(function (e) {
+			return e.textContent.indexOf("/deploy <env>") >= 0 && e.textContent.indexOf("Deploy a build") >= 0;
+		});
+	})()`)
+	alice.shot(t, "bot-suggest")
+	alice.do(t, "clear", chromedp.SetValue(chromedp.CSS(`#composer-main textarea`), ""))
+
+	alice.post(t, "/deploy prod")
+	alice.waitJS(t, "ephemeral reply", `Array.from(document.querySelectorAll("#composer-main .ephemeral")).some(function (e) {
+		return e.textContent.indexOf("Deploying prod") >= 0 && e.textContent.indexOf("Only visible to you") >= 0;
+	})`)
+	alice.waitJS(t, "buttons", `Array.from(document.querySelectorAll(".msg")).some(function (c) {
+		return c.textContent.indexOf("waiting for approval") >= 0 && c.querySelectorAll(".msg-botui .botui-btn").length === 2;
+	})`)
+	alice.shot(t, "bot-ephemeral")
+	bob.waitText(t, "waiting for approval")
+	bob.waitJS(t, "bob sees the buttons, not the reply", `document.querySelectorAll(".msg-botui .botui-btn").length === 2 && !document.querySelector(".ephemeral") &&
+		!Array.from(document.querySelectorAll(".msg-body")).some(function (b) { return b.textContent.indexOf("/deploy") >= 0 || b.textContent.indexOf("Deploying") >= 0; })`)
+
+	// Deny asks first; cancelling sends nothing. Approve goes through.
+	alice.do(t, "deny", chromedp.Click(chromedp.CSS(`.msg-botui .botui-danger`)))
+	alice.do(t, "cancel deny", chromedp.WaitVisible(chromedp.CSS(`#dialog-ok`)), chromedp.KeyEvent(kb.Escape))
+	alice.do(t, "approve", chromedp.Click(chromedp.CSS(`.msg-botui .botui-primary`)))
+	for _, b := range []*browser{alice, bob} {
+		b.waitText(t, "approved by @alice")
+		b.waitJS(t, "buttons gone", `!document.querySelector(".msg-botui")`)
+	}
+	alice.shot(t, "bot-approved")
+
+	// Dismiss clears the ephemeral replies.
+	alice.waitJS(t, "dismiss all", `(function () {
+		var b = document.querySelector("#composer-main [data-act=dismiss-ephemeral]");
+		if (b) b.click();
+		return !document.querySelector("#composer-main .ephemeral");
+	})()`)
+	if errs := alice.errors(); len(errs) > 0 {
+		t.Fatalf("page errors: %v", errs)
 	}
 }

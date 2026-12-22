@@ -14,7 +14,7 @@ import (
 // and that a bad bearer token never falls back to a session cookie.
 func TestBotBearerBoundaries(t *testing.T) {
 	e, _ := newAdminEnv(t, nil)
-	botRoutes(e.mux, &authHandlers{db: e.db, limiter: newAuthLimiter(false)}, e.db, nil)
+	botRoutes(e.mux, &authHandlers{db: e.db, limiter: newAuthLimiter(false)}, e.db, nil, nil)
 
 	// An admin creates a bot through Admin → Bots.
 	w, out := e.do("POST", "/admin/bots", "alice", map[string]any{"username": "ci", "tokenName": "gh"})

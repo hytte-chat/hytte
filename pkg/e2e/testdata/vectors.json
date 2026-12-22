@@ -81,5 +81,11 @@
     "fileCiphertext": "HvX8Frfg1T3J51UGLNrdK31/HZh1GhvjQggwEnHjOA2chrqDvfiJ3ROLYuz0nUcPWEDpohPCXoQbjW4=",
     "selfSealed": "S1:303:3MSUj7db6J3SfhyvjFhrMEsmpYkSs20npmI0DLlb94m63QOH6qU=",
     "carolSafetyAlice": "75731 04958 59423 92628 30171 62778 01179 87113 71238 90156 31708 67472"
+  },
+  "sealTo": {
+    "context": "bot-command",
+    "body": "{\"cmd\":\"deploy\",\"args\":\"prod --fast\",\"channel\":42,\"parent\":0,\"ts\":1797926400000,\"nonce\":\"n-js-1\",\"bot\":\"deploybot\"}",
+    "sealedFromJS": "T1:202:YS3RVfnThVGO01cnof+/Rh3zCpVSqg3kNyPAcuL08U6y/AN3Y5Wm7OVm3qbZUE8a0f75DI+GI4ynHV2y8t+rjQilqDCVPrPvG9Jso17ICz/AQ3bLpjfOUBMDNewyI3KwwRUsW9VC97EPyAR+PErSOwTJ7+Yf2Y4NTzIpuuZQCX7Ki3VYCtJG1/Lf3KXswqXiErLkpeVv+8XuhPZ8PzmaShrY4/y60iPFBBHo4mMYfVyJ3RDxIDEToPk4spDSRabYRzoUIfM1wJpODRXc5QF/edzB2AwoVhpyiVBJkciliauVrLA2HLIE6xm6j4Dj1iXfvYuXkPLg7HxpsPVbaXNx7Up7UZAMS5lUSxScIzJZTLVh8Fq57bVm3KQlZHuGCk5e9OX7OmWbnOGsNt44n/ezxEzqJno=",
+    "sealedFromGo": "T1:101:fF1xII0CBRxvothY04kmVZHTyGQjIq8xnSJy/fUYxjn52AWFTcJG7jwJd1uQiQvjwTZkETVggPGPU/2N+zu4XhbWPxushMGh6TMFD/+qu2FsZuL9BeiZeVjmoh9bcWCcvdHLWOuPHw5WHxPr4p7ZecXCJHK5bQ/o2OaOes0PLh3v0gr9lRpS3Tw9g7EyaH8osvx0YbeJngNN1OxhlvkW4Miv3qU57BTZzUHazdQVm9shHhfkLegCt4kIiYrwz2bL8auNmJkTSMtJK4W+h1gCpkPoX+F6c9s/KEMQdliDWLRuCRuo4WjWH8bZFTz9867Y3bMYqLJLMpJxh1DTfNZtlYRp5JZSNDadNTnuBEhllcV9RMNX0GrqsV+FjMV8L+V1dAL+p0SGDqWa0KkuiYbQFrPxZ3w="
   }
 }

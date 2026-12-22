@@ -626,9 +626,10 @@ func (c *Client) dispatchReadPump(packet Packet) {
 			return
 		}
 		var in struct {
-			ID int `json:"id"`
+			ID  int    `json:"id"`
+			Tag string `json:"tag"` // echoed, to match concurrent requests (SDK)
 		}
-		if !decode(&in) || in.ID <= 0 {
+		if !decode(&in) || in.ID <= 0 || len(in.Tag) > 32 {
 			return
 		}
 		m, _, err := ch.GetMessage(c.UserID, in.ID)
@@ -637,14 +638,16 @@ func (c *Client) dispatchReadPump(packet Packet) {
 				Type        string `json:"type"`
 				ID          int    `json:"id"`
 				Unavailable bool   `json:"unavailable"`
-			}{"message", in.ID, true})
+				Tag         string `json:"tag,omitempty"`
+			}{"message", in.ID, true, in.Tag})
 			return
 		}
 		c.sendDirect(struct {
 			Type    string       `json:"type"`
 			ID      int          `json:"id"`
 			Message chat.Message `json:"message"`
-		}{"message", in.ID, m})
+			Tag     string       `json:"tag,omitempty"`
+		}{"message", in.ID, m, in.Tag})
 
 	case "messageContext":
 		// Fetches a window of messages around a permalink target (Phase 1.1).
@@ -986,6 +989,9 @@ func (c *Client) dispatchReadPump(packet Packet) {
 		if c.handleGroupPacket(packet.Type, decode) {
 			return
 		}
+		if c.handleBotPacket(packet.Type, decode) {
+			return
+		}
 		if c.handleHuddlePacket(packet, decode) {
 			return
 		}
@@ -1131,27 +1137,32 @@ func (c *Client) hello() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	botCommands, err := ch.BotCommands()
+	if err != nil {
+		return nil, err
+	}
 	return json.Marshal(struct {
-		Type         string                  `json:"type"`
-		Me           string                  `json:"me"`
-		MeKey        int64                   `json:"meKey"`
-		Recovery     bool                    `json:"hasRecovery"`
-		LinkPreviews bool                    `json:"linkPreviews"`
-		PageSize     int                     `json:"pageSize"`
-		MaxGroup     int                     `json:"maxGroup"`
-		Channels     []chat.Channel          `json:"channels"`
-		Users        []userState             `json:"users"`
-		Keys         []db.WrappedKey         `json:"keys"`
-		Requests     []db.KeyRequest         `json:"requests"`
-		Admin        bool                    `json:"admin"`
-		Settings     policy                  `json:"settings"`
-		Reports      int                     `json:"reports,omitempty"`
-		Bookmarks    []int                   `json:"bookmarks,omitempty"`
-		CustomEmoji  []db.CustomEmoji        `json:"customEmoji,omitempty"`
-		Huddles      map[string][]HuddlePeer `json:"huddles,omitempty"`
-		Groups       []db.Group              `json:"groups"`
+		Type         string                     `json:"type"`
+		Me           string                     `json:"me"`
+		MeKey        int64                      `json:"meKey"`
+		Recovery     bool                       `json:"hasRecovery"`
+		LinkPreviews bool                       `json:"linkPreviews"`
+		PageSize     int                        `json:"pageSize"`
+		MaxGroup     int                        `json:"maxGroup"`
+		Channels     []chat.Channel             `json:"channels"`
+		Users        []userState                `json:"users"`
+		Keys         []db.WrappedKey            `json:"keys"`
+		Requests     []db.KeyRequest            `json:"requests"`
+		Admin        bool                       `json:"admin"`
+		Settings     policy                     `json:"settings"`
+		Reports      int                        `json:"reports,omitempty"`
+		Bookmarks    []int                      `json:"bookmarks,omitempty"`
+		CustomEmoji  []db.CustomEmoji           `json:"customEmoji,omitempty"`
+		Huddles      map[string][]HuddlePeer    `json:"huddles,omitempty"`
+		Groups       []db.Group                 `json:"groups"`
+		BotCommands  map[string][]db.BotCommand `json:"botCommands"`
 	}{"hello", c.Username, account.KeyID, account.HasRecovery, account.LinkPreviews, 50, db.MaxGroup, channels, users, keys,
-		requests, flags.Admin, policyOf(settings), reports, bookmarks, customEmoji, c.hub.huddles.snapshotForChannels(channels), groups})
+		requests, flags.Admin, policyOf(settings), reports, bookmarks, customEmoji, c.hub.huddles.snapshotForChannels(channels), groups, botCommands})
 }
 
 // ServeWS will handle the socket connections for an authenticated user.

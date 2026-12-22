@@ -520,6 +520,8 @@ var HANDLERS = {
   scheduledRemoved: onScheduledRemoved,
   group: onGroup,
   groupRemoved: onGroupRemoved,
+  botCommands: onBotCommands,
+  botEphemeral: onBotEphemeral,
   history: onHistory,
   historyAfter: onHistoryAfter,
   messageContext: onMessageContext,
@@ -634,6 +636,7 @@ function onHello(h) {
   S.admin = !!h.admin;
   S.policy = Object.assign({ channelCreation: "everyone", broadcast: "everyone", pinning: "everyone", customEmoji: "admins", groups: "admins" }, h.settings || {});
   setGroups(h.groups || []);
+  setBotCommands(h.botCommands);
   S.reports = h.reports || 0;
   S.bookmarks = new Set(h.bookmarks || []);
   setCustomEmojiList(h.customEmoji || []);
@@ -1317,6 +1320,7 @@ function openMessage(msg, ch) {
           prev: Array.isArray(p.p) ? p.p.slice(0, Media.MAX_PREVIEWS) : [],
           imgs: p.i && typeof p.i === "object" && !Array.isArray(p.i) ? p.i : {},
           poll: p.poll && typeof p.poll === "object" && !Array.isArray(p.poll) ? p.poll : null,
+          ui: p.ui && typeof p.ui === "object" && !Array.isArray(p.ui) ? p.ui : null,
           quote: window.HytteQuotes ? HytteQuotes.parseQuote(p.q) : null,
           fwd: window.HytteQuotes ? HytteQuotes.parseForward(p.f) : null,
           verified: verified,
@@ -1361,6 +1365,7 @@ function renderBody(bodyEl, ch) {
       renderLocked(bodyEl, r.error === "nokey"
         ? "🔒 Waiting for the key: a member who is online shares it automatically"
         : "⚠ This message can't be decrypted");
+      if (card) renderBotUI(card, bodyEl, null);
       return null;
     }
     bodyEl.dataset.plain = r.text;
@@ -1391,6 +1396,7 @@ function renderBody(bodyEl, ch) {
     if (card) {
       renderRefs(card, r.fwd ? (r.fwd.c ? r.fwd.c + "\n" : "") + r.fwd.t : r.text);
       renderQuote(card, ch, r.quote);
+      renderBotUI(card, bodyEl, r);
     }
     return plain;
   });
@@ -2530,6 +2536,7 @@ function makeComposer(slot, kind) {
     '<div class="chat-quote" hidden></div>' +
     '<div class="chat-voice" hidden></div>' +
     '<div class="chat-scheduled" hidden></div>' +
+    '<div class="chat-ephemeral" hidden></div>' +
     '<div class="chat-previews"></div>' +
     '<div class="chat-attachments"></div>' +
     '<div class="chat-input-wrap">' +
@@ -2680,6 +2687,12 @@ var suggestFor = null;
 function composerTargetForSuggest() { return suggestFor ? composerTarget(suggestFor) : null; }
 
 function updateSuggest(comp) {
+  var slash = slashSuggestions(comp);
+  if (slash) {
+    comp.sug = { matches: slash, index: 0, start: 0 };
+    renderSuggest(comp);
+    return;
+  }
   var tok = currentToken(comp.input);
   if (!tok || (tok.kind === ":" && tok.query.length < 1)) {
     closeSuggest(comp);
@@ -3581,6 +3594,16 @@ function send(comp) {
     return;
   }
   closeSuggest(comp);
+
+  // Bot slash commands (1.3) are sealed to the bot, never posted.
+  var botCmd = comp.editingId === null && !comp.pending.length && window.HytteBotCmd && txt.charAt(0) === "/"
+    ? HytteBotCmd.parse(txt, commandsHere(t.ch), builtinCommands()) : null;
+  if (botCmd) {
+    if (botCmd.error) toast(botCmd.error, "warn");
+    else if (!online) toast("Not connected — try again in a moment", "error");
+    else runBotCommand(comp, t, botCmd.command, botCmd.args);
+    return;
+  }
 
   if (!online) {
     comp.sending = true;
@@ -6892,6 +6915,219 @@ function mentionGroup(handle) {
   comp.input.focus();
 }
 
+// ── Bot slash commands & buttons (1.3) ──────────────────────────────────────
+//
+// A command or a click is sealed to the bot's identity key and signed with
+// ours (E2E.sealTo); the server relays it without storing it. Bots answer
+// with a normal message, which may carry buttons, or an ephemeral reply
+// sealed to us, shown above the composer until dismissed or reloaded.
+
+var BOT_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14" aria-hidden="true"><rect x="4" y="8" width="16" height="12" rx="2"/><path d="M12 8V4"/><circle cx="12" cy="3" r="1"/><circle cx="9" cy="14" r="1"/><circle cx="15" cy="14" r="1"/></svg>';
+
+function setBotCommands(map) {
+  var out = Object.create(null);
+  if (map && typeof map === "object") {
+    Object.keys(map).forEach(function (bot) { if (Array.isArray(map[bot])) out[bot] = map[bot]; });
+  }
+  S.botCommands = out;
+}
+
+function onBotCommands(ev) {
+  if (!ev || typeof ev.bot !== "string") return;
+  var next = Object.assign(Object.create(null), S.botCommands || {});
+  if (Array.isArray(ev.commands) && ev.commands.length) next[ev.bot] = ev.commands;
+  else delete next[ev.bot];
+  S.botCommands = next;
+}
+
+// botsHere: bots in ch that hold its key (not waiting for approval, H-1).
+function botsHere(ch) {
+  return channelMemberNames(ch).filter(function (n) {
+    if (!isBotUser(n)) return false;
+    var k = currentKeyOf(n);
+    return !!k && !hasKeyRequest(ch.id, k.id);
+  });
+}
+
+function builtinCommands() {
+  return metaFlag("giphy-enabled") ? ["poll", "giphy"] : ["poll"];
+}
+
+function commandsHere(ch) {
+  return window.HytteBotCmd && ch ? HytteBotCmd.index(S.botCommands || {}, botsHere(ch), builtinCommands()) : [];
+}
+
+// slashSuggestions: "/…" typed at the start of the composer.
+function slashSuggestions(comp) {
+  var input = comp.input;
+  if (input.selectionStart !== input.selectionEnd || !window.HytteBotCmd) return null;
+  var m = /^\/([a-z0-9_@.-]*)$/i.exec(input.value.slice(0, input.selectionStart));
+  var t = m && composerTarget(comp);
+  if (!t || comp.editingId !== null) return null;
+  var q = m[1].toLowerCase();
+  var out = [];
+  builtinCommands().forEach(function (b) {
+    if (b.indexOf(q) === 0) {
+      out.push({ insert: "/" + b + " ", label: "/" + b + (b === "giphy" ? " <search>" : " <question>"),
+        note: b === "poll" ? "Create an encrypted poll" : "Search for a GIF", icon: '<span class="chat-suggest-emoji">/</span>' });
+    }
+  });
+  HytteBotCmd.suggest(q, commandsHere(t.ch)).forEach(function (c) {
+    out.push({
+      insert: c.label + " ", label: c.label + (c.usage ? " " + c.usage : ""),
+      note: (c.description ? c.description + " · " : "") + c.bot,
+      icon: '<span class="chat-suggest-emoji">' + BOT_SVG + "</span>",
+    });
+  });
+  return out.length ? out.slice(0, 8) : null;
+}
+
+// trustedKeyOf: name's current identity key, if pinned and approved here.
+function trustedKeyOf(name) {
+  var k = currentKeyOf(name);
+  var owner = k && S.keyOwner.get(k.id);
+  return k && owner && owner.name === name && keyTrusted(k.id) ? k : null;
+}
+
+function sealToUser(name, context, body) {
+  if (!S.ident) return Promise.reject(new Error("Unlock your keys first"));
+  var k = trustedKeyOf(name);
+  if (!k) return Promise.reject(new Error(name + "'s identity key isn't approved on this device: check it in their profile first"));
+  return E2E.sealTo({ sign: S.ident.sign, keyId: S.ident.keyId }, k.dh, k.id, context, body);
+}
+
+function runBotCommand(comp, t, cmd, args) {
+  comp.sending = true;
+  sealToUser(cmd.bot, "bot-command", HytteBotCmd.commandBody(cmd.name, args, t.ch.id, t.parent, Date.now()))
+    .then(function (sealed) {
+      if (!wsSend("botCommand", { bot: cmd.bot, channel: t.ch.id, parent: t.parent || 0, sealed: sealed })) {
+        throw new Error("Not connected — try again in a moment");
+      }
+      clearComposerAfterSend(comp, t);
+      addEphemeral({ channel: t.ch.id, parent: t.parent || 0, from: cmd.bot, mine: true,
+        text: "/" + cmd.name + (args ? " " + args : "") });
+    })
+    .catch(function (err) { toast(err.message, "error"); })
+    .then(function () { comp.sending = false; });
+}
+
+// Ephemeral replies: in memory only, newest last, a few per conversation.
+var ephemeralSeq = 0;
+function addEphemeral(e) {
+  e.id = ++ephemeralSeq;
+  e.ts = Date.now();
+  S.ephemerals = (S.ephemerals || []).concat([e]);
+  var same = S.ephemerals.filter(function (x) { return x.channel === e.channel && x.parent === e.parent; });
+  if (same.length > 5) {
+    var drop = same[0];
+    S.ephemerals = S.ephemerals.filter(function (x) { return x !== drop; });
+  }
+  updateEphemerals();
+}
+
+function dismissEphemeral(id) {
+  S.ephemerals = (S.ephemerals || []).filter(function (x) { return x.id !== id; });
+  updateEphemerals();
+}
+
+function updateEphemerals() {
+  document.querySelectorAll(".composer").forEach(function (root) {
+    var comp = root._composer, box = root.querySelector(".chat-ephemeral");
+    if (!comp || !box) return;
+    var t = composerTarget(comp);
+    var list = t ? (S.ephemerals || []).filter(function (e) { return e.channel === t.ch.id && e.parent === (t.parent || 0); }) : [];
+    box.hidden = !list.length;
+    box.innerHTML = list.map(function (e) {
+      return '<div class="ephemeral" data-id="' + e.id + '">' +
+        '<div class="ephemeral-head">' + BOT_SVG + " " +
+        (e.mine ? "You sent a command to <b>" + esc(e.from) + "</b>" : "<b>" + esc(e.from) + "</b>" + botBadgeHTML(e.from)) +
+        ' <span class="ephemeral-note">· Only visible to you</span>' +
+        '<button type="button" class="btn btn-sm btn-ghost" data-act="dismiss-ephemeral" data-id="' + e.id + '">Dismiss</button></div>' +
+        '<div class="ephemeral-body"></div></div>';
+    }).join("");
+    list.forEach(function (e) {
+      var body = box.querySelector('.ephemeral[data-id="' + e.id + '"] .ephemeral-body');
+      if (!body) return;
+      if (e.mine) body.innerHTML = "<code>" + esc(e.text) + "</code>";
+      else renderMarkdown(body, e.text, {});
+    });
+  });
+}
+
+function onBotEphemeral(ev) {
+  if (!ev || !S.ident || typeof ev.sealed !== "string" || !isBotUser(ev.from) || !window.HytteBotCmd) return;
+  E2E.openSealed(S.ident.dh, S.ident.keyId, "bot-ephemeral", ev.sealed).then(function (n) {
+    var k = trustedKeyOf(ev.from);
+    var owner = k && S.keyOwner.get(k.id);
+    if (!k || k.id !== n.senderKey) return false;
+    return n.verify(owner.sign).then(function (ok) {
+      var text = ok ? HytteBotCmd.ephemeral(n.body, ev, Date.now()) : null;
+      if (text === null) return;
+      addEphemeral({ channel: ev.channel, parent: ev.parent || 0, from: ev.from, text: text });
+    });
+  }).catch(function () { /* not for us, or tampered: ignore */ });
+}
+
+// renderBotUI: buttons and a select under a verified bot message.
+function renderBotUI(card, bodyEl, r) {
+  var box = card.querySelector(".msg-botui");
+  var msg = card._msg;
+  var ui = r && !r.error && r.verified && r.ui && msg && isBotUser(msg.author) && window.HytteBotCmd
+    ? HytteBotCmd.layout(r.ui) : null;
+  if (!ui) {
+    if (box) box.remove();
+    return;
+  }
+  if (!box) {
+    box = document.createElement("div");
+    box.className = "msg-botui";
+    bodyEl.insertAdjacentElement("afterend", box);
+  }
+  box._ui = ui;
+  box.innerHTML = ui.rows.map(function (row, ri) {
+    return '<div class="botui-row">' + row.map(function (b, bi) {
+      return '<button type="button" class="btn btn-sm botui-btn botui-' + b.style + '" data-act="bot-ui" data-row="' + ri +
+        '" data-i="' + bi + '">' + esc(b.label) + "</button>";
+    }).join("") + "</div>";
+  }).join("") + (ui.select
+    ? '<select class="botui-select" aria-label="' + esc(ui.select.placeholder) + '"><option value="" selected disabled>' +
+      esc(ui.select.placeholder) + "</option>" + ui.select.options.map(function (o, i) {
+        return '<option value="' + i + '">' + esc(o.label) + "</option>";
+      }).join("") + "</select>"
+    : "");
+  var sel = box.querySelector(".botui-select");
+  if (sel) {
+    sel.addEventListener("change", function () {
+      var o = ui.select.options[Number(sel.value)];
+      if (o) botInteract(card, ui.select.id, o.value, sel);
+    });
+  }
+}
+
+function clickBotButton(el) {
+  var card = el.closest(".msg"), box = el.closest(".msg-botui");
+  var b = box && box._ui && (box._ui.rows[Number(el.dataset.row)] || [])[Number(el.dataset.i)];
+  if (!card || !b) return;
+  var go = b.confirm ? confirmDialog(b.label + "?", b.confirm, b.label) : Promise.resolve(true);
+  go.then(function (ok) { if (ok) botInteract(card, b.id, "", el); });
+}
+
+function botInteract(card, action, value, el) {
+  var msg = card._msg;
+  if (!msg || !msg.id) return;
+  if (!wsOnline()) {
+    toast("Not connected — try again in a moment", "error");
+    return;
+  }
+  if (el) {
+    el.disabled = true;
+    setTimeout(function () { el.disabled = false; }, 1500);
+  }
+  sealToUser(msg.author, "bot-interaction", HytteBotCmd.interactionBody(msg.id, action, value, msg.channel, Date.now()))
+    .then(function (sealed) { wsSend("botInteraction", { message: msg.id, sealed: sealed }); })
+    .catch(function (err) { toast(err.message, "error"); });
+}
+
 // ── Scheduled send (1.3) ─────────────────────────────────────────────────────
 //
 // The message is encrypted when it is scheduled; the server posts the
@@ -6943,6 +7179,7 @@ function scheduledChanged() {
 
 // updateScheduledHints shows "N scheduled messages" above each composer.
 function updateScheduledHints() {
+  updateEphemerals();
   if (!window.HytteScheduled) return;
   var items = Array.from(S.scheduled.values());
   document.querySelectorAll(".composer").forEach(function (root) {
@@ -11199,6 +11436,8 @@ var ACTIONS = {
   "new-group": function () { editGroup(0); },
   "edit-group": function (el) { editGroup(Number(el.dataset.id)); },
   "mention-group": function (el) { mentionGroup(el.dataset.handle); },
+  "bot-ui": function (el) { clickBotButton(el); },
+  "dismiss-ephemeral": function (el) { dismissEphemeral(Number(el.dataset.id)); },
   "leave-group": function (el) {
     var g = groupByID(Number(el.dataset.id));
     if (!g) return;

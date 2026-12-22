@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -27,6 +28,7 @@ type recorder struct {
 func (r *recorder) handlers() client.Handlers {
 	return client.Handlers{
 		Message:  func(m *client.Message) { r.mu.Lock(); r.msgs = append(r.msgs, m); r.mu.Unlock() },
+		Edit:     func(m *client.Message) { r.mu.Lock(); r.msgs = append(r.msgs, m); r.mu.Unlock() },
 		Reaction: func(m *client.Message) { r.mu.Lock(); r.reac = append(r.reac, m); r.mu.Unlock() },
 		PollUpdate: func(_ int64, id int, st *client.PollState) {
 			r.mu.Lock()
@@ -302,6 +304,106 @@ func TestGoClientEndToEnd(t *testing.T) {
 		t.Fatal("scheduled in the past")
 	}
 
+	// Slash commands and buttons (1.3): the bot registers /deploy; alice
+	// sees it, runs it, gets an ephemeral reply and a public message with
+	// buttons, clicks Approve, and the bot updates its message.
+	if _, err := ci.RegisterCommands(ctx, []client.BotCommand{{Name: "Bad Name"}}); err == nil {
+		t.Fatal("bad command name accepted")
+	}
+	if _, err := ci.RegisterCommands(ctx, []client.BotCommand{{Name: "deploy", Description: "Deploy a build", Usage: "<env>"}}); err != nil {
+		t.Fatalf("register commands: %v", err)
+	}
+	eventually(t, "alice learns ci's commands", func() bool {
+		cmds := ac.BotCommands()["ci"]
+		return len(cmds) == 1 && cmds[0].Name == "deploy" && cmds[0].Usage == "<env>"
+	})
+	if bots := ac.BotsIn(deploys.ID); len(bots) != 2 || bots[0] != "ci" {
+		t.Fatalf("bots in #deploys = %v", bots)
+	}
+	if bots := ac.BotsIn(db.GeneralID); len(bots) != 0 {
+		t.Fatalf("bots in #general = %v", bots)
+	}
+	var (
+		emu        sync.Mutex
+		ephemerals []*client.Ephemeral
+		invoked    []*client.CommandCtx
+		clicked    []*client.InteractionCtx
+	)
+	approve := &e2e.UI{Buttons: []e2e.UIButton{{ID: "approve", Label: "Approve", Style: "primary"}, {ID: "deny", Label: "Deny", Style: "danger", Confirm: "Really deny?"}}}
+	ch := ciEv.handlers()
+	ch.Command = func(x *client.CommandCtx) {
+		emu.Lock()
+		invoked = append(invoked, x)
+		emu.Unlock()
+		if err := x.Respond(ctx, "Deploying "+x.Args+"…", true); err != nil {
+			t.Errorf("ephemeral: %v", err)
+		}
+		if _, err := x.Reply(ctx, e2e.MessagePayload{Text: "Deploy " + x.Args + " requested by @" + x.Invoker, UI: approve}); err != nil {
+			t.Errorf("reply with buttons: %v", err)
+		}
+	}
+	ch.Interaction = func(x *client.InteractionCtx) {
+		emu.Lock()
+		clicked = append(clicked, x)
+		emu.Unlock()
+		if err := x.Update(ctx, "✅ Approved by @"+x.Invoker, nil); err != nil {
+			t.Errorf("update: %v", err)
+		}
+	}
+	ci.Handle(ch)
+	ah := aliceEv.handlers()
+	ah.Ephemeral = func(e *client.Ephemeral) {
+		emu.Lock()
+		ephemerals = append(ephemerals, e)
+		emu.Unlock()
+	}
+	ac.Handle(ah)
+	if err := ac.RunCommand(ctx, "ci", deploys.ID, 0, "/deploy", " prod "); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the bot answers alice's command", func() bool {
+		emu.Lock()
+		defer emu.Unlock()
+		return len(invoked) == 1 && len(ephemerals) == 1
+	})
+	if x := invoked[0]; x.Command != "deploy" || x.Args != "prod" || x.Invoker != "alice" || x.Channel != deploys.ID {
+		t.Fatalf("command ctx = %+v", x)
+	}
+	if e := ephemerals[0]; e.From != "ci" || e.Text != "Deploying prod…" || e.Channel != deploys.ID {
+		t.Fatalf("ephemeral = %+v", e)
+	}
+	var withUI *client.Message
+	eventually(t, "alice gets the message with buttons", func() bool {
+		withUI = aliceEv.find(func(m *client.Message) bool { return m.UI != nil && m.Author == "ci" }, false)
+		return withUI != nil
+	})
+	if len(withUI.UI.Buttons) != 2 || withUI.UI.Buttons[1].Confirm != "Really deny?" {
+		t.Fatalf("ui = %+v", withUI.UI)
+	}
+	if err := ac.Interact(ctx, got, "approve", ""); err != client.ErrNotBotUI {
+		t.Fatalf("click on a message without buttons: %v", err)
+	}
+	if err := ac.Interact(ctx, withUI, "approve", ""); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the bot updates its message", func() bool {
+		return aliceEv.find(func(m *client.Message) bool {
+			return m.ID == withUI.ID && m.Text == "✅ Approved by @alice" && m.UI == nil && m.Verified
+		}, false) != nil
+	})
+	if x := clicked[0]; x.Action != "approve" || x.Invoker != "alice" || x.Message != withUI.ID {
+		t.Fatalf("interaction ctx = %+v", x)
+	}
+	// Ephemeral replies aren't stored.
+	msgs, _, err := ac.History(ctx, deploys.ID, 0, 0, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range msgs {
+		if strings.Contains(m.Text, "Deploying prod") {
+			t.Fatalf("ephemeral reply stored: %+v", m)
+		}
+	}
 	// A revoked/garbage token is refused at connect without retry loops.
 	bad, _ := client.New(client.Config{Server: base, BotToken: client.BotTokenPrefix + "00", Identity: aliceID})
 	if err := bad.Run(ctx); err == nil {

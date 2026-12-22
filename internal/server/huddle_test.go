@@ -91,7 +91,7 @@ func TestHuddleICEEndpointAuthAndHeaders(t *testing.T) {
 		t.Fatalf("newSettingsStore: %v", err)
 	}
 	a := &authHandlers{db: e.db, settings: settings, limiter: newAuthLimiter(false)}
-	botRoutes(e.mux, a, e.db, nil)
+	botRoutes(e.mux, a, e.db, nil, nil)
 	huddleRoutes(e.mux, &huddleHandlers{auth: a})
 
 	// Unauthenticated -> 401.

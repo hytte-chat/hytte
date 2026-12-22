@@ -257,6 +257,7 @@ func (d *DB) DeleteUser(userID int64) (DeletedUser, error) {
 		`DELETE FROM user_prefs WHERE user_id = ?`,
 		`DELETE FROM scheduled_messages WHERE user_id = ?`,
 		`DELETE FROM user_group_members WHERE user_id = ?`,
+		`DELETE FROM bot_commands WHERE bot_id = ?`,
 		`DELETE FROM channel_keys WHERE recipient_key_id IN (SELECT id FROM identity_keys WHERE user_id = ?)`,
 		`DELETE FROM key_requests WHERE key_id IN (SELECT id FROM identity_keys WHERE user_id = ?)`,
 	} {

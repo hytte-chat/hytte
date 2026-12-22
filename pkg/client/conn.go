@@ -48,6 +48,15 @@ type Handlers struct {
 	ServerError func(msg string)
 	// Disconnected fires when the socket dropped; Run reconnects on its own.
 	Disconnected func(err error)
+	// Command fires for a verified slash command sent to this bot (1.3).
+	// It runs on its own goroutine.
+	Command func(*CommandCtx)
+	// Interaction fires for a verified click on one of this bot's buttons.
+	// It runs on its own goroutine.
+	Interaction func(*InteractionCtx)
+	// Ephemeral fires for a bot's reply only this account sees (not
+	// stored). It runs on its own goroutine.
+	Ephemeral func(*Ephemeral)
 	// Raw fires for every event, before the specific handler.
 	Raw func(typ string, data json.RawMessage)
 }
@@ -458,6 +467,15 @@ func (c *Client) dispatch(typ string, data []byte) {
 	case "group", "groupRemoved":
 		c.onGroupEvent(typ, data)
 
+	case "botCommands":
+		c.onBotCommands(data)
+	case "botCommand":
+		c.onBotCommand(h, data)
+	case "botInteraction":
+		c.onBotInteraction(h, data)
+	case "botEphemeral":
+		c.onBotEphemeral(h, data)
+
 	case "scheduledItem", "scheduledRemoved":
 		c.onScheduled(typ, data)
 
@@ -510,6 +528,9 @@ func (c *Client) onHello(ev helloEvent) {
 	st.requests = ev.Requests
 	for _, g := range ev.Groups {
 		st.groups[g.ID] = g
+	}
+	for bot, cmds := range ev.BotCommands {
+		st.botCommands[bot] = cmds
 	}
 	c.st = st
 	ready := c.ready
