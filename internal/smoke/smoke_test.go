@@ -634,3 +634,87 @@ func TestScheduledSend(t *testing.T) {
 		}
 	}
 }
+
+// User groups: alice (admin) creates @backend with bob; alice's @backend
+// mention highlights bob's message; bob can't create groups (default
+// setting) but can leave, after which @backend no longer mentions him.
+func TestUserGroups(t *testing.T) {
+	base := startServer(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+	alice := newBrowser(t, ctx, "alice")
+	bob := newBrowser(t, ctx, "bob")
+	alice.register(t, base, "alice")
+	bob.register(t, base, "bob")
+	alice.post(t, "hello")
+	bob.waitText(t, "hello")
+
+	clickJS := func(b *browser, step, sel string) {
+		b.waitJS(t, step, fmt.Sprintf(`(function () { var e = document.querySelector(%q); if (!e) return false; e.click(); return true; })()`, sel))
+	}
+
+	// Alice creates the group from the user menu.
+	clickJS(alice, "open groups", `[data-act=open-groups]`)
+	clickJS(alice, "new group", `#dialog-body [data-act=new-group]`)
+	alice.do(t, "fill group",
+		chromedp.WaitVisible(chromedp.CSS(`#dialog-body input[name=handle]`)),
+		chromedp.SendKeys(chromedp.CSS(`#dialog-body input[name=handle]`), "backend"),
+		chromedp.SendKeys(chromedp.CSS(`#dialog-body input[name=name]`), "Backend team"),
+		chromedp.Click(chromedp.CSS(`#dialog-body input[name=member][value=bob]`)),
+		chromedp.Click(chromedp.CSS(`#dialog-ok`)),
+	)
+
+	// Bob sees it, and can't create groups himself.
+	clickJS(bob, "bob opens groups", `[data-act=open-groups]`)
+	bob.waitJS(t, "bob sees @backend", `Array.from(document.querySelectorAll("#dialog-body .group-row")).some(function (r) {
+		return r.textContent.indexOf("@backend") >= 0 && r.textContent.indexOf("Backend team") >= 0 && r.textContent.indexOf("you + 1") >= 0;
+	}) && !document.querySelector("#dialog-body [data-act=new-group]") && document.querySelector("#dialog-body .groups-list").textContent.indexOf("Only admins") >= 0`)
+	bob.shot(t, "groups-list")
+	bob.do(t, "close", chromedp.KeyEvent(kb.Escape))
+
+	// Autocomplete offers the group.
+	alice.do(t, "type @back", chromedp.SendKeys(chromedp.CSS(`#composer-main textarea`), "@back"))
+	alice.waitJS(t, "suggestion", `Array.from(document.querySelectorAll("#composer-main .chat-suggest *")).some(function (e) { return e.textContent.indexOf("Backend team") >= 0; })`)
+	alice.shot(t, "groups-suggest")
+	alice.do(t, "clear", chromedp.SetValue(chromedp.CSS(`#composer-main textarea`), ""))
+
+	// A mention of the group is a mention of bob.
+	alice.post(t, "@backend please review")
+	bob.waitText(t, "please review")
+	mentionedIn := func(text string) string {
+		return fmt.Sprintf(`Array.from(document.querySelectorAll(".msg")).some(function (c) {
+			var b = c.querySelector(".msg-body"); return b && b.textContent.indexOf(%q) >= 0 && c.classList.contains("mentioned") && !!b.querySelector(".mention.group.me");
+		})`, text)
+	}
+	bob.waitJS(t, "bob is mentioned", mentionedIn("please review"))
+	bob.shot(t, "groups-mention")
+
+	// Bob opens the group from the chip and leaves.
+	clickJS(bob, "chip", `.msg .mention.group`)
+	clickJS(bob, "leave", `#dialog-body [data-act=leave-group]`)
+	bob.do(t, "confirm leave", chromedp.WaitVisible(chromedp.CSS(`#dialog-ok`)), chromedp.Click(chromedp.CSS(`#dialog-ok`)))
+	clickJS(alice, "alice opens groups", `[data-act=open-groups]`)
+	alice.waitJS(t, "bob left", `Array.from(document.querySelectorAll("#dialog-body .group-row")).some(function (r) { return r.textContent.indexOf("just you") >= 0; })`)
+	alice.do(t, "close", chromedp.KeyEvent(kb.Escape))
+	alice.post(t, "@backend second round")
+	bob.waitText(t, "second round")
+	bob.waitJS(t, "no longer mentioned", fmt.Sprintf(`!(%s)`, mentionedIn("second round")))
+
+	// Alice renames it; bob's list follows.
+	clickJS(alice, "open groups again", `[data-act=open-groups]`)
+	clickJS(alice, "open card", `#dialog-body .group-row`)
+	clickJS(alice, "edit", `#dialog-body [data-act=edit-group]`)
+	alice.do(t, "rename",
+		chromedp.WaitVisible(chromedp.CSS(`#dialog-body input[name=name]`)),
+		chromedp.SetValue(chromedp.CSS(`#dialog-body input[name=name]`), "Platform team"),
+		chromedp.Click(chromedp.CSS(`#dialog-ok`)),
+	)
+	clickJS(bob, "bob opens groups again", `[data-act=open-groups]`)
+	bob.waitJS(t, "renamed", `document.querySelector("#dialog-body .groups-list").textContent.indexOf("Platform team") >= 0`)
+
+	for _, b := range []*browser{alice, bob} {
+		if errs := b.errors(); len(errs) > 0 {
+			t.Errorf("%s: JavaScript errors: %v", b.name, errs)
+		}
+	}
+}

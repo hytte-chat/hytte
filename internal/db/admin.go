@@ -256,6 +256,7 @@ func (d *DB) DeleteUser(userID int64) (DeletedUser, error) {
 		`DELETE FROM bot_tokens WHERE user_id = ?`,
 		`DELETE FROM user_prefs WHERE user_id = ?`,
 		`DELETE FROM scheduled_messages WHERE user_id = ?`,
+		`DELETE FROM user_group_members WHERE user_id = ?`,
 		`DELETE FROM channel_keys WHERE recipient_key_id IN (SELECT id FROM identity_keys WHERE user_id = ?)`,
 		`DELETE FROM key_requests WHERE key_id IN (SELECT id FROM identity_keys WHERE user_id = ?)`,
 	} {
@@ -353,6 +354,7 @@ const (
 	SettingCustomEmoji     = "custom_emoji"     // custom server emoji uploads: "admins" | "everyone"
 	SettingSingleSession   = "single_session"   // "off" (multi-device) | "on" (new login signs out prior devices)
 	SettingDisposableRooms = "disposable_rooms" // "members" | "anyone" | "off"
+	SettingGroups          = "groups"           // who creates user groups: "admins" | "everyone"
 )
 
 var settingValues = map[string][]string{
@@ -364,6 +366,7 @@ var settingValues = map[string][]string{
 	SettingCustomEmoji:     {"admins", "everyone"},
 	SettingSingleSession:   {"off", "on"},
 	SettingDisposableRooms: {"members", "anyone", "off"},
+	SettingGroups:          {"admins", "everyone"},
 }
 
 // ServerSettings are the admin-controlled settings.
@@ -376,6 +379,7 @@ type ServerSettings struct {
 	CustomEmoji     string `json:"customEmoji"`
 	SingleSession   bool   `json:"singleSession"`
 	DisposableRooms string `json:"disposableRooms"`
+	Groups          string `json:"groups"`
 }
 
 // ValidSetting reports whether value is allowed for setting name.
@@ -417,6 +421,7 @@ func (d *DB) Settings() (ServerSettings, error) {
 		CustomEmoji:     vals[SettingCustomEmoji],
 		SingleSession:   vals[SettingSingleSession] == "on",
 		DisposableRooms: vals[SettingDisposableRooms],
+		Groups:          vals[SettingGroups],
 	}, rows.Err()
 }
 

@@ -23,15 +23,18 @@
   // mentions reports whether text addresses me: @me, @channel, @all, or
   // @here when here is true (the user is active right now). broadcast
   // false: @channel/@all/@here don't count (the server lets only admins'
-  // notify, and the author isn't one).
-  function mentions(text, me, here, broadcast) {
+  // notify, and the author isn't one). groups: handles of the user groups
+  // I'm in (1.3); @handle of one counts whatever the broadcast setting.
+  function mentions(text, me, here, broadcast, groups) {
     if (!text || !me) return false;
     me = String(me).toLowerCase();
+    var mine = Object.create(null);
+    (Array.isArray(groups) ? groups : []).forEach(function (g) { if (typeof g === "string") mine[g.toLowerCase()] = true; });
     var re = new RegExp(MENTION_RE.source, "g");
     var m;
     while ((m = re.exec(text))) {
       var n = m[2].toLowerCase();
-      if (n === me) return true;
+      if (n === me || mine[n] === true) return true;
       if (broadcast === false) continue;
       if (n === "channel" || n === "all") return true;
       if (n === "here" && here) return true;

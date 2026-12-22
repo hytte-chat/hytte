@@ -174,6 +174,7 @@ type helloEvent struct {
 	Keys     []wrappedKey `json:"keys"`
 	Requests []keyRequest `json:"requests"`
 	Admin    bool         `json:"admin"`
+	Groups   []Group      `json:"groups"`
 }
 
 // state is the client's view of the server, guarded by Client.mu.
@@ -196,6 +197,7 @@ type state struct {
 	seenClock        int64               // insertion counter for evicting the oldest
 	rotating         map[int64]time.Time
 	sharing          map[string]time.Time
+	groups           map[int64]Group
 }
 
 type keyOwner struct {
@@ -225,6 +227,7 @@ func newState() *state {
 		seen:     map[string]seenUUID{},
 		rotating: map[int64]time.Time{},
 		sharing:  map[string]time.Time{},
+		groups:   map[int64]Group{},
 	}
 }
 

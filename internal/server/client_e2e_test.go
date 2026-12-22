@@ -103,6 +103,9 @@ func TestGoClientEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := database.CreateGroup("release", "Release crew", "", alice.ID, []int64{alice.ID}); err != nil {
+		t.Fatal(err)
+	}
 	database.Close()
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -160,6 +163,11 @@ func TestGoClientEndToEnd(t *testing.T) {
 	}
 	if err := ci.WaitReady(ctx); err != nil {
 		t.Fatal(err)
+	}
+
+	// User groups (1.3) arrive in hello.
+	if g, ok := ci.Group("RELEASE"); !ok || g.Name != "Release crew" || len(g.Members) != 1 || g.Members[0] != "alice" {
+		t.Fatalf("group = %+v %v", g, ok)
 	}
 
 	// Bots only see the conversations they were added to.

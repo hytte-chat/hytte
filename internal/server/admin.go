@@ -509,6 +509,7 @@ func (h *adminHandlers) user(w http.ResponseWriter, r *http.Request, s db.Sessio
 			}
 		}
 		h.hub.AccountRemoved(in.ID, dms, left)
+		h.hub.GroupsChanged()
 		// Browsers reload their state: messages already on screen carry the
 		// old name, and keys and display names follow the account.
 		h.hub.Broadcast(struct {

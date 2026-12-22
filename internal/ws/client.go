@@ -110,7 +110,10 @@ func (c *Client) fail(what string, err error) {
 		errors.Is(err, chat.ErrTooLarge), errors.Is(err, db.ErrPollClosed), errors.Is(err, chat.ErrTooMany), errors.Is(err, chat.ErrBotVote),
 		errors.Is(err, db.ErrNotPoll), errors.Is(err, db.ErrBadProfile),
 		errors.Is(err, db.ErrBadRetention), errors.Is(err, db.ErrBadPrefs),
-		errors.Is(err, db.ErrTooManyScheduled), errors.Is(err, db.ErrBadSendAt):
+		errors.Is(err, db.ErrTooManyScheduled), errors.Is(err, db.ErrBadSendAt),
+		errors.Is(err, db.ErrBadGroup), errors.Is(err, db.ErrGroupHandle), errors.Is(err, db.ErrGroupReserved),
+		errors.Is(err, db.ErrTooManyGroups), errors.Is(err, db.ErrGroupTooLarge), errors.Is(err, db.ErrGroupForbidden),
+		errors.Is(err, chat.ErrBotGroups):
 		msg = err.Error()
 	case errors.Is(err, db.ErrNotFound):
 		msg = what + ": not found"
@@ -980,6 +983,9 @@ func (c *Client) dispatchReadPump(packet Packet) {
 		if c.handleScheduledPacket(packet, decode) {
 			return
 		}
+		if c.handleGroupPacket(packet.Type, decode) {
+			return
+		}
 		if c.handleHuddlePacket(packet, decode) {
 			return
 		}
@@ -1121,6 +1127,10 @@ func (c *Client) hello() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	groups, err := ch.Groups()
+	if err != nil {
+		return nil, err
+	}
 	return json.Marshal(struct {
 		Type         string                  `json:"type"`
 		Me           string                  `json:"me"`
@@ -1139,8 +1149,9 @@ func (c *Client) hello() ([]byte, error) {
 		Bookmarks    []int                   `json:"bookmarks,omitempty"`
 		CustomEmoji  []db.CustomEmoji        `json:"customEmoji,omitempty"`
 		Huddles      map[string][]HuddlePeer `json:"huddles,omitempty"`
+		Groups       []db.Group              `json:"groups"`
 	}{"hello", c.Username, account.KeyID, account.HasRecovery, account.LinkPreviews, 50, db.MaxGroup, channels, users, keys,
-		requests, flags.Admin, policyOf(settings), reports, bookmarks, customEmoji, c.hub.huddles.snapshotForChannels(channels)})
+		requests, flags.Admin, policyOf(settings), reports, bookmarks, customEmoji, c.hub.huddles.snapshotForChannels(channels), groups})
 }
 
 // ServeWS will handle the socket connections for an authenticated user.
@@ -1195,6 +1206,7 @@ type policy struct {
 	Pinning         string `json:"pinning"`
 	CustomEmoji     string `json:"customEmoji"`
 	DisposableRooms string `json:"disposableRooms"`
+	Groups          string `json:"groups"`
 }
 
 func policyOf(s db.ServerSettings) policy {
@@ -1204,6 +1216,7 @@ func policyOf(s db.ServerSettings) policy {
 		Pinning:         s.Pinning,
 		CustomEmoji:     s.CustomEmoji,
 		DisposableRooms: s.DisposableRooms,
+		Groups:          s.Groups,
 	}
 }
 

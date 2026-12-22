@@ -518,6 +518,8 @@ var HANDLERS = {
   scheduledList: onScheduledList,
   scheduledItem: onScheduledItem,
   scheduledRemoved: onScheduledRemoved,
+  group: onGroup,
+  groupRemoved: onGroupRemoved,
   history: onHistory,
   historyAfter: onHistoryAfter,
   messageContext: onMessageContext,
@@ -630,7 +632,8 @@ function onHello(h) {
     storeProfile(u);
   });
   S.admin = !!h.admin;
-  S.policy = Object.assign({ channelCreation: "everyone", broadcast: "everyone", pinning: "everyone", customEmoji: "admins" }, h.settings || {});
+  S.policy = Object.assign({ channelCreation: "everyone", broadcast: "everyone", pinning: "everyone", customEmoji: "admins", groups: "admins" }, h.settings || {});
+  setGroups(h.groups || []);
   S.reports = h.reports || 0;
   S.bookmarks = new Set(h.bookmarks || []);
   setCustomEmojiList(h.customEmoji || []);
@@ -1525,17 +1528,19 @@ function knownMention(name) {
 }
 
 // mentionsMe reports whether plaintext by author addresses the current
-// user: @me, @channel, @all or @here (activeOnly checks sentActive for
+// user: @me, @a-group-I'm-in, @channel, @all or @here (activeOnly checks sentActive for
 // @here). The last three count only if author may notify everyone (D10.3).
 function mentionsMe(plain, activeOnly, author) {
   if (!plain || !S.me) return false;
   var broadcast = broadcastAllowed(author);
   var me = S.me.toLowerCase();
+  var mine = S.myGroups || {};
   var re = new RegExp(MENTION_RE.source, "g");
   var m;
   while ((m = re.exec(plain))) {
     var n = m[2].toLowerCase();
-    if (n === me) return true;
+    // A group I'm in counts whatever the broadcast setting (1.3).
+    if (n === me || mine[n] === true) return true;
     if (!broadcast) continue;
     if (n === "channel" || n === "all") return true;
     if (n === "here" && (!activeOnly || sentActive)) return true;
@@ -1571,12 +1576,26 @@ function decorateMentions(root) {
     var last = 0, m, any = false;
     while ((m = re.exec(text))) {
       var who = knownMention(m[2]);
-      if (!who) continue;
+      var grp = who ? null : groupByHandle(m[2]);
+      if (!who && !grp) continue;
       any = true;
       var at = m.index + m[1].length;
       frag.appendChild(document.createTextNode(text.slice(last, at)));
       var span = document.createElement("span");
       span.className = "mention";
+      if (grp) {
+        span.classList.add("group");
+        if (S.myGroups[grp.handle.toLowerCase()]) span.classList.add("me");
+        span.setAttribute("role", "button");
+        span.title = grp.name + " · " + grp.members.length + (grp.members.length === 1 ? " member" : " members");
+        (function (gid) {
+          span.addEventListener("click", function (ev) { ev.preventDefault(); showGroupCard(gid); });
+        })(grp.id);
+        span.textContent = "@" + grp.handle;
+        frag.appendChild(span);
+        last = at + 1 + m[2].length;
+        continue;
+      }
       var me = BROADCAST.indexOf(who) >= 0 || (S.me && who.toLowerCase() === S.me.toLowerCase());
       if (me) span.classList.add("me");
       if (BROADCAST.indexOf(who) < 0) {
@@ -2643,6 +2662,13 @@ function mentionCandidates(q) {
         icon: avatarHTML(n, "avatar-xs") + presenceDot(n),
       };
     });
+  if (window.HytteGroups) {
+    var gs = HytteGroups.suggest(S.groups || [], q).slice(0, 3).map(function (g) {
+      var n = t ? HytteGroups.reach([g], function (name) { return isChannelMember(t.ch, name); }, S.me) : g.members.length;
+      return { insert: "@" + g.handle + " ", label: "@" + g.handle, note: g.name + " · " + n + (n === 1 ? " person" : " people") + " here", icon: '<span class="sug-at">' + GROUP_SVG + "</span>" };
+    });
+    out = out.slice(0, 8 - gs.length).concat(gs);
+  }
   var hints = { channel: "notify everyone in this conversation", all: "notify everyone in this conversation", here: "notify everyone who is active now" };
   BROADCAST.forEach(function (b) {
     if (b.indexOf(q) === 0) out.push({ insert: "@" + b + " ", label: b, note: hints[b], icon: '<span class="sug-at">@</span>' });
@@ -3621,10 +3647,15 @@ function send(comp) {
     broadcast = null;
   }
   var n = memberCount(t.ch);
+  var grpMentions = window.HytteGroups ? HytteGroups.mentioned(txt, S.groupIndex || {}) : [];
+  var grpReach = grpMentions.length ? HytteGroups.reach(grpMentions, function (name) { return isChannelMember(t.ch, name); }, S.me) : 0;
   var confirmed = broadcast && n > 10
     ? confirmDialog("Notify " + n + " people?", "@" + broadcast + " notifies " +
         (broadcast === "here" ? "everyone active in " : "all " + n + " members of ") + channelLabel(t.ch) + ".", "Send")
-    : Promise.resolve(true);
+    : grpReach > 10
+      ? confirmDialog("Notify " + grpReach + " people?", grpMentions.map(function (g) { return "@" + g.handle; }).join(", ") +
+          " notifies " + grpReach + " people in " + channelLabel(t.ch) + ".", "Send")
+      : Promise.resolve(true);
 
   confirmed.then(function (ok) {
     if (!ok) return;
@@ -5489,7 +5520,7 @@ var adminTab = "users";
 var lastAdminState = null;
 var smtpDraft = null;
 var oidcDraft = null;
-var ADMIN_TABS = [["users", "Users"], ["bots", "Bots"], ["channels", "Channels"], ["reports", "Reports"], ["storage", "Storage"], ["backups", "Backups"], ["settings", "Settings"], ["audit", "Audit log"]];
+var ADMIN_TABS = [["users", "Users"], ["bots", "Bots"], ["channels", "Channels"], ["reports", "Reports"], ["storage", "Storage"], ["backups", "Backups"], ["groups", "Groups"], ["settings", "Settings"], ["audit", "Audit log"]];
 
 function adminGet() {
   return fetch("/admin/state", { credentials: "same-origin", cache: "no-store" }).then(function (r) {
@@ -5526,6 +5557,7 @@ function adminBtn(act, label, data, danger) {
 }
 
 var ADMIN_VIEWS = {
+  groups: function () { return '<p class="modal-note">Groups give a team one handle to mention. Who can create them is set in Settings.</p>' + groupsListHTML(); },
   users: function (st) {
     var smtpOn = !!(st.smtp && st.smtp.configured);
     var humanUsers = (st.users || []).filter(function (u) { return !u.bot; });
@@ -5729,6 +5761,8 @@ var ADMIN_VIEWS = {
         [["off", "Multi-device allowed"], ["on", "Single session only"]]) +
       row("disposable_rooms", "Disposable rooms (/room)", "Ephemeral zero-storage blind-relay rooms that vanish when everyone leaves or someone clicks Burn.", s.disposableRooms || "members",
         [["members", "Members only"], ["anyone", "Anyone with link"], ["off", "Disabled"]]) +
+      row("groups", "User groups", "Who can create user groups (@team mentions). A group's creator and admins manage it.", s.groups || "admins",
+        [["admins", "Admins only"], ["everyone", "Everyone"]]) +
       row("broadcast", "@channel, @all, @here", "Whose mentions of everyone notify people.", s.broadcast,
         [["everyone", "Everyone"], ["admins", "Admins only"]]) +
       row("pinning", "Pinning messages", "Who can pin and unpin messages in public channels.", s.pinning || "everyone",
@@ -6720,6 +6754,142 @@ function renderRefs(card, plainText) {
       });
     });
   });
+}
+
+// ── User groups (1.3) ────────────────────────────────────────────────────────
+//
+// Public on the server (handle, name, members), like the people list. A
+// mention of a group is a mention of each member who is in the
+// conversation; the reader's browser decides, as for any mention.
+
+var GROUP_SVG =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><path d="M17 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 00-3-3.87"/><path d="M16 3.13a4 4 0 010 7.75"/></svg>';
+
+function setGroups(list) {
+  if (!window.HytteGroups) return;
+  S.groups = list.map(HytteGroups.normalize).filter(Boolean).sort(function (a, b) { return a.handle.localeCompare(b.handle); });
+  S.groupIndex = HytteGroups.index(S.groups);
+  S.myGroups = Object.create(null);
+  HytteGroups.mine(S.groups, S.me).forEach(function (h) { S.myGroups[h.toLowerCase()] = true; });
+}
+
+function groupByHandle(name) { return (S.groupIndex && S.groupIndex[String(name).toLowerCase()]) || null; }
+function groupByID(id) { return (S.groups || []).filter(function (g) { return g.id === id; })[0] || null; }
+function canCreateGroup() { return S.policy.groups === "everyone" || S.admin; }
+function canManageGroup(g) { return !!g && (S.admin || g.createdBy === S.me); }
+
+function onGroup(ev) {
+  var g = window.HytteGroups && HytteGroups.normalize(ev.group);
+  if (!g) return;
+  setGroups((S.groups || []).filter(function (x) { return x.id !== g.id; }).concat([g]));
+  groupsChanged();
+}
+
+function onGroupRemoved(ev) {
+  setGroups((S.groups || []).filter(function (x) { return x.id !== ev.id; }));
+  groupsChanged();
+}
+
+// groupsChanged refreshes an open groups list (dialog or admin tab).
+function groupsChanged() {
+  var box = document.querySelector("#dialog-body .groups-list");
+  if (box) box.outerHTML = groupsListHTML();
+}
+
+function groupCountLabel(n, mine) {
+  if (!mine) return n + (n === 1 ? " member" : " members");
+  return n === 1 ? "just you" : "you + " + (n - 1) + (n === 2 ? " other" : " others");
+}
+
+function groupsListHTML() {
+  var gs = S.groups || [];
+  var rows = gs.length
+    ? gs.map(function (g) {
+      var mine = S.myGroups[g.handle.toLowerCase()];
+      return '<button type="button" class="group-row" data-act="group-card" data-id="' + g.id + '">' +
+        '<span class="group-icon">' + GROUP_SVG + "</span>" +
+        '<span class="group-row-main"><b>@' + esc(g.handle) + "</b> " + esc(g.name) +
+        (g.description ? '<small class="group-row-desc">' + esc(g.description) + "</small>" : "") + "</span>" +
+        '<span class="group-row-count">' + groupCountLabel(g.members.length, mine) + "</span></button>";
+    }).join("")
+    : '<p class="modal-note">No user groups yet. A group gets a handle like <b>@backend</b> that mentions all its members at once.</p>';
+  var foot = canCreateGroup()
+    ? '<div class="groups-foot"><button type="button" class="btn btn-accent" data-act="new-group">New group</button></div>'
+    : '<p class="modal-note">Only admins can create user groups on this server.</p>';
+  return '<div class="groups-list">' + rows + foot + "</div>";
+}
+
+function openGroupsDialog() {
+  closeMenus();
+  dialog("User groups", groupsListHTML(), null);
+}
+
+function showGroupCard(id) {
+  var g = groupByID(id);
+  if (!g) return;
+  var member = !!S.myGroups[g.handle.toLowerCase()];
+  var people = g.members.length
+    ? '<div class="group-members">' + g.members.map(function (n) {
+      return '<button type="button" class="group-member" data-act="user-card" data-user="' + esc(n) + '">' +
+        avatarHTML(n, "avatar-xs") + presenceDot(n) + "<span>" + esc(displayName(n)) + "</span></button>";
+    }).join("") + "</div>"
+    : '<p class="modal-note">Nobody is in this group yet.</p>';
+  var acts = '<div class="user-card-actions">' +
+    (g.members.length ? '<button type="button" class="btn" data-act="mention-group" data-handle="' + esc(g.handle) + '">Mention</button>' : "") +
+    (member ? '<button type="button" class="btn" data-act="leave-group" data-id="' + g.id + '">Leave</button>' : "") +
+    (canManageGroup(g)
+      ? '<button type="button" class="btn danger" data-act="delete-group" data-id="' + g.id + '">Delete</button>' +
+        '<button type="button" class="btn btn-accent" data-act="edit-group" data-id="' + g.id + '">Edit</button>'
+      : "") + "</div>";
+  var html = '<div class="group-card"><span class="group-icon group-icon-lg">' + GROUP_SVG + "</span>" +
+    '<div><div class="user-card-name">' + esc(g.name) + '</div><div class="auth-mono">@' + esc(g.handle) + "</div></div></div>" +
+    (g.description ? '<p class="group-desc">' + esc(g.description) + "</p>" : "") +
+    '<p class="modal-note">' + g.members.length + (g.members.length === 1 ? " member" : " members") +
+    (g.createdBy ? " · created by " + esc(displayName(g.createdBy)) : "") +
+    ". Mentioning @" + esc(g.handle) + " notifies its members who are in the conversation.</p>" + people + acts;
+  dialog(g.name, html, null);
+  paintAvatars($("dialog-body"));
+}
+
+// editGroup creates (id 0) or edits a group.
+function editGroup(id) {
+  var g = id ? groupByID(id) : null;
+  if (id && !g) return;
+  var people = Array.from(S.users.keys()).sort(function (a, b) { return displayName(a).localeCompare(displayName(b)); });
+  var html = (g ? "" : '<label class="auth-field"><span>Handle</span><input class="auth-input" name="handle" maxlength="32" placeholder="backend" autocomplete="off" spellcheck="false"></label>') +
+    '<label class="auth-field"><span>Name</span><input class="auth-input" name="name" maxlength="64" placeholder="Backend team" value="' + esc(g ? g.name : "") + '"></label>' +
+    '<label class="auth-field"><span>Description (optional)</span><input class="auth-input" name="description" maxlength="250" value="' + esc(g ? g.description : "") + '"></label>' +
+    '<div class="auth-field"><span>Members</span>' + peopleChecklist(people, g ? g.members : [S.me], "member") + "</div>";
+  dialog(g ? "Edit @" + g.handle : "New user group", html, g ? "Save" : "Create group").then(function (f) {
+    if (!f) return;
+    var name = f.name.value.trim(), description = f.description.value.trim();
+    var members = checkedValues(f, "member");
+    if (!name) return toast("Give the group a name", "warn");
+    if (!g) {
+      var handle = f.handle.value.trim().replace(/^@/, "");
+      var bad = HytteGroups.checkHandle(handle, function (h) { return !!knownMention(h) || !!groupByHandle(h); });
+      if (bad) return toast(bad, "warn");
+      wsSend("createGroup", { handle: handle, name: name, description: description, members: members });
+      return;
+    }
+    if (name !== g.name || description !== g.description) wsSend("updateGroup", { id: g.id, name: name, description: description });
+    var diff = HytteGroups.memberDiff(g.members, members);
+    if (diff.add.length || diff.remove.length) wsSend("groupMembers", { id: g.id, add: diff.add, remove: diff.remove });
+  });
+  paintAvatars($("dialog-body"));
+  var hi = document.querySelector('#dialog-body input[name="handle"]');
+  if (hi) hi.focus();
+}
+
+function mentionGroup(handle) {
+  closeModals();
+  var comp = $("composer-main") && $("composer-main").querySelector(".composer");
+  comp = comp && comp._composer;
+  if (!comp) return;
+  var v = comp.input.value;
+  comp.input.value = v + (v && !/\s$/.test(v) ? " " : "") + "@" + handle + " ";
+  autosize(comp.input);
+  comp.input.focus();
 }
 
 // ── Scheduled send (1.3) ─────────────────────────────────────────────────────
@@ -11024,6 +11194,23 @@ var ACTIONS = {
   "new-dm": function () { openCreate("dm"); },
   "dm-user": function (el) { closeModals(); dmUser(el.dataset.user); },
   "user-card": function (el) { showUserCard(el.dataset.user); },
+  "open-groups": openGroupsDialog,
+  "group-card": function (el) { showGroupCard(Number(el.dataset.id)); },
+  "new-group": function () { editGroup(0); },
+  "edit-group": function (el) { editGroup(Number(el.dataset.id)); },
+  "mention-group": function (el) { mentionGroup(el.dataset.handle); },
+  "leave-group": function (el) {
+    var g = groupByID(Number(el.dataset.id));
+    if (!g) return;
+    confirmDialog("Leave @" + g.handle + "?", "Mentions of @" + g.handle + " won't notify you any more.", "Leave")
+      .then(function (ok) { if (ok) wsSend("groupMembers", { id: g.id, remove: [S.me] }); });
+  },
+  "delete-group": function (el) {
+    var g = groupByID(Number(el.dataset.id));
+    if (!g) return;
+    confirmDialog("Delete @" + g.handle + "?", "Mentions of @" + g.handle + " stop notifying anyone. Messages stay as they are.", "Delete")
+      .then(function (ok) { if (ok) wsSend("deleteGroup", { id: g.id }); });
+  },
   "recovery-key": newRecoveryKey,
   profile: openProfile,
   "verify-dm": function () { var p = dmPeer(currentChannel()); if (p) verifyUser(p); },

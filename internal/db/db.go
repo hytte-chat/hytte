@@ -464,6 +464,32 @@ var migrations = []string{
 	 );
 	 CREATE INDEX scheduled_due ON scheduled_messages(status, send_at);
 	 CREATE INDEX scheduled_user ON scheduled_messages(user_id);`,
+	// 29: user groups (1.3): @handle mentions that reach a team. Handles
+	// share the namespace with usernames (case-insensitive), enforced
+	// here in both directions so every way of creating an account obeys it.
+	`CREATE TABLE user_groups (
+		id          INTEGER PRIMARY KEY,
+		handle      TEXT    NOT NULL UNIQUE COLLATE NOCASE,
+		name        TEXT    NOT NULL,
+		description TEXT    NOT NULL DEFAULT '',
+		created_by  INTEGER REFERENCES users(id) ON DELETE SET NULL,
+		created_at  INTEGER NOT NULL
+	 );
+	 CREATE TABLE user_group_members (
+		group_id INTEGER NOT NULL REFERENCES user_groups(id) ON DELETE CASCADE,
+		user_id  INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		PRIMARY KEY (group_id, user_id)
+	 );
+	 CREATE INDEX user_group_members_user ON user_group_members(user_id);
+	 CREATE TRIGGER user_groups_handle_free BEFORE INSERT ON user_groups
+	 WHEN EXISTS (SELECT 1 FROM users WHERE username = NEW.handle)
+	 BEGIN SELECT RAISE(ABORT, 'UNIQUE constraint failed: user_groups.handle (username)'); END;
+	 CREATE TRIGGER users_name_not_group BEFORE INSERT ON users
+	 WHEN EXISTS (SELECT 1 FROM user_groups WHERE handle = NEW.username)
+	 BEGIN SELECT RAISE(ABORT, 'UNIQUE constraint failed: users.username (group)'); END;
+	 CREATE TRIGGER users_rename_not_group BEFORE UPDATE OF username ON users
+	 WHEN EXISTS (SELECT 1 FROM user_groups WHERE handle = NEW.username)
+	 BEGIN SELECT RAISE(ABORT, 'UNIQUE constraint failed: users.username (group)'); END;`,
 }
 
 // LegacySuffix is appended to a pre-E2E-v2 database (and its uploads

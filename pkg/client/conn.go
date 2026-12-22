@@ -455,6 +455,9 @@ func (c *Client) dispatch(typ string, data []byte) {
 		}
 		c.mu.Unlock()
 
+	case "group", "groupRemoved":
+		c.onGroupEvent(typ, data)
+
 	case "scheduledItem", "scheduledRemoved":
 		c.onScheduled(typ, data)
 
@@ -505,6 +508,9 @@ func (c *Client) onHello(ev helloEvent) {
 	}
 	st.addWrapped(ev.Keys)
 	st.requests = ev.Requests
+	for _, g := range ev.Groups {
+		st.groups[g.ID] = g
+	}
 	c.st = st
 	ready := c.ready
 	c.mu.Unlock()
