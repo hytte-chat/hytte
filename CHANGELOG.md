@@ -8,6 +8,8 @@ automatically.
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-22
+
 ### Added
 - **Quote-replies (web):** **Quote reply** on any message puts it above your reply. Readers see the quoted message itself, loaded from the conversation, so a quote can't misrepresent what someone wrote; the excerpt the sender embedded is only shown, marked as such, when the original was deleted. In conversations with disappearing messages no excerpt is embedded.
 - **Forwarding (web):** **Forward** sends a message, with an optional comment, to another conversation. The text is encrypted again and files are decrypted and uploaded again under new keys, so the copy shares nothing with the original. The copy says who wrote it originally, as stated by the forwarder (the original signature can't be checked in another conversation). Mentions in a forward don't notify anyone again. Messages in conversations with disappearing messages, polls and messages whose sender couldn't be verified can't be forwarded.
