@@ -419,7 +419,7 @@ func runServerOnce(cfg Config, tunnelHost *atomic.Value, tunnelStarted *bool) (*
 		return emailURL(r, "/auth/verify-email#"+token)
 	})
 	emojiRoutes(mux, auth, database, emojiDir, hub.BroadcastCustomEmoji)
-	botRoutes(mux, auth, database, hub.UserChanged)
+	botRoutes(mux, auth, database, hub.UserChanged, hub.BotCommandsChanged)
 	notifyRoutes(mux, &notifyHandlers{auth: auth, db: database, chat: ch, vapid: vapid, changed: hub.SendUser})
 
 	var embeddedTURN *turn.Server
@@ -540,6 +540,23 @@ func runServerOnce(cfg Config, tunnelHost *atomic.Value, tunnelStarted *bool) (*
 				return
 			case <-t.C:
 				sweep()
+			}
+		}
+	}()
+
+	// Scheduled messages (1.3): post what is due every 15 seconds.
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		hub.SendScheduled(time.Now())
+		t := time.NewTicker(15 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-runCtx.Done():
+				return
+			case <-t.C:
+				hub.SendScheduled(time.Now())
 			}
 		}
 	}()

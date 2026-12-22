@@ -68,7 +68,8 @@ func bearerBotToken(r *http.Request) (string, bool) {
 }
 
 // botRoutes registers the bot self-service identity endpoints (/bot/me, /bot/keys).
-func botRoutes(mux *http.ServeMux, auth *authHandlers, database *db.DB, onKeysChanged func(userID int64)) {
+// onCommandsChanged (may be nil) announces a bot's new command list.
+func botRoutes(mux *http.ServeMux, auth *authHandlers, database *db.DB, onKeysChanged func(userID int64), onCommandsChanged func(bot string, cmds []db.BotCommand)) {
 	requireBot := func(next func(w http.ResponseWriter, r *http.Request, s db.Session)) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			s, _, ok := auth.currentSession(r)
@@ -138,6 +139,40 @@ func botRoutes(mux *http.ServeMux, auth *authHandlers, database *db.DB, onKeysCh
 			"keyId":    keyID,
 			"changed":  changed,
 		})
+	}))
+
+	// Slash commands (1.3): the bot's full list, replaced on every PUT.
+	mux.HandleFunc("GET /bot/commands", requireBot(func(w http.ResponseWriter, r *http.Request, s db.Session) {
+		cmds, err := database.BotCommandsOf(s.ID)
+		if err != nil {
+			jsonError(w, http.StatusInternalServerError, "failed to read commands")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"commands": cmds})
+	}))
+	mux.HandleFunc("PUT /bot/commands", requireBot(func(w http.ResponseWriter, r *http.Request, s db.Session) {
+		if !auth.rateLimitIP(w, r, "bot-commands", 20, 10) {
+			return
+		}
+		var in struct {
+			Commands []db.BotCommand `json:"commands"`
+		}
+		if !readJSON(w, r, &in) {
+			return
+		}
+		cmds, err := database.SetBotCommands(s.ID, in.Commands)
+		if err != nil {
+			if errors.Is(err, db.ErrBadBotCommand) || errors.Is(err, db.ErrTooManyBotCommands) {
+				jsonError(w, http.StatusBadRequest, err.Error())
+			} else {
+				jsonError(w, http.StatusInternalServerError, "failed to save commands")
+			}
+			return
+		}
+		if onCommandsChanged != nil {
+			onCommandsChanged(s.Username, cmds)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"commands": cmds})
 	}))
 }
 

@@ -436,6 +436,70 @@ var migrations = []string{
 	// 26: how each session signed in (M-2): 'local' (password), 'oidc'
 	// (SSO) or 'passkey'. --oidc-trust-idp-mfa only applies to 'oidc'.
 	`ALTER TABLE sessions ADD COLUMN auth_method TEXT NOT NULL DEFAULT 'local';`,
+	// 27: per-user client preferences (sidebar sections and favourites,
+	// 1.3), sealed in the browser to the user's own identity key ("S1:…").
+	// The server sees only their size and when they change. version is a
+	// compare-and-swap counter so two devices can't overwrite each other.
+	`CREATE TABLE user_prefs (
+		user_id    INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+		data       TEXT    NOT NULL,
+		version    INTEGER NOT NULL,
+		updated_at INTEGER NOT NULL
+	 );`,
+	// 28: scheduled messages (1.3). content is a normal v3 envelope,
+	// encrypted when it was scheduled; the server posts it at send_at after
+	// checking membership and the key again. status 'pending' waits,
+	// 'reencrypt' waits for the sender's browser to re-encrypt it for a new
+	// conversation key, 'failed' can't be sent (error says why).
+	`CREATE TABLE scheduled_messages (
+		id         INTEGER PRIMARY KEY,
+		user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+		parent_id  INTEGER NOT NULL DEFAULT 0,
+		content    TEXT    NOT NULL,
+		send_at    INTEGER NOT NULL,
+		created_at INTEGER NOT NULL,
+		status     TEXT    NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'reencrypt', 'failed')),
+		error      TEXT    NOT NULL DEFAULT ''
+	 );
+	 CREATE INDEX scheduled_due ON scheduled_messages(status, send_at);
+	 CREATE INDEX scheduled_user ON scheduled_messages(user_id);`,
+	// 29: user groups (1.3): @handle mentions that reach a team. Handles
+	// share the namespace with usernames (case-insensitive), enforced
+	// here in both directions so every way of creating an account obeys it.
+	`CREATE TABLE user_groups (
+		id          INTEGER PRIMARY KEY,
+		handle      TEXT    NOT NULL UNIQUE COLLATE NOCASE,
+		name        TEXT    NOT NULL,
+		description TEXT    NOT NULL DEFAULT '',
+		created_by  INTEGER REFERENCES users(id) ON DELETE SET NULL,
+		created_at  INTEGER NOT NULL
+	 );
+	 CREATE TABLE user_group_members (
+		group_id INTEGER NOT NULL REFERENCES user_groups(id) ON DELETE CASCADE,
+		user_id  INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		PRIMARY KEY (group_id, user_id)
+	 );
+	 CREATE INDEX user_group_members_user ON user_group_members(user_id);
+	 CREATE TRIGGER user_groups_handle_free BEFORE INSERT ON user_groups
+	 WHEN EXISTS (SELECT 1 FROM users WHERE username = NEW.handle)
+	 BEGIN SELECT RAISE(ABORT, 'UNIQUE constraint failed: user_groups.handle (username)'); END;
+	 CREATE TRIGGER users_name_not_group BEFORE INSERT ON users
+	 WHEN EXISTS (SELECT 1 FROM user_groups WHERE handle = NEW.username)
+	 BEGIN SELECT RAISE(ABORT, 'UNIQUE constraint failed: users.username (group)'); END;
+	 CREATE TRIGGER users_rename_not_group BEFORE UPDATE OF username ON users
+	 WHEN EXISTS (SELECT 1 FROM user_groups WHERE handle = NEW.username)
+	 BEGIN SELECT RAISE(ABORT, 'UNIQUE constraint failed: users.username (group)'); END;`,
+	// 30: bot slash commands (1.3). Public metadata, like a bot's name: the
+	// invocations themselves are sealed to the bot and never stored.
+	`CREATE TABLE bot_commands (
+		bot_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		name TEXT NOT NULL,
+		description TEXT NOT NULL DEFAULT '',
+		usage TEXT NOT NULL DEFAULT '',
+		position INTEGER NOT NULL DEFAULT 0,
+		PRIMARY KEY (bot_id, name)
+	)`,
 }
 
 // LegacySuffix is appended to a pre-E2E-v2 database (and its uploads

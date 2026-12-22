@@ -38,6 +38,9 @@ func seedDataDir(t *testing.T) (string, *db.DB) {
 	if _, err := database.AddMessage(db.GeneralID, 0, u.ID, "E2:test-ciphertext-1"); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := database.AddScheduled(u.ID, db.GeneralID, 0, "E2:test-scheduled-1", time.Now().Add(time.Hour).UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
 	uploadName := "0123456789abcdef0123456789abcdef"
 	uploadBytes := []byte("encrypted-upload-payload")
 	if err := os.WriteFile(filepath.Join(dataDir, "uploads", uploadName), uploadBytes, 0o600); err != nil {
@@ -143,6 +146,10 @@ func TestHotBackupAndRestoreRoundTrip(t *testing.T) {
 	}
 	if msgs != 1 || totalBytes != int64(len("encrypted-upload-payload")) || u.Username != "alice" {
 		t.Errorf("restored counts: msgs=%d bytes=%d user=%q", msgs, totalBytes, u.Username)
+	}
+	// Scheduled messages (1.3) are part of the backup.
+	if sched, err := restoredDB.ListScheduled(u.ID); err != nil || len(sched) != 1 || sched[0].Content != "E2:test-scheduled-1" {
+		t.Errorf("restored scheduled messages: %+v %v", sched, err)
 	}
 }
 

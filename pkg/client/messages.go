@@ -21,8 +21,9 @@ import (
 )
 
 type sendResult struct {
-	msg *Message
-	err error
+	msg   *Message
+	sched *Scheduled
+	err   error
 }
 
 // open decrypts a wire message, mirroring openMessage in app.js: the
@@ -66,6 +67,16 @@ func (c *Client) open(w wireMessage) *Message {
 			m.Verified = false
 		}
 		c.mu.Unlock()
+	}
+	m.Quote, m.Forward = cleanQuote(dm.Payload.Quote), cleanForward(dm.Payload.Forward)
+	// Buttons only from verified bot messages within the limits.
+	if ui := dm.Payload.UI; ui != nil && m.Verified && ui.Valid() {
+		c.mu.Lock()
+		u := c.st.users[w.Author]
+		c.mu.Unlock()
+		if u != nil && u.Bot {
+			m.UI = ui
+		}
 	}
 	for tag, r := range w.Reactions {
 		m.Reactions = append(m.Reactions, Reaction{Tag: tag, Users: r.Users, Emoji: c.reactionEmoji(w.Channel, env.E, w.ID, r.Enc, tag)})
@@ -166,8 +177,18 @@ func (c *Client) post(ctx context.Context, typ string, channel int64, parent int
 }
 
 // Edit replaces the text of one of this account's messages, keeping its
-// attachments (and envelope UUID, with the next sequence number).
+// attachments, poll and buttons (and envelope UUID, with the next sequence
+// number).
 func (c *Client) Edit(ctx context.Context, m *Message, text string) error {
+	if m == nil || m.Err != nil {
+		return errors.New("can only edit a decrypted message")
+	}
+	return c.EditPayload(ctx, m, e2e.MessagePayload{Text: text, Attachments: m.Attachments, Poll: m.Poll, UI: m.UI, Quote: m.Quote})
+}
+
+// EditPayload replaces one of this account's messages with p (a bot
+// updating its buttons, for example).
+func (c *Client) EditPayload(ctx context.Context, m *Message, p e2e.MessagePayload) error {
 	if m == nil || m.Err != nil {
 		return errors.New("can only edit a decrypted message")
 	}
@@ -179,7 +200,6 @@ func (c *Client) Edit(ctx context.Context, m *Message, text string) error {
 	if err != nil {
 		return err
 	}
-	p := e2e.MessagePayload{Text: text, Attachments: m.Attachments, Poll: m.Poll}
 	if p.Attachments == nil {
 		p.Attachments = []e2e.Attachment{}
 	}

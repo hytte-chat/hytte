@@ -39,6 +39,8 @@ type Hub struct {
 	giphyKey string
 	limiter  *wsLimiter
 	huddles  *huddleRegistry
+	// schedMu serializes SendScheduled.
+	schedMu sync.Mutex
 	// OnPost, when set before Run, learns about every new message (push
 	// notifications). It must not block.
 	OnPost func(authorID int64, m chat.Message, ch chat.Channel)

@@ -195,7 +195,7 @@ func (d *DB) CreateOIDCUser(preferred, email, fullName string, emailVerified, gr
 	username := base
 	for suffix := 2; suffix < 1000; suffix++ {
 		var exists bool
-		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM users WHERE username = ?)`, username).Scan(&exists); err != nil {
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM users WHERE username = ?) OR EXISTS(SELECT 1 FROM user_groups WHERE handle = ?)`, username, username).Scan(&exists); err != nil {
 			return User{}, err
 		}
 		if !exists {

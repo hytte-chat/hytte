@@ -160,7 +160,13 @@ type Message struct {
 	Attachments []e2e.Attachment
 	Poll        *e2e.PollPayload
 	PollState   *PollState
-	Reactions   []Reaction
+	// UI is a bot message's buttons and select (1.3): set only for
+	// verified messages from bot accounts.
+	UI *e2e.UI
+	// Quote is set for a quote-reply, Forward for a forwarded message (1.3).
+	Quote     *e2e.Quote
+	Forward   *e2e.Forward
+	Reactions []Reaction
 	// Err is set when the message can't be read: ErrNoKey or a decryption error.
 	Err error
 }
@@ -174,6 +180,9 @@ type helloEvent struct {
 	Keys     []wrappedKey `json:"keys"`
 	Requests []keyRequest `json:"requests"`
 	Admin    bool         `json:"admin"`
+	Groups   []Group      `json:"groups"`
+	// BotCommands: each bot's slash commands (1.3).
+	BotCommands map[string][]BotCommand `json:"botCommands"`
 }
 
 // state is the client's view of the server, guarded by Client.mu.
@@ -196,6 +205,8 @@ type state struct {
 	seenClock        int64               // insertion counter for evicting the oldest
 	rotating         map[int64]time.Time
 	sharing          map[string]time.Time
+	groups           map[int64]Group
+	botCommands      map[string][]BotCommand
 }
 
 type keyOwner struct {
@@ -225,6 +236,9 @@ func newState() *state {
 		seen:     map[string]seenUUID{},
 		rotating: map[int64]time.Time{},
 		sharing:  map[string]time.Time{},
+		groups:   map[int64]Group{},
+
+		botCommands: map[string][]BotCommand{},
 	}
 }
 

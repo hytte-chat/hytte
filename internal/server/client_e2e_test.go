@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -27,6 +28,7 @@ type recorder struct {
 func (r *recorder) handlers() client.Handlers {
 	return client.Handlers{
 		Message:  func(m *client.Message) { r.mu.Lock(); r.msgs = append(r.msgs, m); r.mu.Unlock() },
+		Edit:     func(m *client.Message) { r.mu.Lock(); r.msgs = append(r.msgs, m); r.mu.Unlock() },
 		Reaction: func(m *client.Message) { r.mu.Lock(); r.reac = append(r.reac, m); r.mu.Unlock() },
 		PollUpdate: func(_ int64, id int, st *client.PollState) {
 			r.mu.Lock()
@@ -103,6 +105,9 @@ func TestGoClientEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := database.CreateGroup("release", "Release crew", "", alice.ID, []int64{alice.ID}); err != nil {
+		t.Fatal(err)
+	}
 	database.Close()
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -160,6 +165,11 @@ func TestGoClientEndToEnd(t *testing.T) {
 	}
 	if err := ci.WaitReady(ctx); err != nil {
 		t.Fatal(err)
+	}
+
+	// User groups (1.3) arrive in hello.
+	if g, ok := ci.Group("RELEASE"); !ok || g.Name != "Release crew" || len(g.Members) != 1 || g.Members[0] != "alice" {
+		t.Fatalf("group = %+v %v", g, ok)
 	}
 
 	// Bots only see the conversations they were added to.
@@ -272,6 +282,222 @@ func TestGoClientEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Scheduled send: due now, so the server posts it right away; one an
+	// hour ahead waits and can be cancelled.
+	sch, err := ci.Schedule(ctx, deploys.ID, 0, "Nightly build starting", time.Now())
+	if err != nil || sch.ID == 0 || sch.Status != "pending" {
+		t.Fatalf("schedule: %+v %v", sch, err)
+	}
+	eventually(t, "alice receives the scheduled message", func() bool {
+		return aliceEv.find(func(m *client.Message) bool {
+			return m.Text == "Nightly build starting" && m.Author == "ci" && m.Verified
+		}, false) != nil
+	})
+	later, err := ci.Schedule(ctx, deploys.ID, 0, "never", time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatalf("schedule later: %v", err)
+	}
+	if err := ci.CancelScheduled(ctx, later.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ci.Schedule(ctx, deploys.ID, 0, "too late", time.Now().Add(-time.Hour)); err == nil {
+		t.Fatal("scheduled in the past")
+	}
+	soon, err := ci.Schedule(ctx, deploys.ID, 0, "check the list", time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	list, err := ci.ListScheduled(ctx)
+	if err != nil || len(list) != 1 || list[0].ID != soon.ID || list[0].Text != "check the list" {
+		t.Fatalf("list scheduled: %+v %v", list, err)
+	}
+	// Edit and reschedule (1.3): the text is encrypted again, the time moves.
+	edited, err := ci.EditScheduled(ctx, list[0], "check the new list")
+	if err != nil || edited.ID != soon.ID {
+		t.Fatalf("edit scheduled: %+v %v", edited, err)
+	}
+	at := time.Now().Add(3 * time.Hour).Truncate(time.Millisecond)
+	if err := ci.RescheduleMessage(ctx, soon.ID, at); err != nil {
+		t.Fatal(err)
+	}
+	list, err = ci.ListScheduled(ctx)
+	if err != nil || len(list) != 1 || list[0].Text != "check the new list" || !list[0].SendAt.Equal(at) || !list[0].Editable {
+		t.Fatalf("after edit/reschedule: %+v %v", list, err)
+	}
+	if _, err := ci.EditScheduled(ctx, &client.Scheduled{ID: soon.ID}, "x"); err != client.ErrNotEditable {
+		t.Fatalf("edit without opening it: %v", err)
+	}
+	if err := ci.CancelScheduled(ctx, soon.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Sidebar layout (1.3) from two devices of one account: a save that
+	// loses the race is replayed on the other device's version.
+	ctx2, stop2 := context.WithCancel(ctx)
+	defer stop2()
+	ac2, err := client.New(client.Config{Server: base, Session: ac.Session()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go ac2.Run(ctx2)
+	if err := ac2.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	work := client.NewSectionID()
+	if _, err := ac.UpdateSidebar(ctx, client.AddSection(work, "Work"), client.PlaceChannel(deploys.ID, work)); err != nil {
+		t.Fatal(err)
+	}
+	// Both devices save at once; every change must survive.
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for i := 0; i < 4; i++ {
+		for k, dev := range []*client.Client{ac, ac2} {
+			wg.Add(1)
+			go func(dev *client.Client, ch int64) {
+				defer wg.Done()
+				_, err := dev.UpdateSidebar(ctx, client.PlaceChannel(ch, client.FavouritesSection))
+				errs <- err
+			}(dev, int64(100+i*2+k))
+		}
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, dev := range []*client.Client{ac, ac2} {
+		p, err := dev.SidebarPrefs(ctx)
+		if err != nil || p.SectionOf(deploys.ID) != work || len(p.Favourites()) != 8 {
+			t.Fatalf("merged layout: %+v %v", p, err)
+		}
+	}
+	stop2()
+
+	// Quote-replies, forwards and voice messages (1.3) survive the round trip.
+	if _, err := ac.SendQuote(ctx, deploys.ID, 0, "nice", sent); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the bot reads the quote", func() bool {
+		return ciEv.find(func(m *client.Message) bool {
+			return m.Text == "nice" && m.Quote != nil && m.Quote.ID == sent.ID && m.Quote.A == "ci" && strings.HasPrefix(m.Quote.X, "Deployed v2.4")
+		}, false) != nil
+	})
+	voice := e2e.Attachment{URL: fm.Attachments[0].URL, Key: fm.Attachments[0].Key, Name: "voice.webm", Type: "audio/webm", Size: 10, Voice: &e2e.VoiceMeta{D: 4.2}}
+	if _, err := ci.SendPayload(ctx, deploys.ID, 0, e2e.MessagePayload{
+		Text: "Forwarded from @alice", Attachments: []e2e.Attachment{voice},
+		Forward: &e2e.Forward{A: "alice", T: "original words", From: "#general", C: "fyi"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "alice reads the forward with a voice message", func() bool {
+		return aliceEv.find(func(m *client.Message) bool {
+			return m.Forward != nil && m.Forward.T == "original words" && m.Forward.C == "fyi" &&
+				len(m.Attachments) == 1 && m.Attachments[0].Voice != nil && m.Attachments[0].Voice.D == 4.2
+		}, false) != nil
+	})
+
+	// Slash commands and buttons (1.3): the bot registers /deploy; alice
+	// sees it, runs it, gets an ephemeral reply and a public message with
+	// buttons, clicks Approve, and the bot updates its message.
+	if _, err := ci.RegisterCommands(ctx, []client.BotCommand{{Name: "Bad Name"}}); err == nil {
+		t.Fatal("bad command name accepted")
+	}
+	if _, err := ci.RegisterCommands(ctx, []client.BotCommand{{Name: "deploy", Description: "Deploy a build", Usage: "<env>"}}); err != nil {
+		t.Fatalf("register commands: %v", err)
+	}
+	eventually(t, "alice learns ci's commands", func() bool {
+		cmds := ac.BotCommands()["ci"]
+		return len(cmds) == 1 && cmds[0].Name == "deploy" && cmds[0].Usage == "<env>"
+	})
+	if bots := ac.BotsIn(deploys.ID); len(bots) != 2 || bots[0] != "ci" {
+		t.Fatalf("bots in #deploys = %v", bots)
+	}
+	if bots := ac.BotsIn(db.GeneralID); len(bots) != 0 {
+		t.Fatalf("bots in #general = %v", bots)
+	}
+	var (
+		emu        sync.Mutex
+		ephemerals []*client.Ephemeral
+		invoked    []*client.CommandCtx
+		clicked    []*client.InteractionCtx
+	)
+	approve := &e2e.UI{Buttons: []e2e.UIButton{{ID: "approve", Label: "Approve", Style: "primary"}, {ID: "deny", Label: "Deny", Style: "danger", Confirm: "Really deny?"}}}
+	ch := ciEv.handlers()
+	ch.Command = func(x *client.CommandCtx) {
+		emu.Lock()
+		invoked = append(invoked, x)
+		emu.Unlock()
+		if err := x.Respond(ctx, "Deploying "+x.Args+"…", true); err != nil {
+			t.Errorf("ephemeral: %v", err)
+		}
+		if _, err := x.Reply(ctx, e2e.MessagePayload{Text: "Deploy " + x.Args + " requested by @" + x.Invoker, UI: approve}); err != nil {
+			t.Errorf("reply with buttons: %v", err)
+		}
+	}
+	ch.Interaction = func(x *client.InteractionCtx) {
+		emu.Lock()
+		clicked = append(clicked, x)
+		emu.Unlock()
+		if err := x.Update(ctx, "✅ Approved by @"+x.Invoker, nil); err != nil {
+			t.Errorf("update: %v", err)
+		}
+	}
+	ci.Handle(ch)
+	ah := aliceEv.handlers()
+	ah.Ephemeral = func(e *client.Ephemeral) {
+		emu.Lock()
+		ephemerals = append(ephemerals, e)
+		emu.Unlock()
+	}
+	ac.Handle(ah)
+	if err := ac.RunCommand(ctx, "ci", deploys.ID, 0, "/deploy", " prod "); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the bot answers alice's command", func() bool {
+		emu.Lock()
+		defer emu.Unlock()
+		return len(invoked) == 1 && len(ephemerals) == 1
+	})
+	if x := invoked[0]; x.Command != "deploy" || x.Args != "prod" || x.Invoker != "alice" || x.Channel != deploys.ID {
+		t.Fatalf("command ctx = %+v", x)
+	}
+	if e := ephemerals[0]; e.From != "ci" || e.Text != "Deploying prod…" || e.Channel != deploys.ID {
+		t.Fatalf("ephemeral = %+v", e)
+	}
+	var withUI *client.Message
+	eventually(t, "alice gets the message with buttons", func() bool {
+		withUI = aliceEv.find(func(m *client.Message) bool { return m.UI != nil && m.Author == "ci" }, false)
+		return withUI != nil
+	})
+	if len(withUI.UI.Buttons) != 2 || withUI.UI.Buttons[1].Confirm != "Really deny?" {
+		t.Fatalf("ui = %+v", withUI.UI)
+	}
+	if err := ac.Interact(ctx, got, "approve", ""); err != client.ErrNotBotUI {
+		t.Fatalf("click on a message without buttons: %v", err)
+	}
+	if err := ac.Interact(ctx, withUI, "approve", ""); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the bot updates its message", func() bool {
+		return aliceEv.find(func(m *client.Message) bool {
+			return m.ID == withUI.ID && m.Text == "✅ Approved by @alice" && m.UI == nil && m.Verified
+		}, false) != nil
+	})
+	if x := clicked[0]; x.Action != "approve" || x.Invoker != "alice" || x.Message != withUI.ID {
+		t.Fatalf("interaction ctx = %+v", x)
+	}
+	// Ephemeral replies aren't stored.
+	msgs, _, err := ac.History(ctx, deploys.ID, 0, 0, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range msgs {
+		if strings.Contains(m.Text, "Deploying prod") {
+			t.Fatalf("ephemeral reply stored: %+v", m)
+		}
+	}
 	// A revoked/garbage token is refused at connect without retry loops.
 	bad, _ := client.New(client.Config{Server: base, BotToken: client.BotTokenPrefix + "00", Identity: aliceID})
 	if err := bad.Run(ctx); err == nil {

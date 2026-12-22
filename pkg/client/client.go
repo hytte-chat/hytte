@@ -117,8 +117,16 @@ type Client struct {
 	ready    chan struct{} // closed on the first hello after (re)connect
 	waiters  map[string]chan json.RawMessage
 	sends    map[string]chan sendResult
+	nonces   map[string]time.Time // bot commands/clicks seen (replay guard)
 	seq      int
 	stopping bool
+
+	// Sidebar layout (prefs.go): newest sealed version seen; prefsSave
+	// serializes UpdateSidebar.
+	prefsData    string
+	prefsVersion int64
+	prefsKnown   bool
+	prefsSave    sync.Mutex
 
 	seenTimer *time.Timer
 	seenWrite sync.Mutex
@@ -420,11 +428,20 @@ func (c *Client) do(r *http.Request) (*http.Response, error) {
 }
 
 func (c *Client) postJSON(ctx context.Context, path string, in, out any, authed bool) (*http.Response, error) {
+	return c.sendJSON(ctx, http.MethodPost, path, in, out, authed)
+}
+
+// putJSON is an authenticated PUT.
+func (c *Client) putJSON(ctx context.Context, path string, in, out any) (*http.Response, error) {
+	return c.sendJSON(ctx, http.MethodPut, path, in, out, true)
+}
+
+func (c *Client) sendJSON(ctx context.Context, method, path string, in, out any, authed bool) (*http.Response, error) {
 	body, err := json.Marshal(in)
 	if err != nil {
 		return nil, err
 	}
-	r, err := http.NewRequestWithContext(ctx, http.MethodPost, c.url(path), bytes.NewReader(body))
+	r, err := http.NewRequestWithContext(ctx, method, c.url(path), bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}

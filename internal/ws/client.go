@@ -109,7 +109,11 @@ func (c *Client) fail(what string, err error) {
 		errors.Is(err, chat.ErrAdminsOnly), errors.Is(err, db.ErrBadReport),
 		errors.Is(err, chat.ErrTooLarge), errors.Is(err, db.ErrPollClosed), errors.Is(err, chat.ErrTooMany), errors.Is(err, chat.ErrBotVote),
 		errors.Is(err, db.ErrNotPoll), errors.Is(err, db.ErrBadProfile),
-		errors.Is(err, db.ErrBadRetention):
+		errors.Is(err, db.ErrBadRetention), errors.Is(err, db.ErrBadPrefs),
+		errors.Is(err, db.ErrTooManyScheduled), errors.Is(err, db.ErrBadSendAt),
+		errors.Is(err, db.ErrBadGroup), errors.Is(err, db.ErrGroupHandle), errors.Is(err, db.ErrGroupReserved),
+		errors.Is(err, db.ErrTooManyGroups), errors.Is(err, db.ErrGroupTooLarge), errors.Is(err, db.ErrGroupForbidden),
+		errors.Is(err, chat.ErrBotGroups):
 		msg = err.Error()
 	case errors.Is(err, db.ErrNotFound):
 		msg = what + ": not found"
@@ -161,13 +165,7 @@ func (c *Client) dispatchReadPump(packet Packet) {
 			c.failKeyed("Sending", in.Channel, err)
 			return
 		}
-		c.hub.send(event("chatMessage", m), audience(cha))
-		if root != nil {
-			c.hub.send(event("chatThread", *root), audience(cha))
-		}
-		if c.hub.OnPost != nil {
-			c.hub.OnPost(c.UserID, m, cha)
-		}
+		c.hub.posted(c.UserID, m, root, cha)
 
 	case "editMessage":
 		if !c.hub.limiter.allow(c.UserID, "msg", 60, 20) {
@@ -628,9 +626,10 @@ func (c *Client) dispatchReadPump(packet Packet) {
 			return
 		}
 		var in struct {
-			ID int `json:"id"`
+			ID  int    `json:"id"`
+			Tag string `json:"tag"` // echoed, to match concurrent requests (SDK)
 		}
-		if !decode(&in) || in.ID <= 0 {
+		if !decode(&in) || in.ID <= 0 || len(in.Tag) > 32 {
 			return
 		}
 		m, _, err := ch.GetMessage(c.UserID, in.ID)
@@ -639,14 +638,16 @@ func (c *Client) dispatchReadPump(packet Packet) {
 				Type        string `json:"type"`
 				ID          int    `json:"id"`
 				Unavailable bool   `json:"unavailable"`
-			}{"message", in.ID, true})
+				Tag         string `json:"tag,omitempty"`
+			}{"message", in.ID, true, in.Tag})
 			return
 		}
 		c.sendDirect(struct {
 			Type    string       `json:"type"`
 			ID      int          `json:"id"`
 			Message chat.Message `json:"message"`
-		}{"message", in.ID, m})
+			Tag     string       `json:"tag,omitempty"`
+		}{"message", in.ID, m, in.Tag})
 
 	case "messageContext":
 		// Fetches a window of messages around a permalink target (Phase 1.1).
@@ -869,13 +870,7 @@ func (c *Client) dispatchReadPump(packet Packet) {
 			c.failKeyed("Creating poll", in.Channel, err)
 			return
 		}
-		c.hub.send(event("chatMessage", m), audience(cha))
-		if root != nil {
-			c.hub.send(event("chatThread", *root), audience(cha))
-		}
-		if c.hub.OnPost != nil {
-			c.hub.OnPost(c.UserID, m, cha)
-		}
+		c.hub.posted(c.UserID, m, root, cha)
 
 	case "votePoll":
 		if !c.hub.limiter.allow(c.UserID, "react", 120, 30) {
@@ -951,7 +946,52 @@ func (c *Client) dispatchReadPump(packet Packet) {
 			StatusExpiresAt int64  `json:"statusExpiresAt,omitempty"`
 		}{"userStatus", c.Username, st.Emoji, st.Text, st.ExpiresAt}, nil)
 
+	case "getPrefs":
+		p, err := ch.Prefs(c.UserID)
+		if err != nil {
+			c.fail("Loading preferences", err)
+			return
+		}
+		c.sendDirect(prefsEvent{Type: "prefs", Data: p.Data, Version: p.Version})
+
+	case "setPrefs":
+		if !c.hub.limiter.allow(c.UserID, "prefs", 60, 20) {
+			c.sendError("saving preferences too quickly — slow down")
+			return
+		}
+		var in struct {
+			Data    string `json:"data"`
+			Version int64  `json:"version"`
+			RID     string `json:"rid"`
+		}
+		if !decode(&in) {
+			return
+		}
+		if len(in.RID) > 64 {
+			in.RID = ""
+		}
+		p, err := ch.SetPrefs(c.UserID, in.Data, in.Version)
+		if errors.Is(err, db.ErrPrefsConflict) {
+			c.sendDirect(prefsEvent{Type: "prefsConflict", Data: p.Data, Version: p.Version, RID: in.RID})
+			return
+		}
+		if err != nil {
+			c.fail("Saving preferences", err)
+			return
+		}
+		// Every tab of this user, this one included (it confirms by rid).
+		c.hub.SendUser(c.UserID, prefsEvent{Type: "prefs", Data: p.Data, Version: p.Version, RID: in.RID})
+
 	default:
+		if c.handleScheduledPacket(packet, decode) {
+			return
+		}
+		if c.handleGroupPacket(packet.Type, decode) {
+			return
+		}
+		if c.handleBotPacket(packet.Type, decode) {
+			return
+		}
 		if c.handleHuddlePacket(packet, decode) {
 			return
 		}
@@ -1093,26 +1133,36 @@ func (c *Client) hello() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	groups, err := ch.Groups()
+	if err != nil {
+		return nil, err
+	}
+	botCommands, err := ch.BotCommands()
+	if err != nil {
+		return nil, err
+	}
 	return json.Marshal(struct {
-		Type         string                  `json:"type"`
-		Me           string                  `json:"me"`
-		MeKey        int64                   `json:"meKey"`
-		Recovery     bool                    `json:"hasRecovery"`
-		LinkPreviews bool                    `json:"linkPreviews"`
-		PageSize     int                     `json:"pageSize"`
-		MaxGroup     int                     `json:"maxGroup"`
-		Channels     []chat.Channel          `json:"channels"`
-		Users        []userState             `json:"users"`
-		Keys         []db.WrappedKey         `json:"keys"`
-		Requests     []db.KeyRequest         `json:"requests"`
-		Admin        bool                    `json:"admin"`
-		Settings     policy                  `json:"settings"`
-		Reports      int                     `json:"reports,omitempty"`
-		Bookmarks    []int                   `json:"bookmarks,omitempty"`
-		CustomEmoji  []db.CustomEmoji        `json:"customEmoji,omitempty"`
-		Huddles      map[string][]HuddlePeer `json:"huddles,omitempty"`
+		Type         string                     `json:"type"`
+		Me           string                     `json:"me"`
+		MeKey        int64                      `json:"meKey"`
+		Recovery     bool                       `json:"hasRecovery"`
+		LinkPreviews bool                       `json:"linkPreviews"`
+		PageSize     int                        `json:"pageSize"`
+		MaxGroup     int                        `json:"maxGroup"`
+		Channels     []chat.Channel             `json:"channels"`
+		Users        []userState                `json:"users"`
+		Keys         []db.WrappedKey            `json:"keys"`
+		Requests     []db.KeyRequest            `json:"requests"`
+		Admin        bool                       `json:"admin"`
+		Settings     policy                     `json:"settings"`
+		Reports      int                        `json:"reports,omitempty"`
+		Bookmarks    []int                      `json:"bookmarks,omitempty"`
+		CustomEmoji  []db.CustomEmoji           `json:"customEmoji,omitempty"`
+		Huddles      map[string][]HuddlePeer    `json:"huddles,omitempty"`
+		Groups       []db.Group                 `json:"groups"`
+		BotCommands  map[string][]db.BotCommand `json:"botCommands"`
 	}{"hello", c.Username, account.KeyID, account.HasRecovery, account.LinkPreviews, 50, db.MaxGroup, channels, users, keys,
-		requests, flags.Admin, policyOf(settings), reports, bookmarks, customEmoji, c.hub.huddles.snapshotForChannels(channels)})
+		requests, flags.Admin, policyOf(settings), reports, bookmarks, customEmoji, c.hub.huddles.snapshotForChannels(channels), groups, botCommands})
 }
 
 // ServeWS will handle the socket connections for an authenticated user.
@@ -1167,6 +1217,7 @@ type policy struct {
 	Pinning         string `json:"pinning"`
 	CustomEmoji     string `json:"customEmoji"`
 	DisposableRooms string `json:"disposableRooms"`
+	Groups          string `json:"groups"`
 }
 
 func policyOf(s db.ServerSettings) policy {
@@ -1176,6 +1227,7 @@ func policyOf(s db.ServerSettings) policy {
 		Pinning:         s.Pinning,
 		CustomEmoji:     s.CustomEmoji,
 		DisposableRooms: s.DisposableRooms,
+		Groups:          s.Groups,
 	}
 }
 
@@ -1185,4 +1237,12 @@ func PolicyEvent(s db.ServerSettings) any {
 		Type     string `json:"type"`
 		Settings policy `json:"settings"`
 	}{"settings", policyOf(s)}
+}
+
+// prefsEvent carries a user's sealed preferences (only ever to that user).
+type prefsEvent struct {
+	Type    string `json:"type"`
+	Data    string `json:"data"`
+	Version int64  `json:"version"`
+	RID     string `json:"rid,omitempty"`
 }

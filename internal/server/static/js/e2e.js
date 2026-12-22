@@ -317,6 +317,70 @@ function openForSelf(myDH, myPub, keyId, purpose, sealed) {
   }).then(function (b) { return td.decode(b); });
 }
 
+// ── Sealed notes (1.3) ────────────────────────────────────────────────────
+//
+// A short message for one identity, signed by its sender, that the server
+// relays but can't read or forge (bot commands, button clicks, ephemeral
+// bot replies). Same format as pkg/e2e/sealto.go:
+//   "T1:" recipientKeyId ":" base64(ephemeralPub(32) || iv(12) || ct)
+// key = HKDF(X25519(eph, recipient), "hytte/sealto/v1|ctx|recipient|ephPub"),
+// plaintext {"k": senderKeyId, "b": body, "s": Ed25519 signature over
+// "hytte/sealto-sig/v1|ctx|recipient|sender|body"}.
+
+function sealInfo(context, recipientKeyId, ephPub) {
+  return "hytte/sealto/v1|" + context + "|" + recipientKeyId + "|" + ephPub;
+}
+
+function sealSigInput(context, recipientKeyId, senderKeyId, body) {
+  return te.encode("hytte/sealto-sig/v1|" + context + "|" + recipientKeyId + "|" + senderKeyId + "|" + body);
+}
+
+// sealTo(sender {sign, keyId}, recipientPubDH, recipientKeyId, context, body) -> "T1:…"
+function sealTo(sender, recipientPub, recipientKeyId, context, body) {
+  if (!sender || !(sender.keyId > 0) || !(recipientKeyId > 0)) return Promise.reject(new Error("bad sealed note"));
+  return subtle.generateKey({ name: "X25519" }, true, ["deriveBits"]).then(function (eph) {
+    return subtle.exportKey("raw", eph.publicKey).then(function (pubBuf) {
+      var ephPub = new Uint8Array(pubBuf);
+      var info = sealInfo(context, recipientKeyId, b64(ephPub));
+      return Promise.all([
+        sharedKey(eph.privateKey, recipientPub, info),
+        subtle.sign({ name: "Ed25519" }, sender.sign, sealSigInput(context, recipientKeyId, sender.keyId, body)),
+      ]).then(function (r) {
+        var plain = te.encode(JSON.stringify({ k: sender.keyId, b: body, s: b64(new Uint8Array(r[1])) }));
+        return seal(r[0], plain, info);
+      }).then(function (ct) { return "T1:" + recipientKeyId + ":" + b64(concat(ephPub, ct)); });
+    });
+  });
+}
+
+// openSealed(myDH, myKeyId, context, sealed) -> { senderKey, body, verify(signPub) -> Promise<bool> }.
+// Trust body only once verify resolves true for the sender's pinned key.
+function openSealed(myDH, myKeyId, context, sealed) {
+  var m = /^T1:(\d+):([A-Za-z0-9+/]+={0,2})$/.exec(typeof sealed === "string" && sealed.length <= 65536 ? sealed : "");
+  if (!m) return Promise.reject(new Error("not a sealed note"));
+  if (Number(m[1]) !== Number(myKeyId)) return Promise.reject(new Error("sealed for another key"));
+  var raw = unb64(m[2]);
+  if (raw.length < 32 + 12 + 16) return Promise.reject(new Error("not a sealed note"));
+  var ephPub = b64(raw.subarray(0, 32));
+  var info = sealInfo(context, myKeyId, ephPub);
+  return sharedKey(myDH, ephPub, info).then(function (k) {
+    return open(k, raw.subarray(32), info);
+  }).then(function (plain) {
+    var p = JSON.parse(td.decode(plain));
+    if (!p || !(p.k > 0) || typeof p.b !== "string" || typeof p.s !== "string") throw new Error("not a sealed note");
+    return {
+      senderKey: p.k,
+      body: p.b,
+      verify: function (signPub) {
+        if (!signPub) return Promise.resolve(false);
+        return subtle.importKey("raw", unb64(signPub), { name: "Ed25519" }, false, ["verify"]).then(function (pub) {
+          return subtle.verify({ name: "Ed25519" }, pub, unb64(p.s), sealSigInput(context, myKeyId, p.k, p.b));
+        }).catch(function () { return false; });
+      },
+    };
+  });
+}
+
 // ── Messages ──────────────────────────────────────────────────────────────
 
 function msgAAD(channel, epoch, parent, senderKey) {
@@ -485,6 +549,8 @@ var api = {
   prfWrapKey: prfWrapKey,
   sealForSelf: sealForSelf,
   openForSelf: openForSelf,
+  sealTo: sealTo,
+  openSealed: openSealed,
   // selfKey + sealBytes/openBytes: data only this identity can open (the
   // on-device search index, Phase 11).
   selfKey: selfKey,

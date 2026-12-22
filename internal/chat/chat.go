@@ -782,6 +782,15 @@ func (c *Chat) ListCustomEmoji() ([]db.CustomEmoji, error) {
 	return c.db.ListCustomEmoji()
 }
 
+// Prefs returns userID's sealed client preferences.
+func (c *Chat) Prefs(userID int64) (db.Prefs, error) { return c.db.GetPrefs(userID) }
+
+// SetPrefs stores userID's sealed client preferences if base is current
+// (db.ErrPrefsConflict with the stored ones otherwise).
+func (c *Chat) SetPrefs(userID int64, data string, base int64) (db.Prefs, error) {
+	return c.db.SetPrefs(userID, data, base)
+}
+
 // SetRetention configures disappearing-message retention for channelID (0 = off).
 // Public channels require admin; private channels require creator or admin;
 // DMs/groups allow any member.

@@ -383,6 +383,12 @@ func (h *notifyHandlers) message(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	authorName := m.Author
+	// User groups (1.3): the service worker counts @handle of a group the
+	// recipient is in as a mention.
+	groups, err := h.db.GroupHandlesOf(s.ID)
+	if err != nil {
+		groups = []string{}
+	}
 	// D10.3: with the broadcast setting on "admins", only admins'
 	// @channel/@all/@here notify.
 	broadcastOK := true
@@ -414,6 +420,7 @@ func (h *notifyHandlers) message(w http.ResponseWriter, r *http.Request) {
 		"message":     m,
 		"authorName":  authorName,
 		"broadcastOK": broadcastOK,
+		"groups":      groups,
 		"channel": map[string]any{
 			"id": ch.ID, "name": ch.Name, "kind": ch.Kind, "members": ch.Members,
 		},

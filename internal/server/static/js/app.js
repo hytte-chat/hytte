@@ -350,7 +350,8 @@ var S = {
   refCache: new Map(), // msgId -> Promise<{ message } | { unavailable: true }>
   refPending: new Map(), // msgId -> [resolve, ...]
   drafts: null,
-  activeDrawer: null,  // "pins" | "saved" | "activity" | null
+  activeDrawer: null,  // "pins" | "saved" | "activity" | "scheduled" | null
+  scheduled: new Map(), // id -> scheduled message (1.3)
   activityThreads: [],
   // Phase 2: custom server emoji & poll local vote tags
   customEmoji: new Map(), // name -> { name, url, createdBy, createdAt }
@@ -512,6 +513,15 @@ function wsSend(type, content) {
 
 var HANDLERS = {
   hello: onHello,
+  prefs: onPrefs,
+  prefsConflict: onPrefsConflict,
+  scheduledList: onScheduledList,
+  scheduledItem: onScheduledItem,
+  scheduledRemoved: onScheduledRemoved,
+  group: onGroup,
+  groupRemoved: onGroupRemoved,
+  botCommands: onBotCommands,
+  botEphemeral: onBotEphemeral,
   history: onHistory,
   historyAfter: onHistoryAfter,
   messageContext: onMessageContext,
@@ -541,7 +551,6 @@ var HANDLERS = {
   channelKeys: onChannelKeys,
   keyRequests: onKeyRequests,
   user: onUser,
-  prefs: onPrefs,
   notifySettings: applyNotify,
   role: onRole,
   setupNotice: onSetupNotice,
@@ -625,7 +634,9 @@ function onHello(h) {
     storeProfile(u);
   });
   S.admin = !!h.admin;
-  S.policy = Object.assign({ channelCreation: "everyone", broadcast: "everyone", pinning: "everyone", customEmoji: "admins" }, h.settings || {});
+  S.policy = Object.assign({ channelCreation: "everyone", broadcast: "everyone", pinning: "everyone", customEmoji: "admins", groups: "admins" }, h.settings || {});
+  setGroups(h.groups || []);
+  setBotCommands(h.botCommands);
   S.reports = h.reports || 0;
   S.bookmarks = new Set(h.bookmarks || []);
   setCustomEmojiList(h.customEmoji || []);
@@ -651,6 +662,8 @@ function onHello(h) {
   S.hydratedCache = false;
   resetInFlightOutbox();
   if (!S.notify) loadNotify();
+  startPrefs();
+  wsSend("listScheduled", {});
   sendPresence(true);
   updateTopbarMe();
   renderSidebar();
@@ -757,7 +770,9 @@ function sortedChannels(filter) {
 function sideItem(ch) {
   var a = document.createElement("a");
   a.href = hashFor(ch);
-  a.className = "side-item";
+  a.className = "side-item side-conv";
+  a.dataset.ch = String(ch.id);
+  a.draggable = true;
   a.classList.toggle("active", ch.id === S.current);
   a.classList.toggle("unread", (ch.unread || 0) > 0 || (ch.threadUnread || 0) > 0);
   a.classList.toggle("muted", !!(S.notify && S.notify.channels[ch.id] === "nothing"));
@@ -799,14 +814,71 @@ function presenceDot(name) {
   return '<span class="dot dot-' + st + '" title="' + st + '"></span>';
 }
 
+function canCreateChannel() { return S.policy.channelCreation !== "admins" || S.admin; }
+
+var CHEVRON_SVG =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" width="10" height="10"><polyline points="6 9 12 15 18 9"/></svg>';
+var STAR_SVG =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>';
+var STAR_FILLED_SVG = STAR_SVG.replace('fill="none"', 'fill="currentColor"');
+
+// sideSection builds one collapsible sidebar section. key: "fav", a custom
+// section id, "channels" or "dms"; place: the section id items dropped
+// here go to ("" = no section).
+function sideSection(key, name, collapsed, items, opts) {
+  var sec = document.createElement("section");
+  sec.className = "side-section";
+  sec.dataset.sec = key;
+  sec.dataset.place = opts.place;
+  if (opts.manual) sec.dataset.manual = "1";
+  var unread = collapsed ? items.filter(function (c) { return (c.unread || 0) > 0 || (c.threadUnread || 0) > 0 || c.mentions > 0; }).length : 0;
+  var head = '<div class="side-head">' +
+    '<button type="button" class="side-toggle" data-act="side-collapse" data-key="' + esc(key) + '" aria-expanded="' + (!collapsed) + '">' +
+    '<span class="side-chevron">' + CHEVRON_SVG + "</span><span>" + esc(name) + "</span>" +
+    (unread ? '<span class="side-dot" title="Unread conversations"></span>' : "") + "</button>" +
+    (opts.extra || "") + "</div>";
+  sec.innerHTML = head;
+  var nav = document.createElement("nav");
+  nav.className = "side-list";
+  nav.hidden = collapsed;
+  // A collapsed section still shows the open conversation.
+  items.forEach(function (c) { if (!collapsed || c.id === S.current) nav.appendChild(sideItem(c)); });
+  if (collapsed && nav.children.length) nav.hidden = false;
+  if (!items.length && opts.empty) nav.innerHTML = '<p class="side-empty">' + opts.empty + "</p>";
+  sec.appendChild(nav);
+  if (!items.length && opts.hideEmpty) sec.classList.add("side-section-empty");
+  return sec;
+}
+
 function renderSidebar() {
-  var chs = $("side-channels"), dms = $("side-dms"), people = $("side-people");
-  chs.innerHTML = "";
-  dms.innerHTML = "";
+  var people = $("side-people");
+  var box = $("side-convs");
   people.innerHTML = "";
-  sortedChannels(function (c) { return !isDM(c); }).forEach(function (c) { chs.appendChild(sideItem(c)); });
-  sortedChannels(isDM).forEach(function (c) { dms.appendChild(sideItem(c)); });
-  if (!dms.children.length) dms.innerHTML = '<p class="side-empty">Click someone below to start a conversation.</p>';
+  box.innerHTML = "";
+  var convs = [];
+  S.channels.forEach(function (c) { convs.push({ id: c.id, dm: isDM(c), name: channelName(c).toLowerCase(), last: c.lastId || 0 }); });
+  var lay = HyttePrefs.layout(prefsView(), convs);
+  var get = function (list) { return list.map(function (x) { return S.channels.get(x.id); }); };
+  lay.sections.forEach(function (sec) {
+    var fav = sec.id === HyttePrefs.FAV;
+    box.appendChild(sideSection(sec.id, sec.name, sec.c, get(sec.items), {
+      place: sec.id,
+      manual: sec.sort === "manual",
+      hideEmpty: fav,
+      empty: fav ? "Drop here to add to favourites" : "Drag conversations here",
+      extra: fav ? "" : '<button class="btn btn-sm btn-ghost side-sec-menu" data-act="section-menu" data-id="' + esc(sec.id) + '" title="Section options" aria-label="Section options">⋯</button>',
+    }));
+  });
+  box.appendChild(sideSection("channels", "Channels", lay.c.channels, get(lay.channels), {
+    place: "",
+    extra: '<button class="btn btn-sm btn-ghost" data-act="new-channel" id="new-channel-btn" title="New channel" aria-label="New channel"' + (canCreateChannel() ? "" : " hidden") + ">+</button>",
+  }));
+  box.appendChild(sideSection("dms", "Direct messages", lay.c.dms, get(lay.dms), {
+    place: "",
+    empty: "Click someone below to start a conversation.",
+    extra: '<button class="btn btn-sm btn-ghost" data-act="new-dm" title="New direct message" aria-label="New direct message">+</button>',
+  }));
+  renderFavButton();
   var names = Array.from(S.users.keys()).filter(function (n) { return n !== S.me; });
   var rank = { active: 0, away: 1, offline: 2 };
   names.sort(function (a, b) {
@@ -851,6 +923,12 @@ function updateSidebarShortcuts() {
   if (actBtn) actBtn.classList.toggle("active", S.activeDrawer === "activity");
   var savBtn = $("side-saved-btn");
   if (savBtn) savBtn.classList.toggle("active", S.activeDrawer === "saved");
+  var schBtn = $("side-scheduled-btn");
+  if (schBtn) {
+    schBtn.hidden = S.scheduled.size === 0;
+    schBtn.classList.toggle("active", S.activeDrawer === "scheduled");
+    $("side-scheduled-count").textContent = S.scheduled.size;
+  }
 }
 
 function updateTitle() {
@@ -918,7 +996,23 @@ function openChannel(ch, opts) {
   renderThreadJump();
 }
 
+function renderFavButton() {
+  var b = $("conv-fav");
+  if (!b) return;
+  var ch = currentChannel();
+  if (!ch || !window.HyttePrefs) { b.hidden = true; return; }
+  var on = HyttePrefs.sectionOf(prefsView(), ch.id) === HyttePrefs.FAV;
+  b.hidden = false;
+  b.classList.toggle("on", on);
+  b.innerHTML = on ? STAR_FILLED_SVG : STAR_SVG;
+  b.title = on ? "Remove from favourites" : "Add to favourites";
+  b.setAttribute("aria-label", b.title);
+  b.setAttribute("aria-pressed", String(on));
+}
+
 function renderHeader() {
+  updateScheduledHints();
+  renderFavButton();
   var ch = currentChannel();
   if (!ch) return;
   $("conv-title").textContent = channelLabel(ch);
@@ -1102,6 +1196,14 @@ var PIN_SVG =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 01-1.11 1.79l-1.78.9A2 2 0 005 15.24V16a1 1 0 001 1h12a1 1 0 001-1v-.76a2 2 0 00-1.11-1.79l-1.78-.9A2 2 0 0115 10.76V7a1 1 0 011-1 2 2 0 000-4H8a2 2 0 000 4 1 1 0 011 1z"/></svg>';
 var BOOKMARK_SVG =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><path d="M19 21l-7-5-7 5V5a2 2 0 012-2h10a2 2 0 012 2z"/></svg>';
+var QUOTE_SVG =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><path d="M3 21c3 0 7-1 7-8V5H3v7h4c0 3-1 5-4 5z"/><path d="M14 21c3 0 7-1 7-8V5h-7v7h4c0 3-1 5-4 5z"/></svg>';
+var CLOCK_SVG =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>';
+var VOICE_SVG =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10v1a7 7 0 0014 0v-1"/><line x1="12" y1="18" x2="12" y2="22"/></svg>';
+var FORWARD_SVG =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><polyline points="15 17 20 12 15 7"/><path d="M4 18v-2a4 4 0 014-4h12"/></svg>';
 
 function canPinIn(ch) {
   return !!ch && (ch.kind !== "channel" || S.policy.pinning !== "admins" || S.admin);
@@ -1133,6 +1235,7 @@ function buildMessage(msg, ch, ctx) {
     '<span class="msg-edited"' + (msg.edited ? "" : " hidden") + ">(edited)</span>" +
     '<span class="msg-pinned-badge"' + (msg.pinned ? "" : " hidden") + ' title="Pinned in this conversation">' + PIN_SVG + " pinned</span>" +
     '<span class="msg-warn" hidden title="The signature doesn\'t match the sender: this message may not be from ' + esc(msg.author) + '">' + WARN_SVG + " unverified</span></div>" +
+    '<button type="button" class="msg-quote" data-act="jump-ref" hidden></button>' +
     '<div class="msg-body"></div>' +
     '<div class="msg-poll"></div>' +
     '<div class="msg-refs"></div>' +
@@ -1145,6 +1248,8 @@ function buildMessage(msg, ch, ctx) {
         '<button class="btn btn-sm btn-ghost" data-act="copy" title="Copy text">' + COPY_SVG + "</button>"
       : '<button class="btn btn-sm btn-ghost" data-act="react" title="Add reaction">' + REACT_SVG + "</button>" +
         (ctx === "channel" ? '<button class="btn btn-sm btn-ghost" data-act="reply" title="Reply in thread">' + REPLY_SVG + "</button>" : "") +
+        '<button class="btn btn-sm btn-ghost" data-act="quote" title="Quote reply">' + QUOTE_SVG + "</button>" +
+        '<button class="btn btn-sm btn-ghost" data-act="forward" title="Forward">' + FORWARD_SVG + "</button>" +
         '<button class="btn btn-sm btn-ghost" data-act="copy-link" title="Copy message link">' + LINK_SVG + "</button>" +
         (canPinIn(ch) ? '<button class="btn btn-sm btn-ghost' + (msg.pinned ? " active" : "") + '" data-act="pin" title="' + (msg.pinned ? "Unpin message" : "Pin message") + '">' + PIN_SVG + "</button>" : "") +
         '<button class="btn btn-sm btn-ghost' + (saved ? " active" : "") + '" data-act="bookmark" title="' + (saved ? "Remove from Saved" : "Save message") + '">' + BOOKMARK_SVG + "</button>" +
@@ -1215,6 +1320,9 @@ function openMessage(msg, ch) {
           prev: Array.isArray(p.p) ? p.p.slice(0, Media.MAX_PREVIEWS) : [],
           imgs: p.i && typeof p.i === "object" && !Array.isArray(p.i) ? p.i : {},
           poll: p.poll && typeof p.poll === "object" && !Array.isArray(p.poll) ? p.poll : null,
+          ui: p.ui && typeof p.ui === "object" && !Array.isArray(p.ui) ? p.ui : null,
+          quote: window.HytteQuotes ? HytteQuotes.parseQuote(p.q) : null,
+          fwd: window.HytteQuotes ? HytteQuotes.parseForward(p.f) : null,
           verified: verified,
           uuid: r.uuid || "",
           seq: r.seq || 0,
@@ -1250,10 +1358,14 @@ function renderBody(bodyEl, ch) {
       bodyEl._att = null;
       bodyEl._prev = null;
       bodyEl._imgs = null;
+      bodyEl._quote = null;
+      bodyEl._fwd = null;
+      if (card) renderQuote(card, ch, null);
       if (warn) warn.hidden = true;
       renderLocked(bodyEl, r.error === "nokey"
         ? "🔒 Waiting for the key: a member who is online shares it automatically"
         : "⚠ This message can't be decrypted");
+      if (card) renderBotUI(card, bodyEl, null);
       return null;
     }
     bodyEl.dataset.plain = r.text;
@@ -1262,6 +1374,8 @@ function renderBody(bodyEl, ch) {
     bodyEl._imgs = r.imgs;
     bodyEl._uuid = r.uuid;
     bodyEl._seq = r.seq;
+    bodyEl._quote = r.quote || null;
+    bodyEl._fwd = r.fwd || null;
     if (warn) warn.hidden = r.verified;
     bodyEl._poll = r.poll;
     if (r.poll && card && card._msg && card._msg.poll) {
@@ -1272,11 +1386,18 @@ function renderBody(bodyEl, ch) {
         var pb = card.querySelector(".msg-poll");
         if (pb) pb.innerHTML = "";
       }
-      renderMarkdown(bodyEl, r.text, r.imgs);
+      if (r.fwd) renderForward(bodyEl, r);
+      else renderMarkdown(bodyEl, r.text, r.imgs);
     }
-    renderFiles(bodyEl, r.att);
-    renderPreviews(bodyEl, r.prev);
-    if (card) renderRefs(card, r.text);
+    if (!r.fwd || (r.poll && card && card._msg && card._msg.poll)) {
+      renderFiles(bodyEl, r.att);
+      renderPreviews(bodyEl, r.prev);
+    }
+    if (card) {
+      renderRefs(card, r.fwd ? (r.fwd.c ? r.fwd.c + "\n" : "") + r.fwd.t : r.text);
+      renderQuote(card, ch, r.quote);
+      renderBotUI(card, bodyEl, r);
+    }
     return plain;
   });
 }
@@ -1413,17 +1534,19 @@ function knownMention(name) {
 }
 
 // mentionsMe reports whether plaintext by author addresses the current
-// user: @me, @channel, @all or @here (activeOnly checks sentActive for
+// user: @me, @a-group-I'm-in, @channel, @all or @here (activeOnly checks sentActive for
 // @here). The last three count only if author may notify everyone (D10.3).
 function mentionsMe(plain, activeOnly, author) {
   if (!plain || !S.me) return false;
   var broadcast = broadcastAllowed(author);
   var me = S.me.toLowerCase();
+  var mine = S.myGroups || {};
   var re = new RegExp(MENTION_RE.source, "g");
   var m;
   while ((m = re.exec(plain))) {
     var n = m[2].toLowerCase();
-    if (n === me) return true;
+    // A group I'm in counts whatever the broadcast setting (1.3).
+    if (n === me || mine[n] === true) return true;
     if (!broadcast) continue;
     if (n === "channel" || n === "all") return true;
     if (n === "here" && (!activeOnly || sentActive)) return true;
@@ -1459,12 +1582,26 @@ function decorateMentions(root) {
     var last = 0, m, any = false;
     while ((m = re.exec(text))) {
       var who = knownMention(m[2]);
-      if (!who) continue;
+      var grp = who ? null : groupByHandle(m[2]);
+      if (!who && !grp) continue;
       any = true;
       var at = m.index + m[1].length;
       frag.appendChild(document.createTextNode(text.slice(last, at)));
       var span = document.createElement("span");
       span.className = "mention";
+      if (grp) {
+        span.classList.add("group");
+        if (S.myGroups[grp.handle.toLowerCase()]) span.classList.add("me");
+        span.setAttribute("role", "button");
+        span.title = grp.name + " · " + grp.members.length + (grp.members.length === 1 ? " member" : " members");
+        (function (gid) {
+          span.addEventListener("click", function (ev) { ev.preventDefault(); showGroupCard(gid); });
+        })(grp.id);
+        span.textContent = "@" + grp.handle;
+        frag.appendChild(span);
+        last = at + 1 + m[2].length;
+        continue;
+      }
       var me = BROADCAST.indexOf(who) >= 0 || (S.me && who.toLowerCase() === S.me.toLowerCase());
       if (me) span.classList.add("me");
       if (BROADCAST.indexOf(who) < 0) {
@@ -2102,6 +2239,10 @@ function onChatError(msg) {
     if (failed) refreshOutboxCard(failed);
     flushOutbox();
   }
+  if (S.schedWait) {
+    S.schedWait.comp.sending = false;
+    S.schedWait = null;
+  }
   var ch = currentChannel();
   if (ch) ch.loading = false;
   toast(msg.message || "Error", "error");
@@ -2279,6 +2420,7 @@ function maybeNotify(ch, msg, plain) {
 // ══════════════════════════════════════════════════════════════════════════════
 
 function openThread(ch, rootId, opts) {
+  setTimeout(updateScheduledHints, 0);
   opts = opts || {};
   closeRightPanels("thread");
   var t = S.thread;
@@ -2391,6 +2533,10 @@ function makeComposer(slot, kind) {
     '<div class="composer">' +
     '<div class="chat-editing" hidden><span>Editing your message &middot; <b>Esc</b> to cancel</span>' +
     '<button type="button" class="btn btn-sm btn-ghost" data-act="cancel-edit">cancel</button></div>' +
+    '<div class="chat-quote" hidden></div>' +
+    '<div class="chat-voice" hidden></div>' +
+    '<div class="chat-scheduled" hidden></div>' +
+    '<div class="chat-ephemeral" hidden></div>' +
     '<div class="chat-previews"></div>' +
     '<div class="chat-attachments"></div>' +
     '<div class="chat-input-wrap">' +
@@ -2399,10 +2545,14 @@ function makeComposer(slot, kind) {
     '<div class="composer-tools">' +
     '<button type="button" class="btn btn-sm btn-ghost" data-act="new-poll" title="Create encrypted poll (/poll)">' +
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg></button>' +
+    (metaFlag("chat-upload") && window.MediaRecorder && navigator.mediaDevices
+      ? '<button type="button" class="btn btn-sm btn-ghost" data-act="voice-record" title="Record a voice message">' + VOICE_SVG + "</button>"
+      : "") +
     (metaFlag("chat-upload")
       ? '<button type="button" class="btn btn-sm btn-ghost" data-act="attach" title="Attach a file">' +
         '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16"><path d="M21.44 11.05l-9.19 9.19a6 6 0 01-8.49-8.49l9.19-9.19a4 4 0 015.66 5.66l-9.2 9.19a2 2 0 01-2.83-2.83l8.49-8.48"/></svg></button>'
       : "") +
+    '<button type="button" class="btn btn-sm btn-ghost" data-act="schedule" title="Schedule message…" aria-label="Schedule message">' + CLOCK_SVG + "</button>" +
     '<button type="button" class="btn btn-sm btn-accent" data-act="send" title="Send (Enter)">' +
     '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg></button>' +
     "</div></div>" +
@@ -2424,6 +2574,10 @@ function makeComposer(slot, kind) {
     previewTimer: null,
     editBar: root.querySelector(".chat-editing"),
     editingId: null,
+    quoteBar: root.querySelector(".chat-quote"),
+    quote: null,
+    voiceBar: root.querySelector(".chat-voice"),
+    rec: null,
     pending: [],
     sending: false,
     sug: { matches: [], index: 0, start: -1 },
@@ -2515,6 +2669,13 @@ function mentionCandidates(q) {
         icon: avatarHTML(n, "avatar-xs") + presenceDot(n),
       };
     });
+  if (window.HytteGroups) {
+    var gs = HytteGroups.suggest(S.groups || [], q).slice(0, 3).map(function (g) {
+      var n = t ? HytteGroups.reach([g], function (name) { return isChannelMember(t.ch, name); }, S.me) : g.members.length;
+      return { insert: "@" + g.handle + " ", label: "@" + g.handle, note: g.name + " · " + n + (n === 1 ? " person" : " people") + " here", icon: '<span class="sug-at">' + GROUP_SVG + "</span>" };
+    });
+    out = out.slice(0, 8 - gs.length).concat(gs);
+  }
   var hints = { channel: "notify everyone in this conversation", all: "notify everyone in this conversation", here: "notify everyone who is active now" };
   BROADCAST.forEach(function (b) {
     if (b.indexOf(q) === 0) out.push({ insert: "@" + b + " ", label: b, note: hints[b], icon: '<span class="sug-at">@</span>' });
@@ -2526,6 +2687,12 @@ var suggestFor = null;
 function composerTargetForSuggest() { return suggestFor ? composerTarget(suggestFor) : null; }
 
 function updateSuggest(comp) {
+  var slash = slashSuggestions(comp);
+  if (slash) {
+    comp.sug = { matches: slash, index: 0, start: 0 };
+    renderSuggest(comp);
+    return;
+  }
   var tok = currentToken(comp.input);
   if (!tok || (tok.kind === ":" && tok.query.length < 1)) {
     closeSuggest(comp);
@@ -2741,7 +2908,9 @@ function composePayload(comp, text) {
   var inline = comp.pending.filter(function (a) { return a.markdown; }).map(function (a) { return a.markdown; });
   var t = inline.length ? (text ? text + "\n\n" : "") + inline.join("\n\n") : text;
   var files = comp.pending.filter(function (a) { return a.att; }).map(function (a) { return a.att; });
-  return { t: t, a: files };
+  var out = { t: t, a: files };
+  if (comp.quote && (t || files.length)) out.q = comp.quote;
+  return out;
 }
 
 // ── Files in messages ───────────────────────────────────────────────────────
@@ -2839,6 +3008,11 @@ function renderFiles(bodyEl, att) {
     if (!validAttachment(a)) return;
     var name = String(a.n || "file").slice(0, 200);
     var kind = Media.attachmentKind(a.m);
+    var voice = kind === "audio" && a.voice && window.HytteVoice ? HytteVoice.parse(a.voice) : null;
+    if (voice && canPlay(kind, a.m)) {
+      box.appendChild(voicePlayer(a, voice, name));
+      return;
+    }
     if ((kind === "video" || kind === "audio") && canPlay(kind, a.m)) {
       box.appendChild(mediaPlayer(a, kind, name));
       return;
@@ -3183,6 +3357,8 @@ function loadEdit(comp, id) {
   var raw = plainOf(id);
   if (raw == null) return;
   var origBody = document.querySelector('.msg[data-id="' + id + '"] .msg-body');
+  if (origBody && origBody._fwd) raw = origBody._fwd.c || "";
+  clearQuote(comp);
   comp.pending = [];
   renderAttachments(comp);
   resetPreviews(comp);
@@ -3233,6 +3409,18 @@ function handleComposerKey(comp, e) {
   if (e.key === "Escape" && comp.editingId !== null) {
     e.preventDefault();
     exitEdit(comp);
+    input.focus();
+    return;
+  }
+  if (e.key === "Escape" && comp.rec) {
+    e.preventDefault();
+    discardVoice(comp);
+    input.focus();
+    return;
+  }
+  if (e.key === "Escape" && comp.quote) {
+    e.preventDefault();
+    clearQuote(comp);
     input.focus();
     return;
   }
@@ -3397,13 +3585,25 @@ function send(comp) {
     return;
   }
   var payload = composePayload(comp, txt);
-  if (!payload.t && !payload.a.length) return;
+  var editBody = comp.editingId !== null ? document.querySelector('.msg[data-id="' + comp.editingId + '"] .msg-body') : null;
+  var editFwd = editBody && editBody._fwd;
+  if (!payload.t && !payload.a.length && !editFwd) return;
   var online = wsOnline() && S.helloSeen;
   if (!online && (comp.editingId !== null || (!comp.pending.length && giphyCommand(txt) !== null))) {
     toast("Not connected — try again in a moment", "error");
     return;
   }
   closeSuggest(comp);
+
+  // Bot slash commands (1.3) are sealed to the bot, never posted.
+  var botCmd = comp.editingId === null && !comp.pending.length && window.HytteBotCmd && txt.charAt(0) === "/"
+    ? HytteBotCmd.parse(txt, commandsHere(t.ch), builtinCommands()) : null;
+  if (botCmd) {
+    if (botCmd.error) toast(botCmd.error, "warn");
+    else if (!online) toast("Not connected — try again in a moment", "error");
+    else runBotCommand(comp, t, botCmd.command, botCmd.args);
+    return;
+  }
 
   if (!online) {
     comp.sending = true;
@@ -3413,6 +3613,7 @@ function send(comp) {
         input.value = "";
         clearComposerDraft(t.ch.id, t.parent);
         autosize(input);
+        clearQuote(comp);
         comp.pending = [];
         renderAttachments(comp);
         resetPreviews(comp);
@@ -3429,10 +3630,18 @@ function send(comp) {
     var orig = card && card._msg;
     var origBody = card && card.querySelector(".msg-body");
     comp.sending = true;
-    payloadExtras(comp, txt, { imgs: origBody && origBody._imgs })
-      .then(function (extra) {
+    var oldAtt = (origBody && origBody._att) || [];
+    var built = editFwd
+      ? Promise.resolve(editedForwardPayload(origBody, txt))
+      : payloadExtras(comp, txt, { imgs: origBody && origBody._imgs }).then(function (extra) {
+          var p = Object.assign({ t: txt, a: oldAtt }, extra);
+          if (origBody && origBody._quote) p.q = origBody._quote;
+          return p;
+        });
+    built
+      .then(function (p) {
         var meta = origBody && origBody._uuid ? { uuid: origBody._uuid, seq: (origBody._seq || 0) + 1 } : null;
-        return sealFor(t.ch, orig ? orig.parent || 0 : t.parent, Object.assign({ t: txt, a: (origBody && origBody._att) || [] }, extra), meta);
+        return sealFor(t.ch, orig ? orig.parent || 0 : t.parent, p, meta);
       })
       .then(function (content) {
         wsSend("editMessage", { id: id, content: content });
@@ -3461,10 +3670,15 @@ function send(comp) {
     broadcast = null;
   }
   var n = memberCount(t.ch);
+  var grpMentions = window.HytteGroups ? HytteGroups.mentioned(txt, S.groupIndex || {}) : [];
+  var grpReach = grpMentions.length ? HytteGroups.reach(grpMentions, function (name) { return isChannelMember(t.ch, name); }, S.me) : 0;
   var confirmed = broadcast && n > 10
     ? confirmDialog("Notify " + n + " people?", "@" + broadcast + " notifies " +
         (broadcast === "here" ? "everyone active in " : "all " + n + " members of ") + channelLabel(t.ch) + ".", "Send")
-    : Promise.resolve(true);
+    : grpReach > 10
+      ? confirmDialog("Notify " + grpReach + " people?", grpMentions.map(function (g) { return "@" + g.handle; }).join(", ") +
+          " notifies " + grpReach + " people in " + channelLabel(t.ch) + ".", "Send")
+      : Promise.resolve(true);
 
   confirmed.then(function (ok) {
     if (!ok) return;
@@ -3483,7 +3697,9 @@ function send(comp) {
               giphyProxy = {};
               giphyProxy[norm] = chosen.fullProxyUrl || chosen.proxyUrl;
             }
-            return { t: chosen.markdown, a: [] };
+            var gp = { t: chosen.markdown, a: [] };
+            if (comp.quote) gp.q = comp.quote;
+            return gp;
           })
       : Promise.resolve(payload);
     ready
@@ -3498,6 +3714,7 @@ function send(comp) {
         input.value = "";
         clearComposerDraft(t.ch.id, t.parent);
         autosize(input);
+        clearQuote(comp);
         comp.pending = [];
         renderAttachments(comp);
         resetPreviews(comp);
@@ -3763,6 +3980,7 @@ function onChannelKeys(ev) {
   });
   scheduleFulfil();
   if (changed.size) flushOutbox();
+  if (changed.size) reencryptScheduled();
 }
 
 function onKeyRequests(ev) {
@@ -4798,6 +5016,11 @@ function dmUser(name) {
 
 function convMenuItems(ch) {
   var items = [];
+  if (window.HyttePrefs) {
+    var inFav = HyttePrefs.sectionOf(prefsView(), ch.id) === HyttePrefs.FAV;
+    items.push(["toggle-fav", inFav ? "Remove from favourites" : "Add to favourites"]);
+    items.push(["move-to-section", "Move to section…"]);
+  }
   if (!isDM(ch)) items.push(["set-topic", "Set topic"]);
   if (ch.kind === "private") items.push(["invite", "Invite people"]);
   items.push(["members", "Members"]);
@@ -5276,7 +5499,8 @@ function noteFlags(u) {
 function updateAdminUI() {
   $("admin-item").hidden = !S.admin;
   $("admin-badge").textContent = S.admin && S.reports ? String(S.reports) : "";
-  $("new-channel-btn").hidden = S.policy.channelCreation === "admins" && !S.admin;
+  var ncb = $("new-channel-btn");
+  if (ncb) ncb.hidden = !canCreateChannel();
   var roomBtn = $("side-room-btn");
   if (roomBtn) roomBtn.hidden = S.policy.disposableRooms === "off";
 }
@@ -5319,7 +5543,7 @@ var adminTab = "users";
 var lastAdminState = null;
 var smtpDraft = null;
 var oidcDraft = null;
-var ADMIN_TABS = [["users", "Users"], ["bots", "Bots"], ["channels", "Channels"], ["reports", "Reports"], ["storage", "Storage"], ["backups", "Backups"], ["settings", "Settings"], ["audit", "Audit log"]];
+var ADMIN_TABS = [["users", "Users"], ["bots", "Bots"], ["channels", "Channels"], ["reports", "Reports"], ["storage", "Storage"], ["backups", "Backups"], ["groups", "Groups"], ["settings", "Settings"], ["audit", "Audit log"]];
 
 function adminGet() {
   return fetch("/admin/state", { credentials: "same-origin", cache: "no-store" }).then(function (r) {
@@ -5356,6 +5580,7 @@ function adminBtn(act, label, data, danger) {
 }
 
 var ADMIN_VIEWS = {
+  groups: function () { return '<p class="modal-note">Groups give a team one handle to mention. Who can create them is set in Settings.</p>' + groupsListHTML(); },
   users: function (st) {
     var smtpOn = !!(st.smtp && st.smtp.configured);
     var humanUsers = (st.users || []).filter(function (u) { return !u.bot; });
@@ -5559,6 +5784,8 @@ var ADMIN_VIEWS = {
         [["off", "Multi-device allowed"], ["on", "Single session only"]]) +
       row("disposable_rooms", "Disposable rooms (/room)", "Ephemeral zero-storage blind-relay rooms that vanish when everyone leaves or someone clicks Burn.", s.disposableRooms || "members",
         [["members", "Members only"], ["anyone", "Anyone with link"], ["off", "Disabled"]]) +
+      row("groups", "User groups", "Who can create user groups (@team mentions). A group's creator and admins manage it.", s.groups || "admins",
+        [["admins", "Admins only"], ["everyone", "Everyone"]]) +
       row("broadcast", "@channel, @all, @here", "Whose mentions of everyone notify people.", s.broadcast,
         [["everyone", "Everyone"], ["admins", "Admins only"]]) +
       row("pinning", "Pinning messages", "Who can pin and unpin messages in public channels.", s.pinning || "everyone",
@@ -6260,12 +6487,12 @@ function closeRightPanels(except) {
     if (cur && /\/t\/\d+$/.test(location.hash)) history.replaceState(null, "", hashFor(cur));
   }
   if (except !== "search" && searchOpen()) closeSearchPanel();
-  ["pins", "saved", "activity"].forEach(function (name) {
+  ["pins", "saved", "activity", "scheduled"].forEach(function (name) {
     if (name === except) return;
     var p = $(name + "-panel");
     if (p) p.hidden = true;
   });
-  if (except === "pins" || except === "saved" || except === "activity") {
+  if (except === "pins" || except === "saved" || except === "activity" || except === "scheduled") {
     S.activeDrawer = except;
     document.body.classList.add("drawer-open");
   } else {
@@ -6550,6 +6777,1438 @@ function renderRefs(card, plainText) {
       });
     });
   });
+}
+
+// ── User groups (1.3) ────────────────────────────────────────────────────────
+//
+// Public on the server (handle, name, members), like the people list. A
+// mention of a group is a mention of each member who is in the
+// conversation; the reader's browser decides, as for any mention.
+
+var GROUP_SVG =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><path d="M17 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 00-3-3.87"/><path d="M16 3.13a4 4 0 010 7.75"/></svg>';
+
+function setGroups(list) {
+  if (!window.HytteGroups) return;
+  S.groups = list.map(HytteGroups.normalize).filter(Boolean).sort(function (a, b) { return a.handle.localeCompare(b.handle); });
+  S.groupIndex = HytteGroups.index(S.groups);
+  S.myGroups = Object.create(null);
+  HytteGroups.mine(S.groups, S.me).forEach(function (h) { S.myGroups[h.toLowerCase()] = true; });
+}
+
+function groupByHandle(name) { return (S.groupIndex && S.groupIndex[String(name).toLowerCase()]) || null; }
+function groupByID(id) { return (S.groups || []).filter(function (g) { return g.id === id; })[0] || null; }
+function canCreateGroup() { return S.policy.groups === "everyone" || S.admin; }
+function canManageGroup(g) { return !!g && (S.admin || g.createdBy === S.me); }
+
+function onGroup(ev) {
+  var g = window.HytteGroups && HytteGroups.normalize(ev.group);
+  if (!g) return;
+  setGroups((S.groups || []).filter(function (x) { return x.id !== g.id; }).concat([g]));
+  groupsChanged();
+}
+
+function onGroupRemoved(ev) {
+  setGroups((S.groups || []).filter(function (x) { return x.id !== ev.id; }));
+  groupsChanged();
+}
+
+// groupsChanged refreshes an open groups list (dialog or admin tab).
+function groupsChanged() {
+  var box = document.querySelector("#dialog-body .groups-list");
+  if (box) box.outerHTML = groupsListHTML();
+}
+
+function groupCountLabel(n, mine) {
+  if (!mine) return n + (n === 1 ? " member" : " members");
+  return n === 1 ? "just you" : "you + " + (n - 1) + (n === 2 ? " other" : " others");
+}
+
+function groupsListHTML() {
+  var gs = S.groups || [];
+  var rows = gs.length
+    ? gs.map(function (g) {
+      var mine = S.myGroups[g.handle.toLowerCase()];
+      return '<button type="button" class="group-row" data-act="group-card" data-id="' + g.id + '">' +
+        '<span class="group-icon">' + GROUP_SVG + "</span>" +
+        '<span class="group-row-main"><b>@' + esc(g.handle) + "</b> " + esc(g.name) +
+        (g.description ? '<small class="group-row-desc">' + esc(g.description) + "</small>" : "") + "</span>" +
+        '<span class="group-row-count">' + groupCountLabel(g.members.length, mine) + "</span></button>";
+    }).join("")
+    : '<p class="modal-note">No user groups yet. A group gets a handle like <b>@backend</b> that mentions all its members at once.</p>';
+  var foot = canCreateGroup()
+    ? '<div class="groups-foot"><button type="button" class="btn btn-accent" data-act="new-group">New group</button></div>'
+    : '<p class="modal-note">Only admins can create user groups on this server.</p>';
+  return '<div class="groups-list">' + rows + foot + "</div>";
+}
+
+function openGroupsDialog() {
+  closeMenus();
+  dialog("User groups", groupsListHTML(), null);
+}
+
+function showGroupCard(id) {
+  var g = groupByID(id);
+  if (!g) return;
+  var member = !!S.myGroups[g.handle.toLowerCase()];
+  var people = g.members.length
+    ? '<div class="group-members">' + g.members.map(function (n) {
+      return '<button type="button" class="group-member" data-act="user-card" data-user="' + esc(n) + '">' +
+        avatarHTML(n, "avatar-xs") + presenceDot(n) + "<span>" + esc(displayName(n)) + "</span></button>";
+    }).join("") + "</div>"
+    : '<p class="modal-note">Nobody is in this group yet.</p>';
+  var acts = '<div class="user-card-actions">' +
+    (g.members.length ? '<button type="button" class="btn" data-act="mention-group" data-handle="' + esc(g.handle) + '">Mention</button>' : "") +
+    (member ? '<button type="button" class="btn" data-act="leave-group" data-id="' + g.id + '">Leave</button>' : "") +
+    (canManageGroup(g)
+      ? '<button type="button" class="btn danger" data-act="delete-group" data-id="' + g.id + '">Delete</button>' +
+        '<button type="button" class="btn btn-accent" data-act="edit-group" data-id="' + g.id + '">Edit</button>'
+      : "") + "</div>";
+  var html = '<div class="group-card"><span class="group-icon group-icon-lg">' + GROUP_SVG + "</span>" +
+    '<div><div class="user-card-name">' + esc(g.name) + '</div><div class="auth-mono">@' + esc(g.handle) + "</div></div></div>" +
+    (g.description ? '<p class="group-desc">' + esc(g.description) + "</p>" : "") +
+    '<p class="modal-note">' + g.members.length + (g.members.length === 1 ? " member" : " members") +
+    (g.createdBy ? " · created by " + esc(displayName(g.createdBy)) : "") +
+    ". Mentioning @" + esc(g.handle) + " notifies its members who are in the conversation.</p>" + people + acts;
+  dialog(g.name, html, null);
+  paintAvatars($("dialog-body"));
+}
+
+// editGroup creates (id 0) or edits a group.
+function editGroup(id) {
+  var g = id ? groupByID(id) : null;
+  if (id && !g) return;
+  var people = Array.from(S.users.keys()).sort(function (a, b) { return displayName(a).localeCompare(displayName(b)); });
+  var html = (g ? "" : '<label class="auth-field"><span>Handle</span><input class="auth-input" name="handle" maxlength="32" placeholder="backend" autocomplete="off" spellcheck="false"></label>') +
+    '<label class="auth-field"><span>Name</span><input class="auth-input" name="name" maxlength="64" placeholder="Backend team" value="' + esc(g ? g.name : "") + '"></label>' +
+    '<label class="auth-field"><span>Description (optional)</span><input class="auth-input" name="description" maxlength="250" value="' + esc(g ? g.description : "") + '"></label>' +
+    '<div class="auth-field"><span>Members</span>' + peopleChecklist(people, g ? g.members : [S.me], "member") + "</div>";
+  dialog(g ? "Edit @" + g.handle : "New user group", html, g ? "Save" : "Create group").then(function (f) {
+    if (!f) return;
+    var name = f.name.value.trim(), description = f.description.value.trim();
+    var members = checkedValues(f, "member");
+    if (!name) return toast("Give the group a name", "warn");
+    if (!g) {
+      var handle = f.handle.value.trim().replace(/^@/, "");
+      var bad = HytteGroups.checkHandle(handle, function (h) { return !!knownMention(h) || !!groupByHandle(h); });
+      if (bad) return toast(bad, "warn");
+      wsSend("createGroup", { handle: handle, name: name, description: description, members: members });
+      return;
+    }
+    if (name !== g.name || description !== g.description) wsSend("updateGroup", { id: g.id, name: name, description: description });
+    var diff = HytteGroups.memberDiff(g.members, members);
+    if (diff.add.length || diff.remove.length) wsSend("groupMembers", { id: g.id, add: diff.add, remove: diff.remove });
+  });
+  paintAvatars($("dialog-body"));
+  var hi = document.querySelector('#dialog-body input[name="handle"]');
+  if (hi) hi.focus();
+}
+
+function mentionGroup(handle) {
+  closeModals();
+  var comp = $("composer-main") && $("composer-main").querySelector(".composer");
+  comp = comp && comp._composer;
+  if (!comp) return;
+  var v = comp.input.value;
+  comp.input.value = v + (v && !/\s$/.test(v) ? " " : "") + "@" + handle + " ";
+  autosize(comp.input);
+  comp.input.focus();
+}
+
+// ── Bot slash commands & buttons (1.3) ──────────────────────────────────────
+//
+// A command or a click is sealed to the bot's identity key and signed with
+// ours (E2E.sealTo); the server relays it without storing it. Bots answer
+// with a normal message, which may carry buttons, or an ephemeral reply
+// sealed to us, shown above the composer until dismissed or reloaded.
+
+var BOT_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14" aria-hidden="true"><rect x="4" y="8" width="16" height="12" rx="2"/><path d="M12 8V4"/><circle cx="12" cy="3" r="1"/><circle cx="9" cy="14" r="1"/><circle cx="15" cy="14" r="1"/></svg>';
+
+function setBotCommands(map) {
+  var out = Object.create(null);
+  if (map && typeof map === "object") {
+    Object.keys(map).forEach(function (bot) { if (Array.isArray(map[bot])) out[bot] = map[bot]; });
+  }
+  S.botCommands = out;
+}
+
+function onBotCommands(ev) {
+  if (!ev || typeof ev.bot !== "string") return;
+  var next = Object.assign(Object.create(null), S.botCommands || {});
+  if (Array.isArray(ev.commands) && ev.commands.length) next[ev.bot] = ev.commands;
+  else delete next[ev.bot];
+  S.botCommands = next;
+}
+
+// botsHere: bots in ch that hold its key (not waiting for approval, H-1).
+function botsHere(ch) {
+  return channelMemberNames(ch).filter(function (n) {
+    if (!isBotUser(n)) return false;
+    var k = currentKeyOf(n);
+    return !!k && !hasKeyRequest(ch.id, k.id);
+  });
+}
+
+function builtinCommands() {
+  return metaFlag("giphy-enabled") ? ["poll", "giphy"] : ["poll"];
+}
+
+function commandsHere(ch) {
+  return window.HytteBotCmd && ch ? HytteBotCmd.index(S.botCommands || {}, botsHere(ch), builtinCommands()) : [];
+}
+
+// slashSuggestions: "/…" typed at the start of the composer.
+function slashSuggestions(comp) {
+  var input = comp.input;
+  if (input.selectionStart !== input.selectionEnd || !window.HytteBotCmd) return null;
+  var m = /^\/([a-z0-9_@.-]*)$/i.exec(input.value.slice(0, input.selectionStart));
+  var t = m && composerTarget(comp);
+  if (!t || comp.editingId !== null) return null;
+  var q = m[1].toLowerCase();
+  var out = [];
+  builtinCommands().forEach(function (b) {
+    if (b.indexOf(q) === 0) {
+      out.push({ insert: "/" + b + " ", label: "/" + b + (b === "giphy" ? " <search>" : " <question>"),
+        note: b === "poll" ? "Create an encrypted poll" : "Search for a GIF", icon: '<span class="chat-suggest-emoji">/</span>' });
+    }
+  });
+  HytteBotCmd.suggest(q, commandsHere(t.ch)).forEach(function (c) {
+    out.push({
+      insert: c.label + " ", label: c.label + (c.usage ? " " + c.usage : ""),
+      note: (c.description ? c.description + " · " : "") + c.bot,
+      icon: '<span class="chat-suggest-emoji">' + BOT_SVG + "</span>",
+    });
+  });
+  return out.length ? out.slice(0, 8) : null;
+}
+
+// trustedKeyOf: name's current identity key, if pinned and approved here.
+function trustedKeyOf(name) {
+  var k = currentKeyOf(name);
+  var owner = k && S.keyOwner.get(k.id);
+  return k && owner && owner.name === name && keyTrusted(k.id) ? k : null;
+}
+
+function sealToUser(name, context, body) {
+  if (!S.ident) return Promise.reject(new Error("Unlock your keys first"));
+  var k = trustedKeyOf(name);
+  if (!k) return Promise.reject(new Error(name + "'s identity key isn't approved on this device: check it in their profile first"));
+  return E2E.sealTo({ sign: S.ident.sign, keyId: S.ident.keyId }, k.dh, k.id, context, body);
+}
+
+function runBotCommand(comp, t, cmd, args) {
+  comp.sending = true;
+  sealToUser(cmd.bot, "bot-command", HytteBotCmd.commandBody(cmd.name, args, t.ch.id, t.parent, Date.now()))
+    .then(function (sealed) {
+      if (!wsSend("botCommand", { bot: cmd.bot, channel: t.ch.id, parent: t.parent || 0, sealed: sealed })) {
+        throw new Error("Not connected — try again in a moment");
+      }
+      clearComposerAfterSend(comp, t);
+      addEphemeral({ channel: t.ch.id, parent: t.parent || 0, from: cmd.bot, mine: true,
+        text: "/" + cmd.name + (args ? " " + args : "") });
+    })
+    .catch(function (err) { toast(err.message, "error"); })
+    .then(function () { comp.sending = false; });
+}
+
+// Ephemeral replies: in memory only, newest last, a few per conversation.
+var ephemeralSeq = 0;
+function addEphemeral(e) {
+  e.id = ++ephemeralSeq;
+  e.ts = Date.now();
+  S.ephemerals = (S.ephemerals || []).concat([e]);
+  var same = S.ephemerals.filter(function (x) { return x.channel === e.channel && x.parent === e.parent; });
+  if (same.length > 5) {
+    var drop = same[0];
+    S.ephemerals = S.ephemerals.filter(function (x) { return x !== drop; });
+  }
+  updateEphemerals();
+}
+
+function dismissEphemeral(id) {
+  S.ephemerals = (S.ephemerals || []).filter(function (x) { return x.id !== id; });
+  updateEphemerals();
+}
+
+function updateEphemerals() {
+  document.querySelectorAll(".composer").forEach(function (root) {
+    var comp = root._composer, box = root.querySelector(".chat-ephemeral");
+    if (!comp || !box) return;
+    var t = composerTarget(comp);
+    var list = t ? (S.ephemerals || []).filter(function (e) { return e.channel === t.ch.id && e.parent === (t.parent || 0); }) : [];
+    box.hidden = !list.length;
+    box.innerHTML = list.map(function (e) {
+      return '<div class="ephemeral" data-id="' + e.id + '">' +
+        '<div class="ephemeral-head">' + BOT_SVG + " " +
+        (e.mine ? "You sent a command to <b>" + esc(e.from) + "</b>" : "<b>" + esc(e.from) + "</b>" + botBadgeHTML(e.from)) +
+        ' <span class="ephemeral-note">· Only visible to you</span>' +
+        '<button type="button" class="btn btn-sm btn-ghost" data-act="dismiss-ephemeral" data-id="' + e.id + '">Dismiss</button></div>' +
+        '<div class="ephemeral-body"></div></div>';
+    }).join("");
+    list.forEach(function (e) {
+      var body = box.querySelector('.ephemeral[data-id="' + e.id + '"] .ephemeral-body');
+      if (!body) return;
+      if (e.mine) body.innerHTML = "<code>" + esc(e.text) + "</code>";
+      else renderMarkdown(body, e.text, {});
+    });
+  });
+}
+
+function onBotEphemeral(ev) {
+  if (!ev || !S.ident || typeof ev.sealed !== "string" || !isBotUser(ev.from) || !window.HytteBotCmd) return;
+  E2E.openSealed(S.ident.dh, S.ident.keyId, "bot-ephemeral", ev.sealed).then(function (n) {
+    var k = trustedKeyOf(ev.from);
+    var owner = k && S.keyOwner.get(k.id);
+    if (!k || k.id !== n.senderKey) return false;
+    return n.verify(owner.sign).then(function (ok) {
+      var text = ok ? HytteBotCmd.ephemeral(n.body, ev, Date.now()) : null;
+      if (text === null) return;
+      addEphemeral({ channel: ev.channel, parent: ev.parent || 0, from: ev.from, text: text });
+    });
+  }).catch(function () { /* not for us, or tampered: ignore */ });
+}
+
+// renderBotUI: buttons and a select under a verified bot message.
+function renderBotUI(card, bodyEl, r) {
+  var box = card.querySelector(".msg-botui");
+  var msg = card._msg;
+  var ui = r && !r.error && r.verified && r.ui && msg && isBotUser(msg.author) && window.HytteBotCmd
+    ? HytteBotCmd.layout(r.ui) : null;
+  if (!ui) {
+    if (box) box.remove();
+    return;
+  }
+  if (!box) {
+    box = document.createElement("div");
+    box.className = "msg-botui";
+    bodyEl.insertAdjacentElement("afterend", box);
+  }
+  box._ui = ui;
+  box.innerHTML = ui.rows.map(function (row, ri) {
+    return '<div class="botui-row">' + row.map(function (b, bi) {
+      return '<button type="button" class="btn btn-sm botui-btn botui-' + b.style + '" data-act="bot-ui" data-row="' + ri +
+        '" data-i="' + bi + '">' + esc(b.label) + "</button>";
+    }).join("") + "</div>";
+  }).join("") + (ui.select
+    ? '<select class="botui-select" aria-label="' + esc(ui.select.placeholder) + '"><option value="" selected disabled>' +
+      esc(ui.select.placeholder) + "</option>" + ui.select.options.map(function (o, i) {
+        return '<option value="' + i + '">' + esc(o.label) + "</option>";
+      }).join("") + "</select>"
+    : "");
+  var sel = box.querySelector(".botui-select");
+  if (sel) {
+    sel.addEventListener("change", function () {
+      var o = ui.select.options[Number(sel.value)];
+      if (o) botInteract(card, ui.select.id, o.value, sel);
+    });
+  }
+}
+
+function clickBotButton(el) {
+  var card = el.closest(".msg"), box = el.closest(".msg-botui");
+  var b = box && box._ui && (box._ui.rows[Number(el.dataset.row)] || [])[Number(el.dataset.i)];
+  if (!card || !b) return;
+  var go = b.confirm ? confirmDialog(b.label + "?", b.confirm, b.label) : Promise.resolve(true);
+  go.then(function (ok) { if (ok) botInteract(card, b.id, "", el); });
+}
+
+function botInteract(card, action, value, el) {
+  var msg = card._msg;
+  if (!msg || !msg.id) return;
+  if (!wsOnline()) {
+    toast("Not connected — try again in a moment", "error");
+    return;
+  }
+  if (el) {
+    el.disabled = true;
+    setTimeout(function () { el.disabled = false; }, 1500);
+  }
+  sealToUser(msg.author, "bot-interaction", HytteBotCmd.interactionBody(msg.id, action, value, msg.channel, Date.now()))
+    .then(function (sealed) { wsSend("botInteraction", { message: msg.id, sealed: sealed }); })
+    .catch(function (err) { toast(err.message, "error"); });
+}
+
+// ── Scheduled send (1.3) ─────────────────────────────────────────────────────
+//
+// The message is encrypted when it is scheduled; the server posts the
+// envelope at its time. These are this account's waiting messages, kept in
+// sync between tabs by scheduledItem / scheduledRemoved events.
+
+function scheduleWhen(ms) {
+  var day = HytteScheduled.dayWord(ms, Date.now()) || new Date(ms).toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" });
+  return day + " at " + fmtTime(ms);
+}
+
+function onScheduledList(ev) {
+  if (!window.HytteScheduled) return;
+  S.scheduled = new Map();
+  (ev.items || []).forEach(function (raw) {
+    var it = HytteScheduled.normalize(raw);
+    if (it) S.scheduled.set(it.id, it);
+  });
+  scheduledChanged();
+  reencryptScheduled();
+}
+
+function onScheduledItem(ev) {
+  if (!window.HytteScheduled) return;
+  var it = HytteScheduled.normalize(ev.item);
+  if (!it) return;
+  S.scheduled.set(it.id, it);
+  var w = S.schedWait;
+  if (w && w.content === it.content) {
+    S.schedWait = null;
+    w.comp.sending = false;
+    if (w.comp.input.value.trim() === w.txt) clearComposerAfterSend(w.comp, w.target);
+    toast("Scheduled for " + scheduleWhen(it.sendAt), "success");
+  }
+  scheduledChanged();
+  if (it.status === "reencrypt") reencryptScheduled();
+}
+
+function onScheduledRemoved(ev) {
+  S.scheduled.delete(ev.id);
+  scheduledChanged();
+}
+
+function scheduledChanged() {
+  updateSidebarShortcuts();
+  updateScheduledHints();
+  if (S.activeDrawer === "scheduled") renderScheduledDrawer();
+}
+
+// updateScheduledHints shows "N scheduled messages" above each composer.
+function updateScheduledHints() {
+  updateEphemerals();
+  if (!window.HytteScheduled) return;
+  var items = Array.from(S.scheduled.values());
+  document.querySelectorAll(".composer").forEach(function (root) {
+    var comp = root._composer, bar = root.querySelector(".chat-scheduled");
+    if (!comp || !bar) return;
+    var t = composerTarget(comp);
+    var n = t ? HytteScheduled.countFor(items, t.ch.id, t.parent) : 0;
+    bar.hidden = n === 0;
+    if (n) {
+      bar.innerHTML = CLOCK_SVG + "<span>" + n + (n === 1 ? " scheduled message" : " scheduled messages") + "</span>" +
+        '<button type="button" class="btn btn-sm btn-ghost" data-act="open-scheduled">View</button>';
+    }
+  });
+}
+
+function clearComposerAfterSend(comp, t) {
+  comp.input.value = "";
+  clearComposerDraft(t.ch.id, t.parent);
+  autosize(comp.input);
+  clearQuote(comp);
+  comp.pending = [];
+  renderAttachments(comp);
+  resetPreviews(comp);
+  comp.input.focus();
+}
+
+// pickSendTime asks when to send: presets or a custom date and time.
+// Resolves with unix ms, or null if cancelled.
+function pickSendTime(title, current) {
+  var now = Date.now();
+  var presets = HytteScheduled.presets(now);
+  var custom = HytteScheduled.toLocalInput(current || presets[1].at);
+  var html = '<div class="fwd-list sched-presets" role="radiogroup" aria-label="When">' +
+    presets.map(function (p, i) {
+      return '<label class="fwd-option"><input type="radio" name="when" value="' + p.at + '"' + (i === 0 && !current ? " checked" : "") + "> " +
+        esc(p.label) + ' <span class="muted">' + esc(scheduleWhen(p.at)) + "</span></label>";
+    }).join("") +
+    '<label class="fwd-option"><input type="radio" name="when" value="custom"' + (current ? " checked" : "") + "> Pick a date and time</label>" +
+    "</div>" +
+    '<label class="auth-field"><span>Date and time</span><input class="auth-input" type="datetime-local" name="at" value="' + esc(custom) + '"' +
+    ' min="' + esc(HytteScheduled.toLocalInput(now)) + '" max="' + esc(HytteScheduled.toLocalInput(now + HytteScheduled.MAX_AHEAD)) + '"></label>';
+  var p = dialog(title, html, "Schedule").then(function (f) {
+    if (!f) return null;
+    var sel = f.querySelector('input[name="when"]:checked');
+    var when = !sel || sel.value === "custom" ? HytteScheduled.fromLocalInput(f.at.value) : Number(sel.value);
+    var err = HytteScheduled.check(when, Date.now());
+    if (err) { toast(err, "warn"); return null; }
+    return when;
+  });
+  var at = document.querySelector('#dialog-body input[name="at"]');
+  if (at) at.addEventListener("input", function () {
+    var c = document.querySelector('#dialog-body input[name="when"][value="custom"]');
+    if (c) c.checked = true;
+  });
+  return p;
+}
+
+function scheduleFromComposer(comp) {
+  if (!window.HytteScheduled || comp.sending) return;
+  var t = composerTarget(comp);
+  if (!t) return;
+  if (comp.editingId !== null) return toast("Finish editing first", "warn");
+  if (!wsOnline() || !S.helloSeen) return toast("Not connected — try again in a moment", "error");
+  if (comp.pending.some(function (a) { return a.uploading; })) return toast("Still encrypting and uploading a file…", "warn");
+  var txt = comp.input.value.trim();
+  if (!comp.pending.length && (giphyCommand(txt) !== null || (window.HyttePolls && HyttePolls.parsePollCommand(txt)))) {
+    return toast("GIFs and polls can't be scheduled", "warn");
+  }
+  var payload = composePayload(comp, txt);
+  if (!payload.t && !payload.a.length) return toast("Write a message to schedule first", "warn");
+  closeSuggest(comp);
+  pickSendTime("Schedule message").then(function (when) {
+    if (!when) return;
+    if (payload.a.length && HytteScheduled.attachmentRisk(t.ch.retentionSeconds || 0, when, Date.now())) {
+      toast("Messages here disappear: files can only be scheduled within that time", "warn");
+      return;
+    }
+    comp.sending = true;
+    return payloadExtras(comp, payload.t, {})
+      .then(function (extra) { return sealFor(t.ch, t.parent, Object.assign(payload, extra)); })
+      .then(function (content) {
+        S.schedWait = { content: content, comp: comp, txt: txt, target: t };
+        if (!wsSend("scheduleMessage", { channel: t.ch.id, parent: t.parent, content: content, sendAt: when })) {
+          S.schedWait = null;
+          comp.sending = false;
+        }
+      });
+  }).catch(function (err) {
+    comp.sending = false;
+    if (err && err.message) toast(err.message, "error");
+  });
+}
+
+// openScheduled decrypts one of this account's scheduled messages. Only an
+// envelope this identity signed counts: the server must not be able to
+// hand us someone else's message to edit or re-sign as ours.
+function openScheduled(it) {
+  var ch = S.channels.get(it.channel);
+  var env = E2E.parseEnvelope(it.content);
+  var me = S.ident && S.keyOwner.get(S.ident.keyId);
+  if (!ch || !env || !me || env.k !== S.ident.keyId) return Promise.resolve(null);
+  return keyFor(ch.id, env.e).then(function (key) {
+    if (!key) return null;
+    return E2E.decryptMessage({ content: it.content, key: key, channel: ch.id, parent: it.parent, signPub: me.sign })
+      .then(function (r) { return r.verified ? { payload: r.payload || {}, epoch: env.e } : null; }, function () { return null; });
+  });
+}
+
+// reencryptScheduled encrypts waiting messages again for their
+// conversation's current key: the server asked (the key changed when it
+// was due), or this browser sees a newer key than the one used.
+var schedReencrypting = new Set();
+function reencryptScheduled() {
+  if (!window.HytteScheduled || !S.ident) return;
+  S.scheduled.forEach(function (it) {
+    var ch = S.channels.get(it.channel);
+    var env = E2E.parseEnvelope(it.content);
+    if (!ch || !env || !HytteScheduled.needsReencrypt(it, env.e, ch)) return;
+    var tag = it.id + ":" + it.content.length + ":" + it.content.slice(-16);
+    if (schedReencrypting.has(tag)) return;
+    schedReencrypting.add(tag);
+    var late = it.status === "reencrypt" && it.sendAt <= Date.now();
+    openScheduled(it).then(function (opened) {
+      if (!opened) {
+        it.stuck = true;
+        if (S.activeDrawer === "scheduled") renderScheduledDrawer();
+        return;
+      }
+      return sealFor(ch, it.parent, opened.payload).then(function (content) {
+        if (wsSend("editScheduled", { id: it.id, content: content }) && late) {
+          toast("Sending a scheduled message late because the conversation key changed", "warn");
+        }
+      });
+    }).catch(function () {
+      schedReencrypting.delete(tag); // try again with the next key update
+    });
+  });
+}
+
+function openScheduledDrawer() {
+  closeRightPanels("scheduled");
+  $("scheduled-panel").hidden = false;
+  renderScheduledDrawer();
+}
+
+function renderScheduledDrawer() {
+  var box = $("scheduled-list");
+  var items = HytteScheduled.sorted(Array.from(S.scheduled.values()));
+  if (!items.length) {
+    box.innerHTML = '<p class="drawer-empty">Nothing scheduled. Use the clock button next to Send to send a message later.</p>';
+    return;
+  }
+  Promise.all(items.map(function (it) { return openScheduled(it).then(function (o) { return { it: it, opened: o }; }); })).then(function (rows) {
+    if (S.activeDrawer !== "scheduled") return;
+    box.innerHTML = "";
+    rows.forEach(function (row) {
+      var it = row.it, ch = S.channels.get(it.channel);
+      var card = el("div", "drawer-card sched-card sched-" + it.status);
+      card.dataset.id = String(it.id);
+      var head = el("div", "drawer-card-head");
+      head.innerHTML = '<span class="drawer-card-who"><b>' + esc(ch ? channelLabel(ch) : "Conversation unavailable") + "</b>" +
+        '<span class="drawer-card-meta">' + (it.parent ? "in a thread" : "") + "</span></span>" +
+        '<span class="drawer-card-time" title="' + esc(fmtFull(it.sendAt)) + '">' + esc(scheduleWhen(it.sendAt)) + "</span>";
+      card.appendChild(head);
+      var state = "";
+      if (it.status === "failed") state = "⚠ Not sent: " + (it.error || "it can't be sent any more");
+      else if (it.status === "reencrypt" || it.stuck) {
+        state = row.opened ? "Waiting for the new conversation key…" : "⚠ Can't be re-encrypted on this device: the conversation key changed";
+      }
+      if (state) card.appendChild(el("div", "sched-state", state));
+      var body = el("div", "drawer-card-body");
+      if (!row.opened) {
+        body.classList.add("muted");
+        body.textContent = "🔒 Can't be opened on this device";
+      } else {
+        var p = row.opened.payload, text = typeof p.t === "string" ? p.t : "";
+        var preview = window.NotifyRules ? NotifyRules.preview(text, 280) : text.slice(0, 280);
+        var files = Array.isArray(p.a) ? p.a.length : 0;
+        body.textContent = preview || (files ? "📎 " + files + " attachment(s)" : "(empty message)");
+      }
+      card.appendChild(body);
+      var foot = el("div", "drawer-card-foot");
+      var btn = function (act, label, cls) {
+        var b = el("button", "btn btn-sm " + (cls || "btn-ghost"), label);
+        b.type = "button";
+        b.dataset.act = act;
+        b.dataset.id = String(it.id);
+        foot.appendChild(b);
+      };
+      if (ch && it.status !== "reencrypt") btn("sched-send-now", "Send now");
+      if (ch) btn("sched-reschedule", "Reschedule…");
+      if (ch && row.opened && it.status !== "reencrypt") btn("sched-edit", "Edit");
+      btn("sched-cancel", it.status === "failed" ? "Delete" : "Cancel", "btn-ghost danger");
+      card.appendChild(foot);
+      box.appendChild(card);
+    });
+  });
+}
+
+function rescheduleItem(id) {
+  var it = S.scheduled.get(id);
+  if (!it) return;
+  pickSendTime("Reschedule message", it.sendAt).then(function (when) {
+    if (when) wsSend("rescheduleMessage", { id: id, sendAt: when });
+  });
+}
+
+function editScheduledItem(id) {
+  var it = S.scheduled.get(id);
+  var ch = it && S.channels.get(it.channel);
+  if (!ch) return;
+  openScheduled(it).then(function (opened) {
+    if (!opened) return toast("This message can't be opened on this device", "error");
+    var p = opened.payload;
+    var text = typeof p.t === "string" ? p.t : "";
+    return dialog("Edit scheduled message",
+      '<label class="auth-field"><span>Message</span><textarea class="auth-input sched-edit-text" name="text" rows="5">' + esc(text) + "</textarea></label>", "Save")
+      .then(function (f) {
+        if (!f) return;
+        var txt = f.text.value.trim();
+        var files = Array.isArray(p.a) ? p.a : [];
+        if (!txt && !files.length) return toast("A message can't be empty: cancel it instead", "warn");
+        // Link previews belong to the old text: make new ones.
+        return payloadExtras(null, txt, { imgs: p.i }).then(function (extra) {
+          var next = Object.assign({}, p, { t: txt, a: files }, extra);
+          if (!extra.p) delete next.p;
+          if (!extra.i) delete next.i;
+          return sealFor(ch, it.parent, next);
+        }).then(function (content) { wsSend("editScheduled", { id: id, content: content }); });
+      });
+  }).catch(function (err) { if (err && err.message) toast(err.message, "error"); });
+}
+
+function cancelScheduledItem(id) {
+  var it = S.scheduled.get(id);
+  if (!it) return;
+  var failed = it.status === "failed";
+  confirmDialog(failed ? "Delete this message?" : "Cancel this scheduled message?",
+    failed ? "It was never sent." : "It won't be sent, and can't be brought back.", failed ? "Delete" : "Cancel message")
+    .then(function (ok) { if (ok) wsSend("cancelScheduled", { id: id }); });
+}
+
+// ── Sidebar sections & favourites (1.3) ──────────────────────────────────────
+//
+// The preferences are sealed to this account's identity key ("sidebar-prefs")
+// and synced through the server with a version counter. Local changes are
+// kept as operations: pending (not sent yet) and inflight (sent, waiting
+// for the server's echo with our rid). A conflict means another device saved
+// first: its version becomes the base and our operations are replayed on it.
+
+var PREFS = { base: null, version: 0, loaded: false, pending: [], inflight: null, timer: null, queue: Promise.resolve() };
+
+function prefsView() {
+  if (!window.HyttePrefs) return null;
+  var ops = (PREFS.inflight ? PREFS.inflight.ops : []).concat(PREFS.pending);
+  return HyttePrefs.applyAll(PREFS.base || HyttePrefs.defaults(), ops);
+}
+
+function startPrefs() {
+  if (!window.HyttePrefs) return;
+  if (PREFS.inflight) {
+    // Sent before the connection dropped, maybe never stored: send again.
+    PREFS.pending = PREFS.inflight.ops.concat(PREFS.pending);
+    PREFS.inflight = null;
+  }
+  PREFS.loaded = false;
+  wsSend("getPrefs", {});
+}
+
+function openPrefs(data) {
+  if (!data) return Promise.resolve(HyttePrefs.defaults());
+  return unlockIdentity().then(function (id) {
+    return E2E.openForSelf(id.dh, myPublicDH(), id.keyId, "sidebar-prefs", data);
+  }).then(function (json) {
+    return HyttePrefs.normalize(JSON.parse(json));
+  }, function () {
+    // Sealed for keys this account no longer has (a reset): start over;
+    // the next change overwrites it.
+    return HyttePrefs.defaults();
+  });
+}
+
+function onPrefs(ev) {
+  PREFS.queue = PREFS.queue.then(function () {
+    if (PREFS.loaded && ev.version < PREFS.version) return;
+    return openPrefs(ev.data).then(function (st) {
+      PREFS.base = st;
+      PREFS.version = ev.version;
+      PREFS.loaded = true;
+      if (PREFS.inflight && ev.rid && ev.rid === PREFS.inflight.rid) PREFS.inflight = null;
+      renderSidebar();
+      flushPrefs();
+    });
+  });
+}
+
+function onPrefsConflict(ev) {
+  PREFS.queue = PREFS.queue.then(function () {
+    if (!PREFS.inflight || ev.rid !== PREFS.inflight.rid) return;
+    return openPrefs(ev.data).then(function (st) {
+      PREFS.base = st;
+      PREFS.version = ev.version;
+      PREFS.pending = PREFS.inflight.ops.concat(PREFS.pending);
+      PREFS.inflight = null;
+      renderSidebar();
+      flushPrefs();
+    });
+  });
+}
+
+function changePrefs(op) {
+  if (!window.HyttePrefs) return;
+  PREFS.pending.push(op);
+  renderSidebar();
+  clearTimeout(PREFS.timer);
+  PREFS.timer = setTimeout(flushPrefs, 400);
+}
+
+function flushPrefs() {
+  if (!PREFS.loaded || PREFS.inflight || !PREFS.pending.length) return;
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  var ops = PREFS.pending;
+  PREFS.pending = [];
+  var rid = Array.from(crypto.getRandomValues(new Uint8Array(8)), function (b) { return (b + 256).toString(16).slice(1); }).join("");
+  PREFS.inflight = { rid: rid, ops: ops };
+  var next = HyttePrefs.applyAll(PREFS.base, ops);
+  var version = PREFS.version;
+  unlockIdentity().then(function (id) {
+    return E2E.sealForSelf(id.dh, myPublicDH(), id.keyId, "sidebar-prefs", JSON.stringify(next));
+  }).then(function (data) {
+    if (!PREFS.inflight || PREFS.inflight.rid !== rid) return;
+    if (!ws || ws.readyState !== WebSocket.OPEN) throw new Error("offline");
+    ws.send(JSON.stringify({ type: "setPrefs", content: { data: data, version: version, rid: rid } }));
+  }).catch(function () {
+    if (PREFS.inflight && PREFS.inflight.rid === rid) {
+      PREFS.pending = ops.concat(PREFS.pending);
+      PREFS.inflight = null;
+    }
+  });
+}
+
+function toggleFav(chId) {
+  var inFav = HyttePrefs.sectionOf(prefsView(), chId) === HyttePrefs.FAV;
+  changePrefs({ op: "place", ch: chId, to: inFav ? "" : HyttePrefs.FAV });
+}
+
+function newSectionID() {
+  return HyttePrefs.newSectionID(crypto.getRandomValues(new Uint8Array(8)));
+}
+
+// pickSection asks which section a conversation goes to (or a new one).
+function pickSection(chId) {
+  var ch = S.channels.get(chId);
+  if (!ch) return;
+  var st = prefsView();
+  var cur = HyttePrefs.sectionOf(st, chId);
+  var opt = function (val, label, checked) {
+    return '<label class="fwd-option"><input type="radio" name="sec" value="' + esc(val) + '"' + (checked ? " checked" : "") + "> " + label + "</label>";
+  };
+  var html = '<div class="fwd-list" role="radiogroup" aria-label="Sections">' +
+    opt("", isDM(ch) ? "Direct messages (no section)" : "Channels (no section)", cur === "") +
+    st.sections.map(function (s) { return opt(s.id, esc(s.name), cur === s.id); }).join("") +
+    opt("+new", "New section…", false) + "</div>" +
+    '<label class="auth-field"><span>New section name</span><input class="auth-input" name="newName" maxlength="40" placeholder="e.g. Projects"></label>';
+  dialog("Move " + channelLabel(ch) + " to…", html, "Move").then(function (f) {
+    if (!f) return;
+    var sel = f.querySelector('input[name="sec"]:checked');
+    var val = sel ? sel.value : "";
+    var name = f.newName.value.trim();
+    if (val === "+new" || (name && val === "")) {
+      if (!name) return toast("Give the new section a name", "warn");
+      if (st.sections.length - 1 >= HyttePrefs.MAX_SECTIONS) return toast("You have the most sections there can be", "warn");
+      var id = newSectionID();
+      changePrefs({ op: "addSection", id: id, name: name });
+      val = id;
+    }
+    changePrefs({ op: "place", ch: chId, to: val });
+  });
+  var nameInput = document.querySelector('#dialog-body input[name="newName"]');
+  if (nameInput) nameInput.addEventListener("input", function () {
+    var n = document.querySelector('#dialog-body input[name="sec"][value="+new"]');
+    if (n && nameInput.value.trim()) n.checked = true;
+  });
+}
+
+function newSection() {
+  if (prefsView().sections.length - 1 >= HyttePrefs.MAX_SECTIONS) return toast("You have the most sections there can be", "warn");
+  dialog("New section", '<label class="auth-field"><span>Name</span><input class="auth-input" name="name" maxlength="40" placeholder="e.g. Projects"></label>', "Create")
+    .then(function (f) { if (f && f.name.value.trim()) changePrefs({ op: "addSection", id: newSectionID(), name: f.name.value.trim() }); });
+}
+
+function renameSection(id) {
+  var sec = prefsView().sections.filter(function (s) { return s.id === id; })[0];
+  if (!sec) return;
+  dialog("Rename section", '<label class="auth-field"><span>Name</span><input class="auth-input" name="name" maxlength="40" value="' + esc(sec.name) + '"></label>', "Rename")
+    .then(function (f) { if (f && f.name.value.trim()) changePrefs({ op: "renameSection", id: id, name: f.name.value }); });
+}
+
+function deleteSection(id) {
+  var sec = prefsView().sections.filter(function (s) { return s.id === id; })[0];
+  if (!sec) return;
+  confirmDialog("Delete " + sec.name + "?", "Its conversations go back to Channels and Direct messages. Nobody else is affected.", "Delete")
+    .then(function (ok) { if (ok) changePrefs({ op: "deleteSection", id: id }); });
+}
+
+function moveSectionBy(id, delta) {
+  var secs = prefsView().sections;
+  var i = secs.map(function (s) { return s.id; }).indexOf(id);
+  if (i > 0) changePrefs({ op: "moveSection", id: id, index: i + delta });
+}
+
+function showSideMenu(x, y, items, data) {
+  var m = $("side-ctx-menu");
+  closeMenus();
+  m.dataset.ch = data.ch || "";
+  m.dataset.sec = data.sec || "";
+  m.innerHTML = items.map(function (it) {
+    return '<button type="button" role="menuitem" data-act="side-ctx" data-what="' + it[0] + '"' + (it[2] ? ' class="' + it[2] + '"' : "") + "><span>" + esc(it[1]) + "</span></button>";
+  }).join("");
+  m.hidden = false;
+  var r = m.getBoundingClientRect();
+  m.style.left = Math.max(4, Math.min(x, window.innerWidth - r.width - 4)) + "px";
+  m.style.top = Math.max(4, Math.min(y, window.innerHeight - r.height - 4)) + "px";
+  var first = m.querySelector("button");
+  if (first) first.focus();
+}
+
+function openSectionMenu(id, anchor, x, y) {
+  var st = prefsView();
+  var i = st.sections.map(function (s) { return s.id; }).indexOf(id);
+  if (i <= 0) return;
+  var sec = st.sections[i];
+  var sorts = [["manual", "Sort: my order"], ["alpha", "Sort: A–Z"], ["recent", "Sort: recent activity"]];
+  var items = [["sec-rename", "Rename…"]].concat(sorts.map(function (s) {
+    return ["sec-sort-" + s[0], (sec.sort === s[0] ? "✓ " : "") + s[1]];
+  }));
+  if (i > 1) items.push(["sec-up", "Move up"]);
+  if (i < st.sections.length - 1) items.push(["sec-down", "Move down"]);
+  items.push(["sec-new", "New section…"]);
+  items.push(["sec-delete", "Delete section", "danger"]);
+  if (x === undefined) { var r = anchor.getBoundingClientRect(); x = r.left; y = r.bottom + 2; }
+  showSideMenu(x, y, items, { sec: id });
+}
+
+document.addEventListener("contextmenu", function (e) {
+  if (!window.HyttePrefs || !e.target.closest) return;
+  var a = e.target.closest(".side-conv");
+  if (!a) {
+    // Elsewhere in the conversation list: a custom section gets its own
+    // menu, anything else offers a new section.
+    if (!e.target.closest("#side-convs")) return;
+    e.preventDefault();
+    var secEl = e.target.closest(".side-section");
+    var key = secEl ? secEl.dataset.sec : "";
+    if (key && key !== HyttePrefs.FAV && key !== "channels" && key !== "dms") openSectionMenu(key, secEl, e.clientX, e.clientY);
+    else showSideMenu(e.clientX, e.clientY, [["sec-new", "New section…"]], {});
+    return;
+  }
+  e.preventDefault();
+  var id = Number(a.dataset.ch);
+  var where = HyttePrefs.sectionOf(prefsView(), id);
+  var items = [["fav", where === HyttePrefs.FAV ? "Remove from favourites" : "Add to favourites"], ["move", "Move to section…"]];
+  if (where && where !== HyttePrefs.FAV) items.push(["unplace", "Remove from section"]);
+  var x = e.clientX, y = e.clientY;
+  if (!x && !y) { var r = a.getBoundingClientRect(); x = r.left + 24; y = r.bottom; }
+  showSideMenu(x, y, items, { ch: String(id) });
+});
+
+// Drag and drop between sections. Within a section sorted "my order",
+// the drop position sets the order.
+var sideDrag = null;
+document.addEventListener("dragstart", function (e) {
+  var a = e.target.closest && e.target.closest(".side-conv");
+  if (!a) return;
+  sideDrag = Number(a.dataset.ch);
+  e.dataTransfer.effectAllowed = "move";
+  e.dataTransfer.setData("text/x-hytte-conv", a.dataset.ch);
+  document.body.classList.add("side-dragging");
+});
+document.addEventListener("dragend", function () {
+  sideDrag = null;
+  document.body.classList.remove("side-dragging");
+  document.querySelectorAll(".side-drop-before, .side-drop-into").forEach(function (n) { n.classList.remove("side-drop-before", "side-drop-into"); });
+});
+function sideDropTarget(e) {
+  if (sideDrag === null) return null;
+  var sec = e.target.closest && e.target.closest("#side-convs .side-section");
+  if (!sec) return null;
+  var before = null;
+  if (sec.dataset.manual) {
+    var items = Array.from(sec.querySelectorAll(".side-conv"));
+    before = items.find(function (it) { var r = it.getBoundingClientRect(); return e.clientY < r.top + r.height / 2; }) || null;
+  }
+  return { sec: sec, before: before };
+}
+document.addEventListener("dragover", function (e) {
+  var t = sideDropTarget(e);
+  if (!t) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = "move";
+  document.querySelectorAll(".side-drop-before, .side-drop-into").forEach(function (n) { n.classList.remove("side-drop-before", "side-drop-into"); });
+  if (t.before) t.before.classList.add("side-drop-before");
+  else t.sec.classList.add("side-drop-into");
+});
+document.addEventListener("drop", function (e) {
+  var t = sideDropTarget(e);
+  if (!t) return;
+  e.preventDefault();
+  var id = sideDrag;
+  var to = t.sec.dataset.place || "";
+  var op = { op: "place", ch: id, to: to };
+  if (to && t.before) {
+    var ids = Array.from(t.sec.querySelectorAll(".side-conv")).map(function (n) { return Number(n.dataset.ch); }).filter(function (x) { return x !== id; });
+    op.index = ids.indexOf(Number(t.before.dataset.ch));
+  }
+  changePrefs(op);
+});
+
+// ── Voice messages (1.3) ─────────────────────────────────────────────────────
+
+var playingVoice = null; // the Audio element playing now, one at a time
+
+// voicePlayer is the compact player for a voice message: play/pause, a
+// waveform that shows progress and seeks, speed and download. Nothing is
+// fetched until play (or a seek) is pressed.
+function voicePlayer(a, v, name) {
+  var wrap = el("div", "voice");
+  var play = el("button", "voice-play", "▶");
+  play.type = "button";
+  play.title = "Play voice message";
+  play.setAttribute("aria-label", "Play voice message");
+  var wave = el("div", "voice-wave");
+  wave.tabIndex = 0;
+  wave.setAttribute("role", "slider");
+  wave.setAttribute("aria-label", "Voice message position");
+  wave.setAttribute("aria-valuemin", "0");
+  wave.setAttribute("aria-valuemax", String(Math.round(v.d)));
+  wave.setAttribute("aria-valuenow", "0");
+  var bars = v.bars.map(function (b) {
+    var s = el("span", "voice-bar");
+    s.style.height = Math.max(10, Math.round((b / 255) * 100)) + "%";
+    wave.appendChild(s);
+    return s;
+  });
+  var time = el("span", "voice-time", HytteVoice.fmtDuration(v.d));
+  var speed = el("button", "voice-speed", "1×");
+  speed.type = "button";
+  speed.title = "Playback speed";
+  var save = el("button", "chat-media-save", "⤓");
+  save.type = "button";
+  save.title = "Download " + name;
+  save.setAttribute("aria-label", "Download " + name);
+  save.addEventListener("click", function () { saveFile(a, name); });
+  [play, wave, time, speed, save].forEach(function (n) { wrap.appendChild(n); });
+
+  var audio = null, loading = null, rate = 1;
+  function total() { return audio && isFinite(audio.duration) && audio.duration > 0 ? audio.duration : v.d; }
+  function paint() {
+    var t = audio ? audio.currentTime : 0;
+    var frac = Math.min(1, t / total());
+    var n = Math.round(frac * bars.length);
+    bars.forEach(function (b, i) { b.classList.toggle("played", i < n); });
+    time.textContent = t > 0 ? HytteVoice.fmtDuration(t) + " / " + HytteVoice.fmtDuration(total()) : HytteVoice.fmtDuration(v.d);
+    wave.setAttribute("aria-valuenow", String(Math.round(t)));
+  }
+  function setIcon(p) {
+    play.textContent = p ? "❚❚" : "▶";
+    play.title = p ? "Pause" : "Play voice message";
+    play.setAttribute("aria-label", play.title);
+  }
+  function ensure() {
+    if (audio) return Promise.resolve(audio);
+    if (loading) return loading;
+    play.disabled = true;
+    play.textContent = "…";
+    loading = fileURL(a).then(function (u) {
+      audio = new Audio(u);
+      audio.preload = "auto";
+      audio.playbackRate = rate;
+      audio.addEventListener("timeupdate", paint);
+      audio.addEventListener("play", function () {
+        if (playingVoice && playingVoice !== audio) playingVoice.pause();
+        playingVoice = audio;
+        setIcon(true);
+      });
+      audio.addEventListener("pause", function () { setIcon(false); });
+      audio.addEventListener("ended", function () { setIcon(false); audio.currentTime = 0; paint(); });
+      play.disabled = false;
+      setIcon(false);
+      return audio;
+    }, function (err) {
+      loading = null;
+      play.disabled = false;
+      play.textContent = "⚠";
+      play.title = "Voice message can't be decrypted";
+      throw err;
+    });
+    return loading;
+  }
+  function start(p) { var r = p.play(); if (r && r.catch) r.catch(function () {}); }
+  function seek(frac) {
+    ensure().then(function (p) {
+      p.currentTime = Math.max(0, Math.min(1, frac)) * total();
+      paint();
+      if (p.paused) start(p);
+    }, function () {});
+  }
+  play.addEventListener("click", function () {
+    ensure().then(function (p) { if (p.paused) start(p); else p.pause(); }, function () {});
+  });
+  wave.addEventListener("click", function (e) {
+    var r = wave.getBoundingClientRect();
+    if (r.width > 0) seek((e.clientX - r.left) / r.width);
+  });
+  wave.addEventListener("keydown", function (e) {
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+    e.preventDefault();
+    var t = audio ? audio.currentTime : 0;
+    seek((t + (e.key === "ArrowRight" ? 5 : -5)) / total());
+  });
+  speed.addEventListener("click", function () {
+    rate = rate === 1 ? 1.5 : rate === 1.5 ? 2 : 1;
+    speed.textContent = rate + "×";
+    if (audio) audio.playbackRate = rate;
+  });
+  return wrap;
+}
+
+function renderVoiceBar(comp) {
+  var r = comp.rec;
+  var bar = comp.voiceBar;
+  if (!r) {
+    bar.hidden = true;
+    bar.innerHTML = "";
+    return;
+  }
+  bar.hidden = false;
+  if (r.state === "recording") {
+    bar.innerHTML =
+      '<span class="voice-rec-dot" aria-hidden="true"></span>' +
+      '<span class="voice-rec-time">' + HytteVoice.fmtDuration(r.elapsed) + " / " + HytteVoice.fmtDuration(HytteVoice.MAX_SECONDS) + "</span>" +
+      '<span class="voice-rec-level"><span class="voice-rec-level-fill"></span></span>' +
+      '<span class="voice-rec-label">Recording… <b>Esc</b> to cancel</span>' +
+      '<button type="button" class="btn btn-sm btn-ghost" data-act="voice-discard">Cancel</button>' +
+      '<button type="button" class="btn btn-sm btn-accent" data-act="voice-stop">Stop</button>';
+    return;
+  }
+  bar.innerHTML =
+    '<button type="button" class="btn btn-sm btn-ghost voice-preview-btn" data-act="voice-preview" title="Listen">' + (r.previewing ? "❚❚" : "▶") + "</button>" +
+    '<span class="voice-rec-label">' + VOICE_SVG + " Voice message · " + HytteVoice.fmtDuration(r.elapsed) + "</span>" +
+    '<button type="button" class="btn btn-sm btn-ghost btn-danger-ghost" data-act="voice-discard">Delete</button>' +
+    '<button type="button" class="btn btn-sm btn-accent" data-act="voice-send"' + (r.sending ? " disabled" : "") + ">" +
+    (r.sending ? "Sending…" : "Send") + "</button>";
+}
+
+function stopVoiceTracks(r) {
+  if (r.tick) clearInterval(r.tick);
+  r.tick = null;
+  if (r.stream) r.stream.getTracks().forEach(function (t) { t.stop(); });
+  if (r.ctx && r.ctx.state !== "closed") r.ctx.close().catch(function () {});
+}
+
+function startVoice(comp) {
+  if (comp.rec || !window.HytteVoice) return;
+  if (comp.editingId !== null) exitEdit(comp);
+  var target = composerTarget(comp);
+  if (!target) return;
+  var mime = HytteVoice.pickMime(function (m) { return MediaRecorder.isTypeSupported(m); });
+  var r = { state: "starting", target: target, chunks: [], levels: [], elapsed: 0, mime: mime };
+  comp.rec = r;
+  navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } }).then(function (stream) {
+    if (comp.rec !== r) { stream.getTracks().forEach(function (t) { t.stop(); }); return; }
+    r.stream = stream;
+    var opts = { audioBitsPerSecond: HytteVoice.BITRATE };
+    if (mime) opts.mimeType = mime;
+    r.recorder = new MediaRecorder(stream, opts);
+    r.mime = r.recorder.mimeType || mime || "audio/webm";
+    r.recorder.ondataavailable = function (e) { if (e.data && e.data.size) r.chunks.push(e.data); };
+    r.recorder.onstop = function () {
+      stopVoiceTracks(r);
+      if (comp.rec !== r) return;
+      r.blob = new Blob(r.chunks, { type: HytteVoice.baseMime(r.mime) });
+      r.state = "review";
+      renderVoiceBar(comp);
+    };
+    try {
+      var AC = window.AudioContext || window.webkitAudioContext;
+      r.ctx = new AC();
+      r.analyser = r.ctx.createAnalyser();
+      r.analyser.fftSize = 1024;
+      r.ctx.createMediaStreamSource(stream).connect(r.analyser);
+    } catch (_) { r.analyser = null; }
+    var buf = r.analyser ? new Float32Array(r.analyser.fftSize) : null;
+    r.started = performance.now();
+    r.recorder.start(1000);
+    r.state = "recording";
+    renderVoiceBar(comp);
+    r.tick = setInterval(function () {
+      r.elapsed = (performance.now() - r.started) / 1000;
+      var level = 0;
+      if (r.analyser) {
+        r.analyser.getFloatTimeDomainData(buf);
+        var sum = 0;
+        for (var i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
+        level = Math.min(1, Math.sqrt(sum / buf.length) * 4);
+      }
+      r.levels.push(level);
+      var t = comp.voiceBar.querySelector(".voice-rec-time");
+      if (t) t.textContent = HytteVoice.fmtDuration(r.elapsed) + " / " + HytteVoice.fmtDuration(HytteVoice.MAX_SECONDS);
+      var fill = comp.voiceBar.querySelector(".voice-rec-level-fill");
+      if (fill) fill.style.width = Math.round(level * 100) + "%";
+      if (r.elapsed >= HytteVoice.MAX_SECONDS) stopVoice(comp);
+    }, 50);
+  }).catch(function (err) {
+    if (comp.rec === r) comp.rec = null;
+    renderVoiceBar(comp);
+    toast(err && err.name === "NotAllowedError"
+      ? "Microphone access was denied: allow it in the browser to record"
+      : "Can't record: " + ((err && err.message) || "no microphone"), "error");
+  });
+}
+
+function stopVoice(comp) {
+  var r = comp.rec;
+  if (!r || r.state !== "recording") return;
+  r.elapsed = (performance.now() - r.started) / 1000;
+  r.state = "stopping";
+  if (r.tick) clearInterval(r.tick);
+  r.tick = null;
+  try { r.recorder.stop(); } catch (_) { stopVoiceTracks(r); }
+}
+
+function discardVoice(comp) {
+  var r = comp.rec;
+  if (!r) return;
+  comp.rec = null;
+  if (r.recorder && r.recorder.state !== "inactive") {
+    try { r.recorder.stop(); } catch (_) { /* already stopped */ }
+  }
+  stopVoiceTracks(r);
+  if (r.preview) { r.preview.pause(); URL.revokeObjectURL(r.preview.src); }
+  renderVoiceBar(comp);
+}
+
+function toggleVoicePreview(comp) {
+  var r = comp.rec;
+  if (!r || !r.blob) return;
+  if (!r.preview) {
+    r.preview = new Audio(URL.createObjectURL(r.blob));
+    r.preview.addEventListener("ended", function () { r.previewing = false; renderVoiceBar(comp); });
+  }
+  if (r.previewing) { r.preview.pause(); r.previewing = false; }
+  else {
+    var p = r.preview.play();
+    if (p && p.catch) p.catch(function () {});
+    r.previewing = true;
+  }
+  renderVoiceBar(comp);
+}
+
+function sendVoice(comp) {
+  var r = comp.rec;
+  if (!r || r.state !== "review" || r.sending) return;
+  if (r.elapsed < HytteVoice.MIN_SECONDS || !r.blob || !r.blob.size) {
+    toast("That recording is too short", "warn");
+    return;
+  }
+  if (!(wsOnline() && S.helloSeen)) return toast("Not connected — try again in a moment", "error");
+  if (r.preview) { r.preview.pause(); r.previewing = false; }
+  r.sending = true;
+  renderVoiceBar(comp);
+  var file = new File([r.blob], HytteVoice.fileName(new Date(), r.mime), { type: HytteVoice.baseMime(r.mime) });
+  uploadEncrypted(file).then(function (att) {
+    att.voice = HytteVoice.meta(r.elapsed, r.levels);
+    var payload = { t: "", a: [att] };
+    if (comp.quote) payload.q = comp.quote;
+    return sealFor(r.target.ch, r.target.parent, payload);
+  }).then(function (content) {
+    wsSend("newMessage", { channel: r.target.ch.id, parent: r.target.parent, content: content });
+    clearQuote(comp);
+    discardVoice(comp);
+  }).catch(function (err) {
+    r.sending = false;
+    renderVoiceBar(comp);
+    toast("Voice message not sent: " + ((err && err.message) || "upload failed"), "error");
+  });
+}
+
+// ── Quote-replies & forwarding (1.3) ──────────────────────────────────────────
+
+// quoteSnippet is the one-line preview of a decrypted message for a quote.
+function quoteSnippet(dec) {
+  if (!dec || dec.error) {
+    return { text: dec && dec.error === "nokey" ? "🔒 Encrypted message (key not on this device)" : "⚠ Message can't be decrypted", muted: true };
+  }
+  var text = dec.fwd ? (dec.fwd.c || dec.fwd.t) : dec.text;
+  var x = HytteQuotes.excerpt(HytteQuotes.restoreMentions(text), 240);
+  if (x) return { text: x, muted: false };
+  var v = dec.att && dec.att[0] && dec.att[0].voice && window.HytteVoice ? HytteVoice.parse(dec.att[0].voice) : null;
+  if (v) return { text: "🎤 Voice message (" + HytteVoice.fmtDuration(v.d) + ")", muted: true };
+  if (dec.att && dec.att.length) return { text: "📎 " + dec.att.length + (dec.att.length === 1 ? " attachment" : " attachments"), muted: true };
+  if (dec.poll) return { text: "📊 Poll", muted: true };
+  return { text: "(empty message)", muted: true };
+}
+
+function paintQuote(box, author, ts, snip, note) {
+  box.innerHTML = "";
+  var head = el("span", "msg-quote-head");
+  head.innerHTML = avatarHTML(author, "avatar-xs") + "<b>" + esc(displayName(author)) + "</b>";
+  if (ts) {
+    var t = el("span", "msg-quote-time", fmtDay(ts) + " " + fmtTime(ts));
+    t.title = fmtFull(ts);
+    head.appendChild(t);
+  }
+  if (note) head.appendChild(el("span", "msg-quote-note", note));
+  box.appendChild(head);
+  var body = el("span", "msg-quote-text" + (snip.muted ? " muted" : ""), snip.text);
+  box.appendChild(body);
+  paintAvatars(box);
+}
+
+// loadedMessage finds a message already rendered in channel chId.
+function loadedMessage(id, chId) {
+  var cards = cardsFor(id);
+  for (var i = 0; i < cards.length; i++) {
+    if (cards[i]._msg && Number(cards[i].dataset.channel) === chId) return cards[i]._msg;
+  }
+  return null;
+}
+
+// renderQuote shows what a reply quotes. The quoted message itself is shown
+// whenever it can be loaded, so a quote can't put words in someone's mouth;
+// the excerpt embedded by the quoter is only shown, marked as such, when the
+// original is gone.
+function renderQuote(card, ch, q) {
+  var box = card.querySelector(".msg-quote");
+  if (!box) return;
+  var seq = (box._seq || 0) + 1;
+  box._seq = seq;
+  if (!q || !window.HytteQuotes) {
+    box.hidden = true;
+    box.innerHTML = "";
+    return;
+  }
+  box.hidden = false;
+  box.disabled = true;
+  box.className = "msg-quote msg-quote-loading";
+  box.textContent = "Loading quoted message…";
+  var local = loadedMessage(q.id, ch.id);
+  (local ? Promise.resolve({ message: local }) : fetchRefMessage(q.id)).then(function (res) {
+    if (box._seq !== seq) return;
+    var real = res && !res.unavailable ? res.message : null;
+    var verdict = HytteQuotes.quoteVerdict(q, real, ch.id);
+    if (verdict === "real") {
+      return openMessage(real, ch).then(function (dec) {
+        if (box._seq !== seq) return;
+        box.className = "msg-quote";
+        box.disabled = false;
+        box.dataset.id = String(real.id);
+        box.dataset.channel = String(real.channel);
+        box.dataset.parent = String(real.parent || 0);
+        box.title = "Jump to the quoted message";
+        paintQuote(box, real.author, real.ts, quoteSnippet(dec), "");
+      });
+    }
+    box.className = "msg-quote msg-quote-gone";
+    box.disabled = true;
+    box.removeAttribute("title");
+    if (verdict === "foreign" || !q.x) {
+      paintQuote(box, q.a, q.ts, { text: "Quoted message is no longer available", muted: true }, "");
+      return;
+    }
+    paintQuote(box, q.a, q.ts, { text: q.x, muted: false }, "original deleted · as quoted by " + displayName(card.dataset.author));
+  });
+}
+
+function clearQuote(comp) {
+  comp.quote = null;
+  if (!comp.quoteBar) return;
+  comp.quoteBar.hidden = true;
+  comp.quoteBar.innerHTML = "";
+}
+
+function setQuote(comp, q, dec) {
+  comp.quote = q;
+  var snip = quoteSnippet(dec);
+  comp.quoteBar.innerHTML =
+    '<span class="chat-quote-label">' + QUOTE_SVG + " Replying to <b>" + esc(displayName(q.a)) + "</b></span>" +
+    '<span class="chat-quote-text">' + esc(snip.text) + "</span>" +
+    '<button type="button" class="btn btn-sm btn-ghost" data-act="cancel-quote" title="Remove quote (Esc)">×</button>';
+  comp.quoteBar.hidden = false;
+}
+
+function startQuote(card) {
+  var ch = S.channels.get(Number(card.dataset.channel));
+  var msg = card._msg;
+  if (!ch || !msg || !window.HytteQuotes) return;
+  var comp = card.dataset.ctx === "channel" ? COMPOSERS.main : COMPOSERS.thread;
+  if (!comp) return;
+  openMessage(msg, ch).then(function (dec) {
+    if (dec.error) return toast("This message can't be read on this device yet", "error");
+    var q = HytteQuotes.buildQuote(msg, {
+      text: dec.fwd ? (dec.fwd.c || dec.fwd.t) : HytteQuotes.restoreMentions(dec.text),
+      att: dec.att,
+    }, !(Number(ch.retentionSeconds) > 0));
+    if (!q) return;
+    if (comp.editingId !== null) exitEdit(comp);
+    setQuote(comp, q, dec);
+    comp.input.focus();
+  });
+}
+
+// editedForwardPayload rebuilds a forwarded message with a new comment,
+// keeping the forwarded text, files, images and previews as they were.
+function editedForwardPayload(body, comment) {
+  var p = HytteQuotes.editForward(body._fwd, comment);
+  p.a = body._att || [];
+  if (body._imgs && Object.keys(body._imgs).length) p.i = body._imgs;
+  if (body._prev && body._prev.length) p.p = body._prev;
+  return p;
+}
+
+function renderForward(bodyEl, r) {
+  var f = r.fwd;
+  if (f.c) renderMarkdown(bodyEl, f.c, r.imgs);
+  else bodyEl.innerHTML = "";
+  var box = el("div", "msg-fwd");
+  var head = el("div", "msg-fwd-head");
+  head.innerHTML = FORWARD_SVG + " <span>Forwarded · originally from <b>" + esc(displayName(f.a)) + "</b> " +
+    '<span class="msg-fwd-handle">@' + esc(f.a) + "</span>" +
+    (f.from ? " · " + esc(f.from) : "") +
+    (f.ts ? " · " + esc(fmtDay(f.ts) + " " + fmtTime(f.ts)) : "") + "</span>";
+  head.title = "The person who forwarded this says it came from @" + f.a +
+    ". The original signature stays in the source conversation and can't be checked here.";
+  box.appendChild(head);
+  var inner = el("div", "msg-fwd-body");
+  box.appendChild(inner);
+  bodyEl.appendChild(box);
+  if (f.t) renderMarkdown(inner, f.t, r.imgs);
+  renderFiles(inner, r.att);
+  renderPreviews(inner, r.prev);
+}
+
+// reuploadAttachments decrypts each file and uploads it again under a new
+// key, so a forward shares nothing (no key, no upload) with the original.
+function reuploadAttachments(att) {
+  return Promise.all((att || []).filter(validAttachment).map(function (a) {
+    return fetch(a.u, { credentials: "same-origin" })
+      .then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return r.arrayBuffer(); })
+      .then(function (buf) { return E2E.decryptFile(a.k, buf); })
+      .then(function (plain) {
+        return uploadEncrypted(new File([plain], String(a.n || "file").slice(0, 200), { type: typeof a.m === "string" ? a.m : "" }));
+      })
+      .then(function (n) {
+        if (a.voice && typeof a.voice === "object") n.voice = a.voice;
+        return n;
+      });
+  }));
+}
+
+// pickForwardTarget asks where to forward to. Resolves { ch, comment,
+// includeFrom } or null.
+function pickForwardTarget(src) {
+  var list = Array.from(S.channels.values()).sort(function (a, b) {
+    return (b.lastId || 0) - (a.lastId || 0) || channelLabel(a).localeCompare(channelLabel(b));
+  });
+  if (!list.length) return Promise.resolve(null);
+  var html =
+    '<label class="auth-field"><span>Forward to</span>' +
+    '<input id="fwd-filter" class="auth-input" type="search" placeholder="Find a conversation" autocomplete="off"></label>' +
+    '<div class="fwd-list" role="radiogroup" aria-label="Conversations">' +
+    list.map(function (c, i) {
+      return '<label class="fwd-option" data-label="' + esc(channelLabel(c).toLowerCase()) + '">' +
+        '<input type="radio" name="target" value="' + c.id + '"' + (i === 0 ? " checked" : "") + "> " +
+        esc(channelLabel(c)) + (c.id === src.id ? ' <span class="muted">(this conversation)</span>' : "") + "</label>";
+    }).join("") + "</div>" +
+    '<label class="auth-field"><span>Add a message (optional)</span>' +
+    '<textarea name="comment" class="auth-input" rows="2" maxlength="4000"></textarea></label>' +
+    '<label class="modal-check"><input type="checkbox" name="includeFrom" checked> Say where it came from (' + esc(channelLabel(src)) + ")</label>" +
+    '<p class="modal-note">The text is encrypted again for the new conversation and files are uploaded again. ' +
+    "Its members see who wrote it originally, as stated by you.</p>";
+  var p = dialog("Forward message", html, "Forward");
+  var filter = $("fwd-filter");
+  if (filter) {
+    filter.addEventListener("input", function () {
+      var q = filter.value.trim().toLowerCase();
+      var first = null;
+      document.querySelectorAll("#dialog-body .fwd-option").forEach(function (o) {
+        var show = !q || o.dataset.label.indexOf(q) >= 0;
+        o.hidden = !show;
+        if (show && !first) first = o;
+      });
+      var checked = document.querySelector("#dialog-body .fwd-option input:checked");
+      if (first && (!checked || checked.closest(".fwd-option").hidden)) first.querySelector("input").checked = true;
+    });
+    filter.addEventListener("keydown", function (e) { if (e.key === "Enter") { e.preventDefault(); $("dialog-ok").click(); } });
+    filter.focus();
+  }
+  return p.then(function (f) {
+    if (!f) return null;
+    var sel = f.querySelector('input[name="target"]:checked');
+    var ch = sel && S.channels.get(Number(sel.value));
+    if (!ch) return null;
+    return { ch: ch, comment: f.comment.value, includeFrom: f.includeFrom.checked };
+  });
+}
+
+function startForward(card) {
+  var ch = S.channels.get(Number(card.dataset.channel));
+  var msg = card._msg;
+  if (!ch || !msg || !window.HytteQuotes) return;
+  openMessage(msg, ch).then(function (dec) {
+    var why = HytteQuotes.forwardBlock(ch, dec);
+    if (why) return toast(why, "warn");
+    return pickForwardTarget(ch).then(function (sel) {
+      if (!sel) return;
+      if (!(wsOnline() && S.helloSeen)) return toast("Not connected — try again in a moment", "error");
+      if (dec.att && dec.att.length) toast("Encrypting and uploading files again…");
+      return reuploadAttachments(dec.att).then(function (att) {
+        var payload = HytteQuotes.buildForward({
+          author: msg.author, ts: msg.ts, text: dec.text, imgs: dec.imgs, prev: dec.prev, fwd: dec.fwd,
+        }, att, { comment: sel.comment, from: sel.includeFrom ? channelLabel(ch) : "" });
+        return sealFor(sel.ch, 0, payload);
+      }).then(function (content) {
+        wsSend("newMessage", { channel: sel.ch.id, parent: 0, content: content });
+        toast("Forwarded to " + channelLabel(sel.ch), "success");
+      });
+    });
+  }).catch(function (err) { toast("Forward failed: " + ((err && err.message) || "unknown error"), "error"); });
 }
 
 // ── Pinned Messages & Personal Bookmarks (Phase 1.2) ────────────────────────
@@ -9641,6 +11300,15 @@ var ACTIONS = {
   },
   "refresh-activity": function () { wsSend("listActivity", {}); },
   "close-drawer": function () { closeRightPanels(null); },
+  schedule: function (el) { var c = composerOf(el); if (c) scheduleFromComposer(c); },
+  "open-scheduled": function () {
+    if (S.activeDrawer === "scheduled") closeRightPanels(null);
+    else openScheduledDrawer();
+  },
+  "sched-send-now": function (el) { wsSend("rescheduleMessage", { id: Number(el.dataset.id), sendAt: Date.now() }); },
+  "sched-reschedule": function (el) { rescheduleItem(Number(el.dataset.id)); },
+  "sched-edit": function (el) { editScheduledItem(Number(el.dataset.id)); },
+  "sched-cancel": function (el) { cancelScheduledItem(Number(el.dataset.id)); },
   "jump-ref": function (el) {
     jumpToMessage(Number(el.dataset.id), Number(el.dataset.channel), Number(el.dataset.parent));
   },
@@ -9763,6 +11431,25 @@ var ACTIONS = {
   "new-dm": function () { openCreate("dm"); },
   "dm-user": function (el) { closeModals(); dmUser(el.dataset.user); },
   "user-card": function (el) { showUserCard(el.dataset.user); },
+  "open-groups": openGroupsDialog,
+  "group-card": function (el) { showGroupCard(Number(el.dataset.id)); },
+  "new-group": function () { editGroup(0); },
+  "edit-group": function (el) { editGroup(Number(el.dataset.id)); },
+  "mention-group": function (el) { mentionGroup(el.dataset.handle); },
+  "bot-ui": function (el) { clickBotButton(el); },
+  "dismiss-ephemeral": function (el) { dismissEphemeral(Number(el.dataset.id)); },
+  "leave-group": function (el) {
+    var g = groupByID(Number(el.dataset.id));
+    if (!g) return;
+    confirmDialog("Leave @" + g.handle + "?", "Mentions of @" + g.handle + " won't notify you any more.", "Leave")
+      .then(function (ok) { if (ok) wsSend("groupMembers", { id: g.id, remove: [S.me] }); });
+  },
+  "delete-group": function (el) {
+    var g = groupByID(Number(el.dataset.id));
+    if (!g) return;
+    confirmDialog("Delete @" + g.handle + "?", "Mentions of @" + g.handle + " stop notifying anyone. Messages stay as they are.", "Delete")
+      .then(function (ok) { if (ok) wsSend("deleteGroup", { id: g.id }); });
+  },
   "recovery-key": newRecoveryKey,
   profile: openProfile,
   "verify-dm": function () { var p = dmPeer(currentChannel()); if (p) verifyUser(p); },
@@ -9846,6 +11533,40 @@ var ACTIONS = {
   send: function (el) { var c = composerOf(el); if (c) send(c); },
   attach: function (el) { var c = composerOf(el); if (c) openAttach(c); },
   "cancel-edit": function (el) { var c = composerOf(el); if (c) { exitEdit(c); c.input.focus(); } },
+  "toggle-fav": function () { var ch = currentChannel(); if (ch) toggleFav(ch.id); },
+  "move-to-section": function () { var ch = currentChannel(); if (ch) pickSection(ch.id); },
+  "side-collapse": function (el) {
+    var key = el.dataset.key;
+    var v = HyttePrefs.layout(prefsView(), []);
+    var on = key === "channels" || key === "dms" ? !v.c[key]
+      : !(v.sections.filter(function (s) { return s.id === key; })[0] || {}).c;
+    changePrefs({ op: "collapse", key: key, on: on });
+  },
+  "section-menu": function (el) { openSectionMenu(el.dataset.id, el); },
+  "side-ctx": function (el) {
+    var m = $("side-ctx-menu");
+    var id = Number(m.dataset.ch);
+    var what = el.dataset.what;
+    closeMenus();
+    // Section items carry a section id, not a conversation.
+    if (what === "sec-new") newSection();
+    else if (what === "sec-rename") renameSection(m.dataset.sec);
+    else if (what === "sec-delete") deleteSection(m.dataset.sec);
+    else if (what === "sec-up" || what === "sec-down") moveSectionBy(m.dataset.sec, what === "sec-up" ? -1 : 1);
+    else if (what.indexOf("sec-sort-") === 0) changePrefs({ op: "sort", id: m.dataset.sec, sort: what.slice(9) });
+    if (what.indexOf("sec-") === 0 || !id) return;
+    if (what === "fav") toggleFav(id);
+    else if (what === "move") pickSection(id);
+    else if (what === "unplace") changePrefs({ op: "place", ch: id, to: "" });
+  },
+  "voice-record": function (el) { var c = composerOf(el); if (c) startVoice(c); },
+  "voice-stop": function (el) { var c = composerOf(el); if (c) stopVoice(c); },
+  "voice-discard": function (el) { var c = composerOf(el); if (c) { discardVoice(c); c.input.focus(); } },
+  "voice-preview": function (el) { var c = composerOf(el); if (c) toggleVoicePreview(c); },
+  "voice-send": function (el) { var c = composerOf(el); if (c) sendVoice(c); },
+  "cancel-quote": function (el) { var c = composerOf(el); if (c) { clearQuote(c); c.input.focus(); } },
+  quote: function (el, card) { startQuote(card); },
+  forward: function (el, card) { startForward(card); },
   // Message actions
   react: function (el, card) { toggleReactionPicker(Number(card.dataset.id), el); },
   reply: function (el, card) { var ch = S.channels.get(Number(card.dataset.channel)); if (ch) go(ch, Number(card.dataset.id)); },
@@ -9853,6 +11574,7 @@ var ACTIONS = {
   copy: function (el, card) {
     var text = plainOf(Number(card.dataset.id));
     if (text === null) return toast("This message can't be read on this device yet", "error");
+    if (window.HytteQuotes) text = HytteQuotes.restoreMentions(text);
     copyText(text).then(function () { toast("Copied!", "success"); }, function () { toast("Copy failed", "error"); });
   },
   "copy-link": function (el, card) {
