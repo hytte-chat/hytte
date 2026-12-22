@@ -547,3 +547,90 @@ func TestSidebarSectionMenu(t *testing.T) {
 		t.Errorf("JavaScript errors: %v", errs)
 	}
 }
+
+// Scheduled send: alice schedules a message, sees it in the composer hint
+// and the Scheduled drawer, edits it, then sends it now; bob receives the
+// edited text. A second one is cancelled and never arrives.
+func TestScheduledSend(t *testing.T) {
+	base := startServer(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+	alice := newBrowser(t, ctx, "alice")
+	bob := newBrowser(t, ctx, "bob")
+	alice.register(t, base, "alice")
+	bob.register(t, base, "bob")
+
+	// A first message gives #general its key.
+	alice.post(t, "morning")
+	bob.waitText(t, "morning")
+
+	schedule := func(text string) {
+		// Wait until no toast covers the button.
+		alice.waitJS(t, "schedule button clickable", `(function () {
+			var b = document.querySelector("#composer-main [data-act=schedule]"), r = b.getBoundingClientRect();
+			return b.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+		})()`)
+		alice.do(t, "type "+text, chromedp.SendKeys(chromedp.CSS(`#composer-main textarea`), text))
+		alice.do(t, "schedule "+text,
+			chromedp.Click(chromedp.CSS(`#composer-main [data-act=schedule]`)),
+			chromedp.WaitVisible(chromedp.CSS(`#dialog-body .sched-presets`)),
+			chromedp.Click(chromedp.CSS(`#dialog-ok`)),
+		)
+	}
+	schedule("see you at the cabin")
+	alice.waitJS(t, "composer cleared, hint shown", `document.querySelector("#composer-main textarea").value === "" &&
+		!document.querySelector("#composer-main .chat-scheduled").hidden &&
+		document.querySelector("#composer-main .chat-scheduled").textContent.indexOf("1 scheduled message") >= 0 &&
+		!document.getElementById("side-scheduled-btn").hidden && document.getElementById("side-scheduled-count").textContent === "1"`)
+	alice.shot(t, "scheduled-composer")
+
+	// The drawer decrypts it.
+	alice.do(t, "open drawer", chromedp.Click(chromedp.CSS(`#composer-main .chat-scheduled [data-act=open-scheduled]`)))
+	alice.waitJS(t, "drawer card", `Array.from(document.querySelectorAll("#scheduled-list .sched-card")).some(function (c) {
+		return c.textContent.indexOf("see you at the cabin") >= 0 && c.textContent.indexOf("in 1 hour") < 0;
+	})`)
+	alice.shot(t, "scheduled-drawer")
+
+	// Edit it.
+	alice.do(t, "edit", chromedp.Click(chromedp.CSS(`#scheduled-list .sched-card [data-act=sched-edit]`)))
+	alice.do(t, "new text",
+		chromedp.WaitVisible(chromedp.CSS(`#dialog-body textarea[name=text]`)),
+		chromedp.SetValue(chromedp.CSS(`#dialog-body textarea[name=text]`), "see you at the lake"),
+		chromedp.Click(chromedp.CSS(`#dialog-ok`)),
+	)
+	alice.waitJS(t, "edited", `Array.from(document.querySelectorAll("#scheduled-list .sched-card .drawer-card-body")).some(function (b) {
+		return b.textContent === "see you at the lake";
+	})`)
+
+	// Bob has seen nothing of it so far.
+	bob.waitJS(t, "nothing yet", `!Array.from(document.querySelectorAll(".msg .msg-body")).some(function (b) { return b.textContent.indexOf("see you at the") >= 0; })`)
+
+	// Send now.
+	alice.do(t, "send now", chromedp.Click(chromedp.CSS(`#scheduled-list .sched-card [data-act=sched-send-now]`)))
+	bob.waitText(t, "see you at the lake")
+	alice.waitText(t, "see you at the lake")
+	alice.waitJS(t, "list empty", `document.getElementById("side-scheduled-btn").hidden && document.querySelector("#composer-main .chat-scheduled").hidden`)
+
+	// Schedule another and cancel it.
+	alice.do(t, "close drawer", chromedp.Click(chromedp.CSS(`#scheduled-panel [data-act=close-drawer]`)))
+	schedule("never mind")
+	alice.waitJS(t, "second scheduled", `document.getElementById("side-scheduled-count").textContent === "1"`)
+	alice.do(t, "open drawer again", chromedp.Click(chromedp.CSS(`#side-scheduled-btn`)))
+	alice.do(t, "cancel",
+		chromedp.WaitVisible(chromedp.CSS(`#scheduled-list .sched-card [data-act=sched-cancel]`)),
+		chromedp.Click(chromedp.CSS(`#scheduled-list .sched-card [data-act=sched-cancel]`)),
+		chromedp.WaitVisible(chromedp.CSS(`#dialog-ok`)),
+		chromedp.Click(chromedp.CSS(`#dialog-ok`)),
+	)
+	alice.waitJS(t, "cancelled", `document.getElementById("side-scheduled-btn").hidden`)
+	if _, err := chromedp.Run(bob.ctx, chromedp.Sleep(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	bob.waitJS(t, "cancelled never arrives", `!Array.from(document.querySelectorAll(".msg .msg-body")).some(function (b) { return b.textContent.indexOf("never mind") >= 0; })`)
+
+	for _, b := range []*browser{alice, bob} {
+		if errs := b.errors(); len(errs) > 0 {
+			t.Errorf("%s: JavaScript errors: %v", b.name, errs)
+		}
+	}
+}

@@ -446,6 +446,24 @@ var migrations = []string{
 		version    INTEGER NOT NULL,
 		updated_at INTEGER NOT NULL
 	 );`,
+	// 28: scheduled messages (1.3). content is a normal v3 envelope,
+	// encrypted when it was scheduled; the server posts it at send_at after
+	// checking membership and the key again. status 'pending' waits,
+	// 'reencrypt' waits for the sender's browser to re-encrypt it for a new
+	// conversation key, 'failed' can't be sent (error says why).
+	`CREATE TABLE scheduled_messages (
+		id         INTEGER PRIMARY KEY,
+		user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+		parent_id  INTEGER NOT NULL DEFAULT 0,
+		content    TEXT    NOT NULL,
+		send_at    INTEGER NOT NULL,
+		created_at INTEGER NOT NULL,
+		status     TEXT    NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'reencrypt', 'failed')),
+		error      TEXT    NOT NULL DEFAULT ''
+	 );
+	 CREATE INDEX scheduled_due ON scheduled_messages(status, send_at);
+	 CREATE INDEX scheduled_user ON scheduled_messages(user_id);`,
 }
 
 // LegacySuffix is appended to a pre-E2E-v2 database (and its uploads

@@ -350,7 +350,8 @@ var S = {
   refCache: new Map(), // msgId -> Promise<{ message } | { unavailable: true }>
   refPending: new Map(), // msgId -> [resolve, ...]
   drafts: null,
-  activeDrawer: null,  // "pins" | "saved" | "activity" | null
+  activeDrawer: null,  // "pins" | "saved" | "activity" | "scheduled" | null
+  scheduled: new Map(), // id -> scheduled message (1.3)
   activityThreads: [],
   // Phase 2: custom server emoji & poll local vote tags
   customEmoji: new Map(), // name -> { name, url, createdBy, createdAt }
@@ -514,6 +515,9 @@ var HANDLERS = {
   hello: onHello,
   prefs: onPrefs,
   prefsConflict: onPrefsConflict,
+  scheduledList: onScheduledList,
+  scheduledItem: onScheduledItem,
+  scheduledRemoved: onScheduledRemoved,
   history: onHistory,
   historyAfter: onHistoryAfter,
   messageContext: onMessageContext,
@@ -543,7 +547,6 @@ var HANDLERS = {
   channelKeys: onChannelKeys,
   keyRequests: onKeyRequests,
   user: onUser,
-  prefs: onPrefs,
   notifySettings: applyNotify,
   role: onRole,
   setupNotice: onSetupNotice,
@@ -654,6 +657,7 @@ function onHello(h) {
   resetInFlightOutbox();
   if (!S.notify) loadNotify();
   startPrefs();
+  wsSend("listScheduled", {});
   sendPresence(true);
   updateTopbarMe();
   renderSidebar();
@@ -913,6 +917,12 @@ function updateSidebarShortcuts() {
   if (actBtn) actBtn.classList.toggle("active", S.activeDrawer === "activity");
   var savBtn = $("side-saved-btn");
   if (savBtn) savBtn.classList.toggle("active", S.activeDrawer === "saved");
+  var schBtn = $("side-scheduled-btn");
+  if (schBtn) {
+    schBtn.hidden = S.scheduled.size === 0;
+    schBtn.classList.toggle("active", S.activeDrawer === "scheduled");
+    $("side-scheduled-count").textContent = S.scheduled.size;
+  }
 }
 
 function updateTitle() {
@@ -995,6 +1005,7 @@ function renderFavButton() {
 }
 
 function renderHeader() {
+  updateScheduledHints();
   renderFavButton();
   var ch = currentChannel();
   if (!ch) return;
@@ -1181,6 +1192,8 @@ var BOOKMARK_SVG =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><path d="M19 21l-7-5-7 5V5a2 2 0 012-2h10a2 2 0 012 2z"/></svg>';
 var QUOTE_SVG =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><path d="M3 21c3 0 7-1 7-8V5H3v7h4c0 3-1 5-4 5z"/><path d="M14 21c3 0 7-1 7-8V5h-7v7h4c0 3-1 5-4 5z"/></svg>';
+var CLOCK_SVG =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>';
 var VOICE_SVG =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10v1a7 7 0 0014 0v-1"/><line x1="12" y1="18" x2="12" y2="22"/></svg>';
 var FORWARD_SVG =
@@ -2201,6 +2214,10 @@ function onChatError(msg) {
     if (failed) refreshOutboxCard(failed);
     flushOutbox();
   }
+  if (S.schedWait) {
+    S.schedWait.comp.sending = false;
+    S.schedWait = null;
+  }
   var ch = currentChannel();
   if (ch) ch.loading = false;
   toast(msg.message || "Error", "error");
@@ -2378,6 +2395,7 @@ function maybeNotify(ch, msg, plain) {
 // ══════════════════════════════════════════════════════════════════════════════
 
 function openThread(ch, rootId, opts) {
+  setTimeout(updateScheduledHints, 0);
   opts = opts || {};
   closeRightPanels("thread");
   var t = S.thread;
@@ -2492,6 +2510,7 @@ function makeComposer(slot, kind) {
     '<button type="button" class="btn btn-sm btn-ghost" data-act="cancel-edit">cancel</button></div>' +
     '<div class="chat-quote" hidden></div>' +
     '<div class="chat-voice" hidden></div>' +
+    '<div class="chat-scheduled" hidden></div>' +
     '<div class="chat-previews"></div>' +
     '<div class="chat-attachments"></div>' +
     '<div class="chat-input-wrap">' +
@@ -2507,6 +2526,7 @@ function makeComposer(slot, kind) {
       ? '<button type="button" class="btn btn-sm btn-ghost" data-act="attach" title="Attach a file">' +
         '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16"><path d="M21.44 11.05l-9.19 9.19a6 6 0 01-8.49-8.49l9.19-9.19a4 4 0 015.66 5.66l-9.2 9.19a2 2 0 01-2.83-2.83l8.49-8.48"/></svg></button>'
       : "") +
+    '<button type="button" class="btn btn-sm btn-ghost" data-act="schedule" title="Schedule message…" aria-label="Schedule message">' + CLOCK_SVG + "</button>" +
     '<button type="button" class="btn btn-sm btn-accent" data-act="send" title="Send (Enter)">' +
     '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg></button>' +
     "</div></div>" +
@@ -3906,6 +3926,7 @@ function onChannelKeys(ev) {
   });
   scheduleFulfil();
   if (changed.size) flushOutbox();
+  if (changed.size) reencryptScheduled();
 }
 
 function onKeyRequests(ev) {
@@ -6409,12 +6430,12 @@ function closeRightPanels(except) {
     if (cur && /\/t\/\d+$/.test(location.hash)) history.replaceState(null, "", hashFor(cur));
   }
   if (except !== "search" && searchOpen()) closeSearchPanel();
-  ["pins", "saved", "activity"].forEach(function (name) {
+  ["pins", "saved", "activity", "scheduled"].forEach(function (name) {
     if (name === except) return;
     var p = $(name + "-panel");
     if (p) p.hidden = true;
   });
-  if (except === "pins" || except === "saved" || except === "activity") {
+  if (except === "pins" || except === "saved" || except === "activity" || except === "scheduled") {
     S.activeDrawer = except;
     document.body.classList.add("drawer-open");
   } else {
@@ -6699,6 +6720,299 @@ function renderRefs(card, plainText) {
       });
     });
   });
+}
+
+// ── Scheduled send (1.3) ─────────────────────────────────────────────────────
+//
+// The message is encrypted when it is scheduled; the server posts the
+// envelope at its time. These are this account's waiting messages, kept in
+// sync between tabs by scheduledItem / scheduledRemoved events.
+
+function scheduleWhen(ms) {
+  var day = HytteScheduled.dayWord(ms, Date.now()) || new Date(ms).toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" });
+  return day + " at " + fmtTime(ms);
+}
+
+function onScheduledList(ev) {
+  if (!window.HytteScheduled) return;
+  S.scheduled = new Map();
+  (ev.items || []).forEach(function (raw) {
+    var it = HytteScheduled.normalize(raw);
+    if (it) S.scheduled.set(it.id, it);
+  });
+  scheduledChanged();
+  reencryptScheduled();
+}
+
+function onScheduledItem(ev) {
+  if (!window.HytteScheduled) return;
+  var it = HytteScheduled.normalize(ev.item);
+  if (!it) return;
+  S.scheduled.set(it.id, it);
+  var w = S.schedWait;
+  if (w && w.content === it.content) {
+    S.schedWait = null;
+    w.comp.sending = false;
+    if (w.comp.input.value.trim() === w.txt) clearComposerAfterSend(w.comp, w.target);
+    toast("Scheduled for " + scheduleWhen(it.sendAt), "success");
+  }
+  scheduledChanged();
+  if (it.status === "reencrypt") reencryptScheduled();
+}
+
+function onScheduledRemoved(ev) {
+  S.scheduled.delete(ev.id);
+  scheduledChanged();
+}
+
+function scheduledChanged() {
+  updateSidebarShortcuts();
+  updateScheduledHints();
+  if (S.activeDrawer === "scheduled") renderScheduledDrawer();
+}
+
+// updateScheduledHints shows "N scheduled messages" above each composer.
+function updateScheduledHints() {
+  if (!window.HytteScheduled) return;
+  var items = Array.from(S.scheduled.values());
+  document.querySelectorAll(".composer").forEach(function (root) {
+    var comp = root._composer, bar = root.querySelector(".chat-scheduled");
+    if (!comp || !bar) return;
+    var t = composerTarget(comp);
+    var n = t ? HytteScheduled.countFor(items, t.ch.id, t.parent) : 0;
+    bar.hidden = n === 0;
+    if (n) {
+      bar.innerHTML = CLOCK_SVG + "<span>" + n + (n === 1 ? " scheduled message" : " scheduled messages") + "</span>" +
+        '<button type="button" class="btn btn-sm btn-ghost" data-act="open-scheduled">View</button>';
+    }
+  });
+}
+
+function clearComposerAfterSend(comp, t) {
+  comp.input.value = "";
+  clearComposerDraft(t.ch.id, t.parent);
+  autosize(comp.input);
+  clearQuote(comp);
+  comp.pending = [];
+  renderAttachments(comp);
+  resetPreviews(comp);
+  comp.input.focus();
+}
+
+// pickSendTime asks when to send: presets or a custom date and time.
+// Resolves with unix ms, or null if cancelled.
+function pickSendTime(title, current) {
+  var now = Date.now();
+  var presets = HytteScheduled.presets(now);
+  var custom = HytteScheduled.toLocalInput(current || presets[1].at);
+  var html = '<div class="fwd-list sched-presets" role="radiogroup" aria-label="When">' +
+    presets.map(function (p, i) {
+      return '<label class="fwd-option"><input type="radio" name="when" value="' + p.at + '"' + (i === 0 && !current ? " checked" : "") + "> " +
+        esc(p.label) + ' <span class="muted">' + esc(scheduleWhen(p.at)) + "</span></label>";
+    }).join("") +
+    '<label class="fwd-option"><input type="radio" name="when" value="custom"' + (current ? " checked" : "") + "> Pick a date and time</label>" +
+    "</div>" +
+    '<label class="auth-field"><span>Date and time</span><input class="auth-input" type="datetime-local" name="at" value="' + esc(custom) + '"' +
+    ' min="' + esc(HytteScheduled.toLocalInput(now)) + '" max="' + esc(HytteScheduled.toLocalInput(now + HytteScheduled.MAX_AHEAD)) + '"></label>';
+  var p = dialog(title, html, "Schedule").then(function (f) {
+    if (!f) return null;
+    var sel = f.querySelector('input[name="when"]:checked');
+    var when = !sel || sel.value === "custom" ? HytteScheduled.fromLocalInput(f.at.value) : Number(sel.value);
+    var err = HytteScheduled.check(when, Date.now());
+    if (err) { toast(err, "warn"); return null; }
+    return when;
+  });
+  var at = document.querySelector('#dialog-body input[name="at"]');
+  if (at) at.addEventListener("input", function () {
+    var c = document.querySelector('#dialog-body input[name="when"][value="custom"]');
+    if (c) c.checked = true;
+  });
+  return p;
+}
+
+function scheduleFromComposer(comp) {
+  if (!window.HytteScheduled || comp.sending) return;
+  var t = composerTarget(comp);
+  if (!t) return;
+  if (comp.editingId !== null) return toast("Finish editing first", "warn");
+  if (!wsOnline() || !S.helloSeen) return toast("Not connected — try again in a moment", "error");
+  if (comp.pending.some(function (a) { return a.uploading; })) return toast("Still encrypting and uploading a file…", "warn");
+  var txt = comp.input.value.trim();
+  if (!comp.pending.length && (giphyCommand(txt) !== null || (window.HyttePolls && HyttePolls.parsePollCommand(txt)))) {
+    return toast("GIFs and polls can't be scheduled", "warn");
+  }
+  var payload = composePayload(comp, txt);
+  if (!payload.t && !payload.a.length) return toast("Write a message to schedule first", "warn");
+  closeSuggest(comp);
+  pickSendTime("Schedule message").then(function (when) {
+    if (!when) return;
+    if (payload.a.length && HytteScheduled.attachmentRisk(t.ch.retentionSeconds || 0, when, Date.now())) {
+      toast("Messages here disappear: files can only be scheduled within that time", "warn");
+      return;
+    }
+    comp.sending = true;
+    return payloadExtras(comp, payload.t, {})
+      .then(function (extra) { return sealFor(t.ch, t.parent, Object.assign(payload, extra)); })
+      .then(function (content) {
+        S.schedWait = { content: content, comp: comp, txt: txt, target: t };
+        if (!wsSend("scheduleMessage", { channel: t.ch.id, parent: t.parent, content: content, sendAt: when })) {
+          S.schedWait = null;
+          comp.sending = false;
+        }
+      });
+  }).catch(function (err) {
+    comp.sending = false;
+    if (err && err.message) toast(err.message, "error");
+  });
+}
+
+// openScheduled decrypts one of this account's scheduled messages. Only an
+// envelope this identity signed counts: the server must not be able to
+// hand us someone else's message to edit or re-sign as ours.
+function openScheduled(it) {
+  var ch = S.channels.get(it.channel);
+  var env = E2E.parseEnvelope(it.content);
+  var me = S.ident && S.keyOwner.get(S.ident.keyId);
+  if (!ch || !env || !me || env.k !== S.ident.keyId) return Promise.resolve(null);
+  return keyFor(ch.id, env.e).then(function (key) {
+    if (!key) return null;
+    return E2E.decryptMessage({ content: it.content, key: key, channel: ch.id, parent: it.parent, signPub: me.sign })
+      .then(function (r) { return r.verified ? { payload: r.payload || {}, epoch: env.e } : null; }, function () { return null; });
+  });
+}
+
+// reencryptScheduled encrypts waiting messages again for their
+// conversation's current key: the server asked (the key changed when it
+// was due), or this browser sees a newer key than the one used.
+var schedReencrypting = new Set();
+function reencryptScheduled() {
+  if (!window.HytteScheduled || !S.ident) return;
+  S.scheduled.forEach(function (it) {
+    var ch = S.channels.get(it.channel);
+    var env = E2E.parseEnvelope(it.content);
+    if (!ch || !env || !HytteScheduled.needsReencrypt(it, env.e, ch)) return;
+    var tag = it.id + ":" + it.content.length + ":" + it.content.slice(-16);
+    if (schedReencrypting.has(tag)) return;
+    schedReencrypting.add(tag);
+    var late = it.status === "reencrypt" && it.sendAt <= Date.now();
+    openScheduled(it).then(function (opened) {
+      if (!opened) {
+        it.stuck = true;
+        if (S.activeDrawer === "scheduled") renderScheduledDrawer();
+        return;
+      }
+      return sealFor(ch, it.parent, opened.payload).then(function (content) {
+        if (wsSend("editScheduled", { id: it.id, content: content }) && late) {
+          toast("Sending a scheduled message late because the conversation key changed", "warn");
+        }
+      });
+    }).catch(function () {
+      schedReencrypting.delete(tag); // try again with the next key update
+    });
+  });
+}
+
+function openScheduledDrawer() {
+  closeRightPanels("scheduled");
+  $("scheduled-panel").hidden = false;
+  renderScheduledDrawer();
+}
+
+function renderScheduledDrawer() {
+  var box = $("scheduled-list");
+  var items = HytteScheduled.sorted(Array.from(S.scheduled.values()));
+  if (!items.length) {
+    box.innerHTML = '<p class="drawer-empty">Nothing scheduled. Use the clock button next to Send to send a message later.</p>';
+    return;
+  }
+  Promise.all(items.map(function (it) { return openScheduled(it).then(function (o) { return { it: it, opened: o }; }); })).then(function (rows) {
+    if (S.activeDrawer !== "scheduled") return;
+    box.innerHTML = "";
+    rows.forEach(function (row) {
+      var it = row.it, ch = S.channels.get(it.channel);
+      var card = el("div", "drawer-card sched-card sched-" + it.status);
+      card.dataset.id = String(it.id);
+      var head = el("div", "drawer-card-head");
+      head.innerHTML = '<span class="drawer-card-who"><b>' + esc(ch ? channelLabel(ch) : "Conversation unavailable") + "</b>" +
+        '<span class="drawer-card-meta">' + (it.parent ? "in a thread" : "") + "</span></span>" +
+        '<span class="drawer-card-time" title="' + esc(fmtFull(it.sendAt)) + '">' + esc(scheduleWhen(it.sendAt)) + "</span>";
+      card.appendChild(head);
+      var state = "";
+      if (it.status === "failed") state = "⚠ Not sent: " + (it.error || "it can't be sent any more");
+      else if (it.status === "reencrypt" || it.stuck) {
+        state = row.opened ? "Waiting for the new conversation key…" : "⚠ Can't be re-encrypted on this device: the conversation key changed";
+      }
+      if (state) card.appendChild(el("div", "sched-state", state));
+      var body = el("div", "drawer-card-body");
+      if (!row.opened) {
+        body.classList.add("muted");
+        body.textContent = "🔒 Can't be opened on this device";
+      } else {
+        var p = row.opened.payload, text = typeof p.t === "string" ? p.t : "";
+        var preview = window.NotifyRules ? NotifyRules.preview(text, 280) : text.slice(0, 280);
+        var files = Array.isArray(p.a) ? p.a.length : 0;
+        body.textContent = preview || (files ? "📎 " + files + " attachment(s)" : "(empty message)");
+      }
+      card.appendChild(body);
+      var foot = el("div", "drawer-card-foot");
+      var btn = function (act, label, cls) {
+        var b = el("button", "btn btn-sm " + (cls || "btn-ghost"), label);
+        b.type = "button";
+        b.dataset.act = act;
+        b.dataset.id = String(it.id);
+        foot.appendChild(b);
+      };
+      if (ch && it.status !== "reencrypt") btn("sched-send-now", "Send now");
+      if (ch) btn("sched-reschedule", "Reschedule…");
+      if (ch && row.opened && it.status !== "reencrypt") btn("sched-edit", "Edit");
+      btn("sched-cancel", it.status === "failed" ? "Delete" : "Cancel", "btn-ghost danger");
+      card.appendChild(foot);
+      box.appendChild(card);
+    });
+  });
+}
+
+function rescheduleItem(id) {
+  var it = S.scheduled.get(id);
+  if (!it) return;
+  pickSendTime("Reschedule message", it.sendAt).then(function (when) {
+    if (when) wsSend("rescheduleMessage", { id: id, sendAt: when });
+  });
+}
+
+function editScheduledItem(id) {
+  var it = S.scheduled.get(id);
+  var ch = it && S.channels.get(it.channel);
+  if (!ch) return;
+  openScheduled(it).then(function (opened) {
+    if (!opened) return toast("This message can't be opened on this device", "error");
+    var p = opened.payload;
+    var text = typeof p.t === "string" ? p.t : "";
+    return dialog("Edit scheduled message",
+      '<label class="auth-field"><span>Message</span><textarea class="auth-input sched-edit-text" name="text" rows="5">' + esc(text) + "</textarea></label>", "Save")
+      .then(function (f) {
+        if (!f) return;
+        var txt = f.text.value.trim();
+        var files = Array.isArray(p.a) ? p.a : [];
+        if (!txt && !files.length) return toast("A message can't be empty: cancel it instead", "warn");
+        // Link previews belong to the old text: make new ones.
+        return payloadExtras(null, txt, { imgs: p.i }).then(function (extra) {
+          var next = Object.assign({}, p, { t: txt, a: files }, extra);
+          if (!extra.p) delete next.p;
+          if (!extra.i) delete next.i;
+          return sealFor(ch, it.parent, next);
+        }).then(function (content) { wsSend("editScheduled", { id: id, content: content }); });
+      });
+  }).catch(function (err) { if (err && err.message) toast(err.message, "error"); });
+}
+
+function cancelScheduledItem(id) {
+  var it = S.scheduled.get(id);
+  if (!it) return;
+  var failed = it.status === "failed";
+  confirmDialog(failed ? "Delete this message?" : "Cancel this scheduled message?",
+    failed ? "It was never sent." : "It won't be sent, and can't be brought back.", failed ? "Delete" : "Cancel message")
+    .then(function (ok) { if (ok) wsSend("cancelScheduled", { id: id }); });
 }
 
 // ── Sidebar sections & favourites (1.3) ──────────────────────────────────────
@@ -10579,6 +10893,15 @@ var ACTIONS = {
   },
   "refresh-activity": function () { wsSend("listActivity", {}); },
   "close-drawer": function () { closeRightPanels(null); },
+  schedule: function (el) { var c = composerOf(el); if (c) scheduleFromComposer(c); },
+  "open-scheduled": function () {
+    if (S.activeDrawer === "scheduled") closeRightPanels(null);
+    else openScheduledDrawer();
+  },
+  "sched-send-now": function (el) { wsSend("rescheduleMessage", { id: Number(el.dataset.id), sendAt: Date.now() }); },
+  "sched-reschedule": function (el) { rescheduleItem(Number(el.dataset.id)); },
+  "sched-edit": function (el) { editScheduledItem(Number(el.dataset.id)); },
+  "sched-cancel": function (el) { cancelScheduledItem(Number(el.dataset.id)); },
   "jump-ref": function (el) {
     jumpToMessage(Number(el.dataset.id), Number(el.dataset.channel), Number(el.dataset.parent));
   },

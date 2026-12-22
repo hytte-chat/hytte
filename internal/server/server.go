@@ -544,6 +544,23 @@ func runServerOnce(cfg Config, tunnelHost *atomic.Value, tunnelStarted *bool) (*
 		}
 	}()
 
+	// Scheduled messages (1.3): post what is due every 15 seconds.
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		hub.SendScheduled(time.Now())
+		t := time.NewTicker(15 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-runCtx.Done():
+				return
+			case <-t.C:
+				hub.SendScheduled(time.Now())
+			}
+		}
+	}()
+
 	// Background automatic scheduled hot backups (Phase 4.1).
 	if strings.TrimSpace(cfg.BackupDir) != "" && cfg.BackupInterval > 0 {
 		bgWG.Add(1)

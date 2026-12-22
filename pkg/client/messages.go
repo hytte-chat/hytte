@@ -21,8 +21,9 @@ import (
 )
 
 type sendResult struct {
-	msg *Message
-	err error
+	msg   *Message
+	sched *Scheduled
+	err   error
 }
 
 // open decrypts a wire message, mirroring openMessage in app.js: the

@@ -109,7 +109,8 @@ func (c *Client) fail(what string, err error) {
 		errors.Is(err, chat.ErrAdminsOnly), errors.Is(err, db.ErrBadReport),
 		errors.Is(err, chat.ErrTooLarge), errors.Is(err, db.ErrPollClosed), errors.Is(err, chat.ErrTooMany), errors.Is(err, chat.ErrBotVote),
 		errors.Is(err, db.ErrNotPoll), errors.Is(err, db.ErrBadProfile),
-		errors.Is(err, db.ErrBadRetention), errors.Is(err, db.ErrBadPrefs):
+		errors.Is(err, db.ErrBadRetention), errors.Is(err, db.ErrBadPrefs),
+		errors.Is(err, db.ErrTooManyScheduled), errors.Is(err, db.ErrBadSendAt):
 		msg = err.Error()
 	case errors.Is(err, db.ErrNotFound):
 		msg = what + ": not found"
@@ -161,13 +162,7 @@ func (c *Client) dispatchReadPump(packet Packet) {
 			c.failKeyed("Sending", in.Channel, err)
 			return
 		}
-		c.hub.send(event("chatMessage", m), audience(cha))
-		if root != nil {
-			c.hub.send(event("chatThread", *root), audience(cha))
-		}
-		if c.hub.OnPost != nil {
-			c.hub.OnPost(c.UserID, m, cha)
-		}
+		c.hub.posted(c.UserID, m, root, cha)
 
 	case "editMessage":
 		if !c.hub.limiter.allow(c.UserID, "msg", 60, 20) {
@@ -869,13 +864,7 @@ func (c *Client) dispatchReadPump(packet Packet) {
 			c.failKeyed("Creating poll", in.Channel, err)
 			return
 		}
-		c.hub.send(event("chatMessage", m), audience(cha))
-		if root != nil {
-			c.hub.send(event("chatThread", *root), audience(cha))
-		}
-		if c.hub.OnPost != nil {
-			c.hub.OnPost(c.UserID, m, cha)
-		}
+		c.hub.posted(c.UserID, m, root, cha)
 
 	case "votePoll":
 		if !c.hub.limiter.allow(c.UserID, "react", 120, 30) {
@@ -988,6 +977,9 @@ func (c *Client) dispatchReadPump(packet Packet) {
 		c.hub.SendUser(c.UserID, prefsEvent{Type: "prefs", Data: p.Data, Version: p.Version, RID: in.RID})
 
 	default:
+		if c.handleScheduledPacket(packet, decode) {
+			return
+		}
 		if c.handleHuddlePacket(packet, decode) {
 			return
 		}

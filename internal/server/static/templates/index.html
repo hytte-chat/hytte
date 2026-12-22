@@ -99,6 +99,11 @@
                     <span class="side-name">Saved</span>
                     <span class="side-count-muted" id="side-saved-count" hidden></span>
                 </button>
+                <button type="button" class="side-item" id="side-scheduled-btn" data-act="open-scheduled" title="Messages waiting to be sent" hidden>
+                    <span class="side-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg></span>
+                    <span class="side-name">Scheduled</span>
+                    <span class="side-count-muted" id="side-scheduled-count"></span>
+                </button>
                 <button type="button" class="side-item" id="side-room-btn" data-act="open-disposable-room" title="Open an ephemeral zero-storage blind-relay room">
                     <span class="side-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><path d="M12 2c1 4-2 6-2 10a4 4 0 008 0c0-3-2-5-2-8 2 1 5 4 5 9a9 9 0 11-18 0c0-4 2-7 5-9 0 2-1 4 0 5 1-3 3-5 4-7z"/></svg></span>
                     <span class="side-name">Disposable room</span>
@@ -215,6 +220,15 @@
                 </div>
             </div>
             <div class="drawer-body" id="saved-list"></div>
+        </aside>
+        <aside class="thread side-drawer" id="scheduled-panel" hidden aria-label="Scheduled messages">
+            <div class="thread-header">
+                <div class="conv-heading"><span class="conv-title">Scheduled</span><span class="conv-topic">waiting to be sent</span></div>
+                <div class="conv-actions">
+                    <button class="btn btn-sm btn-ghost" data-act="close-drawer" title="Close" aria-label="Close">&#x2715;</button>
+                </div>
+            </div>
+            <div class="drawer-body" id="scheduled-list"></div>
         </aside>
         <aside class="thread side-drawer" id="activity-panel" hidden aria-label="Activity">
             <div class="thread-header">
@@ -471,6 +485,7 @@
     <script src="/static/js/quotes.js?v={{.V}}"></script>
     <script src="/static/js/voice.js?v={{.V}}"></script>
     <script src="/static/js/prefs.js?v={{.V}}"></script>
+    <script src="/static/js/scheduled.js?v={{.V}}"></script>
     <script src="/static/js/drafts.js?v={{.V}}"></script>
     <script src="/static/js/outbox.js?v={{.V}}"></script>
     <script src="/static/js/switcher.js?v={{.V}}"></script>

@@ -272,6 +272,28 @@ func TestGoClientEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Scheduled send: due now, so the server posts it right away; one an
+	// hour ahead waits and can be cancelled.
+	sch, err := ci.Schedule(ctx, deploys.ID, 0, "Nightly build starting", time.Now())
+	if err != nil || sch.ID == 0 || sch.Status != "pending" {
+		t.Fatalf("schedule: %+v %v", sch, err)
+	}
+	eventually(t, "alice receives the scheduled message", func() bool {
+		return aliceEv.find(func(m *client.Message) bool {
+			return m.Text == "Nightly build starting" && m.Author == "ci" && m.Verified
+		}, false) != nil
+	})
+	later, err := ci.Schedule(ctx, deploys.ID, 0, "never", time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatalf("schedule later: %v", err)
+	}
+	if err := ci.CancelScheduled(ctx, later.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ci.Schedule(ctx, deploys.ID, 0, "too late", time.Now().Add(-time.Hour)); err == nil {
+		t.Fatal("scheduled in the past")
+	}
+
 	// A revoked/garbage token is refused at connect without retry loops.
 	bad, _ := client.New(client.Config{Server: base, BotToken: client.BotTokenPrefix + "00", Identity: aliceID})
 	if err := bad.Run(ctx); err == nil {

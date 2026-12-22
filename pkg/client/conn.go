@@ -455,6 +455,9 @@ func (c *Client) dispatch(typ string, data []byte) {
 		}
 		c.mu.Unlock()
 
+	case "scheduledItem", "scheduledRemoved":
+		c.onScheduled(typ, data)
+
 	case "chatError":
 		var ev struct {
 			Message string `json:"message"`

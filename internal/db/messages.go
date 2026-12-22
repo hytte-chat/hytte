@@ -65,28 +65,7 @@ func scanMessage(sc interface{ Scan(...any) error }) (Message, error) {
 // AddMessage stores a new message by userID in channelID. parentID > 0 makes
 // it a thread reply; the parent must be a root message of the same channel.
 func (d *DB) AddMessage(channelID int64, parentID int, userID int64, content string) (Message, error) {
-	now := time.Now()
-	var parent any
-	if parentID > 0 {
-		var ch int64
-		var grand sql.NullInt64
-		err := d.sql.QueryRow(`SELECT channel_id, parent_id FROM messages WHERE id = ?`, parentID).Scan(&ch, &grand)
-		if errors.Is(err, sql.ErrNoRows) || (err == nil && (ch != channelID || grand.Valid)) {
-			return Message{}, ErrNotFound
-		}
-		if err != nil {
-			return Message{}, err
-		}
-		parent = parentID
-	}
-	res, err := d.sql.Exec(
-		`INSERT INTO messages (channel_id, parent_id, user_id, content, created_at) VALUES (?, ?, ?, ?, ?)`,
-		channelID, parent, userID, content, now.UnixMilli(),
-	)
-	if err != nil {
-		return Message{}, err
-	}
-	id, err := res.LastInsertId()
+	id, err := insertMessage(d.sql, channelID, parentID, userID, content, time.Now())
 	if err != nil {
 		return Message{}, err
 	}
@@ -101,6 +80,38 @@ func (d *DB) AddMessage(channelID int64, parentID int, userID int64, content str
 		}
 	}
 	return d.GetMessage(int(id))
+}
+
+// execer is what insertMessage needs: *sql.DB or *sql.Tx.
+type execer interface {
+	Exec(query string, args ...any) (sql.Result, error)
+	QueryRow(query string, args ...any) *sql.Row
+}
+
+// insertMessage adds a message row (parentID must be a root in the same
+// channel: ErrNotFound otherwise) and returns its id.
+func insertMessage(q execer, channelID int64, parentID int, userID int64, content string, now time.Time) (int64, error) {
+	var parent any
+	if parentID > 0 {
+		var ch int64
+		var grand sql.NullInt64
+		err := q.QueryRow(`SELECT channel_id, parent_id FROM messages WHERE id = ?`, parentID).Scan(&ch, &grand)
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && (ch != channelID || grand.Valid)) {
+			return 0, ErrNotFound
+		}
+		if err != nil {
+			return 0, err
+		}
+		parent = parentID
+	}
+	res, err := q.Exec(
+		`INSERT INTO messages (channel_id, parent_id, user_id, content, created_at) VALUES (?, ?, ?, ?, ?)`,
+		channelID, parent, userID, content, now.UnixMilli(),
+	)
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
 }
 
 // GetMessage returns a single message including its reactions.
