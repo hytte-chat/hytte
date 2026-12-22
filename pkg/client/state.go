@@ -162,7 +162,10 @@ type Message struct {
 	PollState   *PollState
 	// UI is a bot message's buttons and select (1.3): set only for
 	// verified messages from bot accounts.
-	UI        *e2e.UI
+	UI *e2e.UI
+	// Quote is set for a quote-reply, Forward for a forwarded message (1.3).
+	Quote     *e2e.Quote
+	Forward   *e2e.Forward
 	Reactions []Reaction
 	// Err is set when the message can't be read: ErrNoKey or a decryption error.
 	Err error

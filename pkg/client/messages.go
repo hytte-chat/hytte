@@ -68,6 +68,7 @@ func (c *Client) open(w wireMessage) *Message {
 		}
 		c.mu.Unlock()
 	}
+	m.Quote, m.Forward = cleanQuote(dm.Payload.Quote), cleanForward(dm.Payload.Forward)
 	// Buttons only from verified bot messages within the limits.
 	if ui := dm.Payload.UI; ui != nil && m.Verified && ui.Valid() {
 		c.mu.Lock()
@@ -182,7 +183,7 @@ func (c *Client) Edit(ctx context.Context, m *Message, text string) error {
 	if m == nil || m.Err != nil {
 		return errors.New("can only edit a decrypted message")
 	}
-	return c.EditPayload(ctx, m, e2e.MessagePayload{Text: text, Attachments: m.Attachments, Poll: m.Poll, UI: m.UI})
+	return c.EditPayload(ctx, m, e2e.MessagePayload{Text: text, Attachments: m.Attachments, Poll: m.Poll, UI: m.UI, Quote: m.Quote})
 }
 
 // EditPayload replaces one of this account's messages with p (a bot

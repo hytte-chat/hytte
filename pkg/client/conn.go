@@ -57,6 +57,15 @@ type Handlers struct {
 	// Ephemeral fires for a bot's reply only this account sees (not
 	// stored). It runs on its own goroutine.
 	Ephemeral func(*Ephemeral)
+	// GroupsChanged fires after a user group was created, changed or
+	// removed (read them with Groups).
+	GroupsChanged func()
+	// BotCommandsChanged fires after a bot changed its slash commands
+	// (read them with BotCommands).
+	BotCommandsChanged func()
+	// Prefs fires with the sidebar layout whenever it is loaded or another
+	// device changes it (1.3). It runs on its own goroutine.
+	Prefs func(*SidebarPrefs)
 	// Raw fires for every event, before the specific handler.
 	Raw func(typ string, data json.RawMessage)
 }
@@ -451,7 +460,7 @@ func (c *Client) dispatch(typ string, data []byte) {
 			h.PollUpdate(ev.Channel, ev.ID, ev.Poll)
 		}
 
-	case "history", "historyAfter", "message", "messageContext", "pins", "bookmarks":
+	case "history", "historyAfter", "message", "messageContext", "pins", "bookmarks", "scheduledList", "prefs":
 		var ev struct {
 			Tag string `json:"tag"`
 		}
@@ -463,12 +472,26 @@ func (c *Client) dispatch(typ string, data []byte) {
 			c.resolveLocked(typ, data)
 		}
 		c.mu.Unlock()
+		if typ == "prefs" && h.Prefs != nil {
+			var ev struct {
+				Data string `json:"data"`
+			}
+			if json.Unmarshal(data, &ev) == nil {
+				go h.Prefs(c.openPrefs(ev.Data))
+			}
+		}
 
 	case "group", "groupRemoved":
 		c.onGroupEvent(typ, data)
+		if h.GroupsChanged != nil {
+			h.GroupsChanged()
+		}
 
 	case "botCommands":
 		c.onBotCommands(data)
+		if h.BotCommandsChanged != nil {
+			h.BotCommandsChanged()
+		}
 	case "botCommand":
 		c.onBotCommand(h, data)
 	case "botInteraction":

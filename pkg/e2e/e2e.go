@@ -656,6 +656,36 @@ type Attachment struct {
 	Name string `json:"n"`
 	Type string `json:"m"` // MIME type
 	Size int64  `json:"s"` // plaintext size in bytes
+	// Voice marks a recorded voice message (1.3).
+	Voice *VoiceMeta `json:"voice,omitempty"`
+}
+
+// VoiceMeta describes a voice message: D is its length in seconds, W a
+// base64 waveform (64 loudness bytes) for display.
+type VoiceMeta struct {
+	D float64 `json:"d"`
+	W string  `json:"w,omitempty"`
+}
+
+// Quote is a quote-reply's reference to an earlier message (1.3): its ID,
+// author and send time, with a short excerpt as the quoter saw it. Show the
+// real message when it can be loaded from the same conversation.
+type Quote struct {
+	ID int    `json:"id"`
+	A  string `json:"a"`
+	TS int64  `json:"ts,omitempty"`
+	X  string `json:"x,omitempty"`
+}
+
+// Forward is a forwarded message (1.3): its author, text and time, where it
+// came from, and the forwarder's comment. Text ("t") holds a readable
+// fallback for older clients.
+type Forward struct {
+	A    string `json:"a"`
+	T    string `json:"t"`
+	TS   int64  `json:"ts,omitempty"`
+	From string `json:"from,omitempty"`
+	C    string `json:"c,omitempty"`
 }
 
 // PollOption is one choice inside an encrypted poll payload.
@@ -681,6 +711,8 @@ type MessagePayload struct {
 	Images      map[string]Attachment `json:"i,omitempty"`
 	Poll        *PollPayload          `json:"poll,omitempty"`
 	UI          *UI                   `json:"ui,omitempty"`
+	Quote       *Quote                `json:"q,omitempty"`
+	Forward     *Forward              `json:"f,omitempty"`
 }
 
 // Envelope is the parsed metadata of an "E2:<base64>" wire message.

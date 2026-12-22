@@ -21,6 +21,8 @@ type Scheduled struct {
 	// client re-encrypts it automatically while connected) or "failed".
 	Status string
 	Error  string
+	// Text is the message's text, when this device can open it.
+	Text string
 }
 
 type wireScheduled struct {
@@ -119,6 +121,64 @@ func (c *Client) onScheduled(typ string, data []byte) {
 	}
 }
 
+// ListScheduled returns this account's scheduled messages, soonest first,
+// with their text where this device can decrypt them.
+func (c *Client) ListScheduled(ctx context.Context) ([]*Scheduled, error) {
+	data, err := c.await(ctx, "scheduledList", func() error {
+		return c.send(ctx, "listScheduled", map[string]any{})
+	})
+	if err != nil {
+		return nil, err
+	}
+	var ev struct {
+		Items []wireScheduled `json:"items"`
+	}
+	if err := json.Unmarshal(data, &ev); err != nil {
+		return nil, err
+	}
+	out := make([]*Scheduled, 0, len(ev.Items))
+	for _, w := range ev.Items {
+		s := w.public()
+		if p, err := c.openScheduled(w); err == nil {
+			s.Text = p.Text
+			if s.Text == "" && len(p.Attachments) > 0 {
+				s.Text = "📎 " + p.Attachments[0].Name
+			}
+		}
+		out = append(out, s)
+	}
+	return out, nil
+}
+
+// openScheduled decrypts a scheduled message this identity signed.
+func (c *Client) openScheduled(w wireScheduled) (*e2e.MessagePayload, error) {
+	env, err := e2e.ParseEnvelope(w.Content)
+	if err != nil {
+		return nil, err
+	}
+	// Only ever trust (or re-sign) what this identity signed: otherwise a
+	// server could hand us another member's message as ours.
+	ident := c.Identity()
+	if ident == nil {
+		return nil, ErrNoIdentity
+	}
+	if env.K != ident.KeyID {
+		return nil, errNotMine
+	}
+	key := c.keyFor(w.Channel, env.E)
+	if key == nil {
+		return nil, ErrNoKey
+	}
+	dm, err := e2e.DecryptMessage(e2e.DecryptParams{Content: w.Content, Key: key, Channel: w.Channel, Parent: w.Parent, SignPub: ident.PubSign})
+	if err != nil {
+		return nil, err
+	}
+	if !dm.Verified {
+		return nil, errNotMine
+	}
+	return &dm.Payload, nil
+}
+
 // reencryptScheduled opens a scheduled message the server couldn't post
 // because the conversation key changed, and encrypts it again for the
 // current key. If it was due, the server posts it right away.
@@ -126,31 +186,11 @@ func (c *Client) reencryptScheduled(w wireScheduled) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	err := func() error {
-		env, err := e2e.ParseEnvelope(w.Content)
+		p, err := c.openScheduled(w)
 		if err != nil {
 			return err
 		}
-		// Only ever re-sign what this identity signed: otherwise a server
-		// could hand us another member's message to sign as ours.
-		ident := c.Identity()
-		if ident == nil {
-			return ErrNoIdentity
-		}
-		if env.K != ident.KeyID {
-			return errNotMine
-		}
-		key := c.keyFor(w.Channel, env.E)
-		if key == nil {
-			return ErrNoKey
-		}
-		dm, err := e2e.DecryptMessage(e2e.DecryptParams{Content: w.Content, Key: key, Channel: w.Channel, Parent: w.Parent, SignPub: ident.PubSign})
-		if err != nil {
-			return err
-		}
-		if !dm.Verified {
-			return errNotMine
-		}
-		content, err := c.seal(ctx, w.Channel, w.Parent, dm.Payload)
+		content, err := c.seal(ctx, w.Channel, w.Parent, *p)
 		if err != nil {
 			return err
 		}

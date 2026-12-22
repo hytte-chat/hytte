@@ -303,6 +303,40 @@ func TestGoClientEndToEnd(t *testing.T) {
 	if _, err := ci.Schedule(ctx, deploys.ID, 0, "too late", time.Now().Add(-time.Hour)); err == nil {
 		t.Fatal("scheduled in the past")
 	}
+	soon, err := ci.Schedule(ctx, deploys.ID, 0, "check the list", time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	list, err := ci.ListScheduled(ctx)
+	if err != nil || len(list) != 1 || list[0].ID != soon.ID || list[0].Text != "check the list" {
+		t.Fatalf("list scheduled: %+v %v", list, err)
+	}
+	if err := ci.CancelScheduled(ctx, soon.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Quote-replies, forwards and voice messages (1.3) survive the round trip.
+	if _, err := ac.SendQuote(ctx, deploys.ID, 0, "nice", sent); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the bot reads the quote", func() bool {
+		return ciEv.find(func(m *client.Message) bool {
+			return m.Text == "nice" && m.Quote != nil && m.Quote.ID == sent.ID && m.Quote.A == "ci" && strings.HasPrefix(m.Quote.X, "Deployed v2.4")
+		}, false) != nil
+	})
+	voice := e2e.Attachment{URL: fm.Attachments[0].URL, Key: fm.Attachments[0].Key, Name: "voice.webm", Type: "audio/webm", Size: 10, Voice: &e2e.VoiceMeta{D: 4.2}}
+	if _, err := ci.SendPayload(ctx, deploys.ID, 0, e2e.MessagePayload{
+		Text: "Forwarded from @alice", Attachments: []e2e.Attachment{voice},
+		Forward: &e2e.Forward{A: "alice", T: "original words", From: "#general", C: "fyi"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "alice reads the forward with a voice message", func() bool {
+		return aliceEv.find(func(m *client.Message) bool {
+			return m.Forward != nil && m.Forward.T == "original words" && m.Forward.C == "fyi" &&
+				len(m.Attachments) == 1 && m.Attachments[0].Voice != nil && m.Attachments[0].Voice.D == 4.2
+		}, false) != nil
+	})
 
 	// Slash commands and buttons (1.3): the bot registers /deploy; alice
 	// sees it, runs it, gets an ephemeral reply and a public message with
