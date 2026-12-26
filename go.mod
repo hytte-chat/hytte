@@ -4,7 +4,7 @@ go 1.26.10
 
 require (
 	github.com/chromedp/chromedp v0.24.8
-	github.com/coder/websocket v1.8.16
+	github.com/coder/websocket v1.8.17
 	github.com/go-acme/lego/v4 v4.35.2
 	github.com/go-webauthn/webauthn v0.18.2
 	github.com/pion/logging v0.2.4
